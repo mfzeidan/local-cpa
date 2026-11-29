@@ -31,7 +31,7 @@ from typing import Any, Dict, List, Optional
 
 from . import __version__, get_default_ledger_path, get_default_rag_db_path
 from .calc import TOOL_DEFINITIONS as CALC_TOOLS, dispatch_calc, to_bool
-from .classifier import calibration_report, classify_uncovered_payees
+from .classifier import assert_allowed_llm_url, calibration_report, classify_uncovered_payees
 from .ledger import (
     _safe_rollback,
     _utc_now_iso,
@@ -86,6 +86,12 @@ from .review import (
 )
 from .schema_smb import ensure_smb_schema, get_active_period_lock, has_smb_schema, set_period_lock
 from .setup_wizard import detect_local_llm_endpoints
+from .smb_chat_tools import (
+    SMB_ASK_TOOLS,
+    SMB_SMALL_MODEL_SYSTEM_PROMPT,
+    dispatch_smb_ask_tool,
+    seed_demo_workspace,
+)
 from .smb_intake import import_bank_csv, list_import_batches, pair_transfers
 from .tax_1099 import compute_1099_nec_worksheet, export_ask_client_sheet
 from .workspaces import (
@@ -236,6 +242,17 @@ def _openai_tool_schemas(allow_ledger_writes: bool) -> List[Dict[str, Any]]:
     ]
 
 
+_THINK_TAG_RE = re.compile(r"<think>(.*?)</think>", flags=re.DOTALL | re.IGNORECASE)
+
+
+def _extract_think_blocks(content: str) -> tuple[str, List[str]]:
+    """Strip `<think>...</think>` blocks from prose and return `(clean_text, thoughts)`."""
+    raw = str(content or "")
+    thoughts = [m.strip() for m in _THINK_TAG_RE.findall(raw) if m.strip()]
+    cleaned = _THINK_TAG_RE.sub("", raw).strip()
+    return cleaned, thoughts
+
+
 def run_local_llm_chat(
     base_url: str,
     model: str,
@@ -247,12 +264,41 @@ def run_local_llm_chat(
     max_turns: int = 4,
     max_tokens: int = 4096,
     system_prompt: Optional[str] = None,
+    *,
+    workspace_slug: Optional[str] = None,
+    data_dir: Optional[Path] = None,
+    allow_private_lan: bool = False,
+    no_think: bool = False,
+    tool_scope: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Run a proxy-free, redirect-blocked, loopback-only multi-turn tool-calling chat."""
-    assert_strict_loopback_url(base_url)
+    """
+    Run a proxy-free, redirect-blocked, loopback-only (or opt-in RFC-1918 LAN) multi-turn
+    tool-calling chat.
+
+    When `workspace_slug` is provided (and `tool_scope != "institutional"`), defaults to
+    the compact 7-tool read-only `SMB_ASK_TOOLS` + `SMB_SMALL_MODEL_SYSTEM_PROMPT` bound
+    server-side to `workspace_slug` so 4B–8B laptop models remain fast and accurate.
+    """
+    if allow_private_lan:
+        assert_allowed_llm_url(base_url, allow_private_lan=True)
+    else:
+        assert_strict_loopback_url(base_url)
+
+    scope_norm = (tool_scope or "").strip().lower()
+    use_smb_scope = bool(workspace_slug) and scope_norm != "institutional"
+    clean_slug = validate_workspace_slug(workspace_slug) if workspace_slug else None
 
     endpoint = base_url.rstrip("/") + "/chat/completions"
-    sys_prompt = load_system_prompt() if system_prompt is None else system_prompt
+    if use_smb_scope:
+        sys_prompt = SMB_SMALL_MODEL_SYSTEM_PROMPT if system_prompt is None else system_prompt
+        tools = list(SMB_ASK_TOOLS)
+    else:
+        sys_prompt = load_system_prompt() if system_prompt is None else system_prompt
+        tools = _openai_tool_schemas(allow_ledger_writes=allow_ledger_writes)
+
+    if no_think and sys_prompt and not sys_prompt.lstrip().startswith("/no_think"):
+        sys_prompt = "/no_think\n" + sys_prompt
+
     messages: List[Dict[str, Any]] = []
     if sys_prompt:
         messages.append({"role": "system", "content": sys_prompt})
@@ -261,9 +307,9 @@ def run_local_llm_chat(
             messages.append({"role": h["role"], "content": h["content"]})
     messages.append({"role": "user", "content": user_message})
 
-    tools = _openai_tool_schemas(allow_ledger_writes=allow_ledger_writes)
     opener = _build_strict_loopback_opener()
     tool_trace: List[Dict[str, Any]] = []
+    reasoning_trace: List[str] = []
 
     for _ in range(max_turns):
         payload = {
@@ -282,11 +328,28 @@ def run_local_llm_chat(
             resp = json.loads(r.read().decode("utf-8"))
 
         msg = resp["choices"][0]["message"]
+        extra_reasoning = msg.get("reasoning_content") or msg.get("reasoning")
+        if isinstance(extra_reasoning, str) and extra_reasoning.strip():
+            reasoning_trace.append(extra_reasoning.strip())
+
+        raw_content = msg.get("content") or ""
+        clean_content, think_blocks = _extract_think_blocks(raw_content)
+        if think_blocks:
+            reasoning_trace.extend(think_blocks)
+
         tcalls = msg.get("tool_calls") or []
         if not tcalls:
-            return {"reply": msg.get("content") or "", "tool_trace": tool_trace}
+            out: Dict[str, Any] = {
+                "reply": clean_content,
+                "tool_trace": tool_trace,
+                "reasoning_trace": reasoning_trace,
+                "tool_scope": "smb" if use_smb_scope else "institutional",
+            }
+            if clean_slug:
+                out["workspace_slug"] = clean_slug
+            return out
 
-        messages.append({"role": "assistant", "content": msg.get("content") or "", "tool_calls": tcalls})
+        messages.append({"role": "assistant", "content": clean_content, "tool_calls": tcalls})
         for tc in tcalls:
             fn = tc["function"]["name"]
             raw_args = tc["function"].get("arguments") or "{}"
@@ -294,23 +357,44 @@ def run_local_llm_chat(
                 parsed_args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
             except json.JSONDecodeError:
                 parsed_args = {}
-            # Strip model-supplied db_path in web chat so chat strictly uses the server's configured workspace DBs
-            if isinstance(parsed_args, dict):
-                parsed_args.pop("db_path", None)
+            if not isinstance(parsed_args, dict):
+                parsed_args = {}
+            # Strip model-supplied db_path and slug so chat strictly uses the server's configured workspace DBs
+            parsed_args.pop("db_path", None)
+            if use_smb_scope:
+                parsed_args.pop("slug", None)
             try:
-                result = handle_tool_call(
-                    fn,
-                    parsed_args,
-                    allow_ledger_writes=allow_ledger_writes,
-                    default_ledger_path=ledger_path,
-                    default_rag_path=rag_path,
-                )
+                if use_smb_scope:
+                    assert clean_slug is not None
+                    result = dispatch_smb_ask_tool(
+                        fn,
+                        parsed_args,
+                        slug=clean_slug,
+                        data_dir=data_dir,
+                        rag_path=rag_path,
+                    )
+                else:
+                    result = handle_tool_call(
+                        fn,
+                        parsed_args,
+                        allow_ledger_writes=allow_ledger_writes,
+                        default_ledger_path=ledger_path,
+                        default_rag_path=rag_path,
+                    )
             except Exception as exc:
                 result = {"error": f"{type(exc).__name__}: {exc}"}
             tool_trace.append({"tool": fn, "args": parsed_args, "result": result})
             messages.append({"role": "tool", "tool_call_id": tc.get("id", fn), "content": json.dumps(result)})
 
-    return {"reply": "Reached maximum tool-call turns; inspect tool_trace above.", "tool_trace": tool_trace}
+    out = {
+        "reply": "Reached maximum tool-call turns; inspect tool_trace above.",
+        "tool_trace": tool_trace,
+        "reasoning_trace": reasoning_trace,
+        "tool_scope": "smb" if use_smb_scope else "institutional",
+    }
+    if clean_slug:
+        out["workspace_slug"] = clean_slug
+    return out
 
 
 def _parse_int_strict(val: Any, field: str) -> int:
@@ -1002,21 +1086,36 @@ def create_server(
                     self._send_json({"hits": hits, "count": len(hits)})
                 elif p == "/api/chat":
                     chat_ldb = ldb
+                    ws_slug: Optional[str] = None
                     if body.get("slug"):
                         ws_slug = validate_workspace_slug(str(body["slug"]))
                         chat_ldb = resolve_workspace_paths(ws_slug, data_dir=ddir).books_db
                     res = run_local_llm_chat(
                         base_url=body["base_url"],
-                        model=body.get("model", "qwen3"),
+                        model=body.get("model", "qwen3:8b"),
                         user_message=body["message"],
                         history=body.get("history"),
                         ledger_path=chat_ldb,
                         rag_path=rdb,
                         allow_ledger_writes=to_bool(body.get("allow_ledger_writes", False)),
+                        workspace_slug=ws_slug,
+                        data_dir=ddir,
+                        allow_private_lan=to_bool(body.get("allow_private_lan", False)),
+                        no_think=to_bool(body.get("no_think", False)),
+                        tool_scope=body.get("tool_scope"),
                     )
                     self._send_json(res)
 
                 # --- v0.3 SMB CPA Workbench POST routes ---
+                elif p == "/api/smb/seed-demo":
+                    demo_slug = str(body.get("slug") or "apex-plumbing-demo").strip() or "apex-plumbing-demo"
+                    res = seed_demo_workspace(
+                        slug=demo_slug,
+                        overwrite=to_bool(body.get("overwrite", False)),
+                        data_dir=ddir,
+                        auto_post_core=to_bool(body.get("auto_post_core", True)),
+                    )
+                    self._send_json(res)
                 elif p == "/api/smb/workspaces":
                     slug = _require_slug_from_body(body)
                     res = create_workspace(

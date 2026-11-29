@@ -12,7 +12,7 @@ import shutil
 import sys
 import urllib.request
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from . import __version__, get_data_dir, get_default_ledger_path, get_default_rag_db_path
 from .ledger import init_ledger, verify_chain
@@ -33,27 +33,123 @@ def _cloud_egress_warning(client: str) -> str:
     )
 
 
-def _probe_http(url: str, timeout: float = 1.5) -> bool:
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        raise ValueError(f"Privacy guard blocked HTTP {code} redirect to '{newurl}'.")
+
+
+def _probe_json(url: str, timeout: float = 1.5) -> Tuple[bool, Optional[Dict[str, Any]]]:
     try:
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
         with opener.open(url, timeout=timeout) as r:
-            return 200 <= r.status < 300
+            if not (200 <= r.status < 300):
+                return False, None
+            raw = r.read(262_144)
+            try:
+                parsed = json.loads(raw.decode("utf-8"))
+                return True, parsed if isinstance(parsed, dict) else None
+            except Exception:
+                return True, None
     except Exception:
-        return False
+        return False, None
 
 
-def detect_local_llm_endpoints() -> List[Dict[str, Any]]:
-    """Probe standard localhost OpenAI-compatible & Ollama ports (strictly loopback 127.0.0.1)."""
-    candidates = [
-        {"name": "llama.cpp (18080)", "base_url": "http://127.0.0.1:18080/v1", "health_url": "http://127.0.0.1:18080/health"},
-        {"name": "llama.cpp (8080)", "base_url": "http://127.0.0.1:8080/v1", "health_url": "http://127.0.0.1:8080/health"},
-        {"name": "Ollama (11434)", "base_url": "http://127.0.0.1:11434/v1", "health_url": "http://127.0.0.1:11434/api/tags"},
-        {"name": "LM Studio (1234)", "base_url": "http://127.0.0.1:1234/v1", "health_url": "http://127.0.0.1:1234/v1/models"},
-    ]
-    found = []
-    for c in candidates:
-        if _probe_http(c["health_url"]):
-            found.append({"name": c["name"], "base_url": c["base_url"], "status": "online"})
+def _probe_http(url: str, timeout: float = 1.5) -> bool:
+    ok, _ = _probe_json(url, timeout=timeout)
+    return ok
+
+
+def _extract_models_from_payload(payload: Optional[Dict[str, Any]]) -> List[str]:
+    if not isinstance(payload, dict):
+        return []
+    models: List[str] = []
+    seen: set[str] = set()
+
+    # Ollama `/api/tags` format: {"models": [{"name": "qwen3:8b", ...}]}
+    ollama_models = payload.get("models")
+    if isinstance(ollama_models, list):
+        for item in ollama_models:
+            if not isinstance(item, dict):
+                continue
+            mname = str(item.get("name") or item.get("model") or "").strip()
+            if mname and mname not in seen:
+                seen.add(mname)
+                models.append(mname)
+
+    # OpenAI `/v1/models` format: {"data": [{"id": "qwen3:8b", ...}]}
+    openai_models = payload.get("data")
+    if isinstance(openai_models, list):
+        for item in openai_models:
+            if not isinstance(item, dict):
+                continue
+            mid = str(item.get("id") or "").strip()
+            if mid and mid not in seen:
+                seen.add(mid)
+                models.append(mid)
+
+    return models
+
+
+def detect_local_llm_endpoints(
+    candidates: Optional[Sequence[Dict[str, Optional[str]]]] = None,
+    timeout: float = 1.5,
+) -> List[Dict[str, Any]]:
+    """
+    Probe standard localhost OpenAI-compatible & Ollama ports (strictly loopback 127.0.0.1).
+    Returns online endpoints including `name`, `base_url`, `status`, and parsed `models: List[str]`.
+    """
+    probe_list: Sequence[Dict[str, Optional[str]]] = (
+        candidates
+        if candidates is not None
+        else (
+            {
+                "name": "llama.cpp (18080)",
+                "base_url": "http://127.0.0.1:18080/v1",
+                "health_url": "http://127.0.0.1:18080/health",
+                "models_url": "http://127.0.0.1:18080/v1/models",
+            },
+            {
+                "name": "llama.cpp (8080)",
+                "base_url": "http://127.0.0.1:8080/v1",
+                "health_url": "http://127.0.0.1:8080/health",
+                "models_url": "http://127.0.0.1:8080/v1/models",
+            },
+            {
+                "name": "Ollama (11434)",
+                "base_url": "http://127.0.0.1:11434/v1",
+                "health_url": "http://127.0.0.1:11434/api/tags",
+                "models_url": None,
+            },
+            {
+                "name": "LM Studio (1234)",
+                "base_url": "http://127.0.0.1:1234/v1",
+                "health_url": "http://127.0.0.1:1234/v1/models",
+                "models_url": None,
+            },
+        )
+    )
+    found: List[Dict[str, Any]] = []
+    for c in probe_list:
+        health_url = c.get("health_url") or ""
+        if not health_url:
+            continue
+        ok, payload = _probe_json(health_url, timeout=timeout)
+        if not ok:
+            continue
+        models = _extract_models_from_payload(payload)
+        models_url = c.get("models_url")
+        if not models and models_url:
+            m_ok, m_payload = _probe_json(models_url, timeout=timeout)
+            if m_ok:
+                models = _extract_models_from_payload(m_payload)
+        found.append(
+            {
+                "name": str(c.get("name") or ""),
+                "base_url": str(c.get("base_url") or ""),
+                "status": "online",
+                "models": models,
+            }
+        )
     return found
 
 

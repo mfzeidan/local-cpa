@@ -22,6 +22,9 @@
     pendingAskTxnIds: [],
     lastReconCheck: null,
     selectedCsvFile: null,
+    onboardingDismissed: false,
+    llmEndpoints: [],
+    detectedModels: [],
   };
 
   function $(id) {
@@ -183,6 +186,19 @@
     $("reports-workspace-content").classList.toggle("hidden", !hasClient);
     $("tax-no-client").classList.toggle("hidden", hasClient);
     $("tax-workspace-content").classList.toggle("hidden", !hasClient);
+
+    const chips = $("ask-starter-chips");
+    if (chips) chips.classList.toggle("hidden", !hasClient);
+    const scopeBadge = $("ask-scope-badge");
+    if (scopeBadge) {
+      if (hasClient) {
+        scopeBadge.className = "badge-ok";
+        scopeBadge.textContent = "Scope: 7-Tool Read-Only SMB Ask (" + STATE.activeSlug + ")";
+      } else {
+        scopeBadge.className = "badge-info";
+        scopeBadge.textContent = "Scope: Institutional / Firm View";
+      }
+    }
   }
 
   async function selectWorkspace(slug) {
@@ -309,7 +325,9 @@
       $("kpi-w9").textContent = String(t.missing_w9_1099_count || 0);
 
       if (!STATE.workspaces.length) {
-        $("firm-clients-table").innerHTML = '<p class="hint">No client workspaces created yet. Click <strong>+ New Client Workspace</strong> to start a Schedule C catch-up write-up.</p>';
+        $("firm-clients-table").innerHTML =
+          '<div class="empty-state"><p class="hint">No client workspaces created yet. Load the 1-click 12-month sample client or create a new Schedule C workspace.</p>' +
+          '<div class="btn-row btn-row-center mt-10"><button type="button" class="btn btn-accent-sm" data-action="seed-demo">Load Sample Client (Apex Plumbing Demo)</button></div></div>';
       } else {
         let html = "<table><thead><tr><th>Client</th><th>Tax Year</th><th class=\"num\">Needs Review</th><th class=\"num\">Ready</th><th class=\"num\">Ask Client</th><th class=\"num\">Unreconciled</th><th class=\"num\">Missing W-9</th><th>Lock</th><th>Hash Chain</th></tr></thead><tbody>";
         STATE.workspaces.forEach((c) => {
@@ -1036,24 +1054,134 @@
     }
   }
 
+  async function loadSampleClient() {
+    const demoSlug = "apex-plumbing-demo";
+    const btns = Array.from(document.querySelectorAll('[data-action="seed-demo"]'));
+    btns.forEach((b) => { b.disabled = true; });
+    showBanner("Loading 12-month sample client (Apex Plumbing & Drain LLC)...", "info");
+    try {
+      const existing = STATE.workspaces.find((w) => w.slug === demoSlug);
+      if (existing) {
+        await selectWorkspace(demoSlug);
+        showBanner("Opened sample client 'Apex Plumbing & Drain LLC' (" + demoSlug + ").", "ok");
+        return;
+      }
+      const res = await api("/api/smb/seed-demo", { slug: demoSlug, overwrite: false });
+      await loadFirmOverview();
+      await selectWorkspace(res.slug);
+      const nr = (res.counts_by_status && res.counts_by_status.needs_review) || 0;
+      const ask = (res.counts_by_status && res.counts_by_status.ask_client) || 0;
+      showBanner(
+        "Loaded '" + res.display_name + "' (" + res.batches_imported + " Q1–Q4 statements tied to $0.00, " +
+        res.posted_txns + " core txns posted, " + nr + " needs_review & " + ask + " ask_client ready on Tab 2).",
+        "ok"
+      );
+    } catch (err) {
+      if (String(err.message || "").toLowerCase().includes("already exists")) {
+        await loadFirmOverview();
+        await selectWorkspace(demoSlug);
+        showBanner("Opened existing sample client 'Apex Plumbing & Drain LLC' (" + demoSlug + ").", "ok");
+      } else {
+        showBanner("Failed to load sample client: " + err.message, "err");
+      }
+    } finally {
+      btns.forEach((b) => { b.disabled = false; });
+    }
+  }
+
   // ==================== TAB 6: ASK (READ-ONLY) ====================
+
+  function pickPreferredModel(models) {
+    if (!models || !models.length) return "";
+    const preferredOrder = ["qwen3:8b", "qwen3:4b", "qwen3:14b", "qwen3", "llama3.1:8b", "llama3:8b"];
+    for (const pref of preferredOrder) {
+      const exact = models.find((m) => String(m).toLowerCase() === pref);
+      if (exact) return exact;
+    }
+    const qwenMatch = models.find((m) => String(m).toLowerCase().startsWith("qwen3"));
+    if (qwenMatch) return qwenMatch;
+    return String(models[0]);
+  }
+
+  function renderOnboardingBar(mode) {
+    const bar = $("llm-onboarding-bar");
+    const txt = $("llm-onboarding-text");
+    if (!bar || !txt) return;
+    if (STATE.onboardingDismissed || mode === "ready") {
+      bar.classList.add("hidden");
+      return;
+    }
+    if (mode === "ollama_no_models") {
+      txt.innerHTML =
+        "<strong>Local Ollama is online, but no models are pulled yet.</strong> " +
+        "Run <code>ollama pull qwen3:8b</code> (or <code>ollama pull qwen3:4b</code> for lighter laptops) to enable Local AI Classification &amp; Ask. " +
+        "<em>Tier 0 Deterministic mode (CSV tie-outs, guardrails, Schedule C, 1099-NEC, 1040-ES) works 100% right now without AI.</em>";
+    } else {
+      txt.innerHTML =
+        "<strong>Optional Local AI not detected on localhost.</strong> " +
+        "Install Ollama and run <code>ollama pull qwen3:8b</code> (or <code>ollama pull qwen3:4b</code>) for private offline AI. " +
+        "<em>Tier 0 Deterministic mode works immediately without AI.</em>";
+    }
+    bar.classList.remove("hidden");
+  }
 
   async function detectLlms() {
     try {
       const res = await api("/api/llms");
+      const endpoints = res.endpoints || [];
+      STATE.llmEndpoints = endpoints;
       const el = $("llm-detected");
       const pill = $("pill-ai-status");
-      if (res.endpoints && res.endpoints.length) {
-        $("llm-url").value = res.endpoints[0].base_url;
-        $("classify-llm-url").value = res.endpoints[0].base_url;
-        const names = res.endpoints.map((e) => e.name).join(", ");
-        el.innerHTML = '<span class="badge-ok">DETECTED LOCAL LLM: ' + esc(names) + "</span>";
-        pill.className = "pill pill-ok";
-        pill.textContent = "Local AI Ready: " + names;
+
+      // Collect all unique installed models across endpoints
+      const allModels = [];
+      const seen = new Set();
+      endpoints.forEach((ep) => {
+        (ep.models || []).forEach((m) => {
+          const clean = String(m || "").trim();
+          if (clean && !seen.has(clean)) {
+            seen.add(clean);
+            allModels.push(clean);
+          }
+        });
+      });
+      STATE.detectedModels = allModels;
+
+      const datalist = $("detected-llm-models");
+      if (datalist) {
+        datalist.innerHTML = allModels.map((m) => '<option value="' + esc(m) + '"></option>').join("");
+      }
+
+      if (endpoints.length) {
+        const epWithModels = endpoints.find((e) => e.models && e.models.length) || endpoints[0];
+        $("llm-url").value = epWithModels.base_url;
+        $("classify-llm-url").value = epWithModels.base_url;
+
+        const bestModel = pickPreferredModel(epWithModels.models || allModels);
+        if (bestModel) {
+          $("llm-model").value = bestModel;
+          $("classify-llm-model").value = bestModel;
+          const modelPreview = allModels.slice(0, 4).join(", ") + (allModels.length > 4 ? " +" + (allModels.length - 4) + " more" : "");
+          el.innerHTML =
+            '<span class="badge-ok">LOCAL AI READY: ' + esc(epWithModels.name) + " · " + esc(bestModel) + "</span> " +
+            '<span class="hint">Detected models: ' + esc(modelPreview) + "</span>";
+          pill.className = "pill pill-ok";
+          pill.textContent = "Local AI Ready: " + bestModel;
+          renderOnboardingBar("ready");
+        } else {
+          const names = endpoints.map((e) => e.name).join(", ");
+          el.innerHTML =
+            '<span class="badge-warn">ONLINE (0 MODELS): ' + esc(names) + "</span> " +
+            '<span class="hint">Pull a small local model via <code>ollama pull qwen3:8b</code> or <code>ollama pull qwen3:4b</code>.</span>';
+          pill.className = "pill pill-warn";
+          pill.textContent = "Local AI: Pull Model";
+          renderOnboardingBar("ollama_no_models");
+        }
       } else {
         el.textContent = "No local LLM detected on localhost yet (Tier 0 deterministic workbench works 100% without an LLM).";
         pill.className = "pill pill-neutral";
         pill.textContent = "Tier 0: Deterministic";
+        renderOnboardingBar("offline");
       }
     } catch (_err) {
       // Non-fatal
@@ -1163,6 +1291,29 @@
     });
 
     $("btn-refresh-firm").addEventListener("click", loadFirmOverview);
+
+    // 1-Click Sample Client Demo loader (delegated across Firm Overview + empty states)
+    document.addEventListener("click", (e) => {
+      const demoBtn = e.target.closest('button[data-action="seed-demo"]');
+      if (demoBtn) {
+        loadSampleClient();
+      }
+    });
+
+    // Dismissible Local AI onboarding helper bar
+    $("btn-dismiss-onboarding").addEventListener("click", () => {
+      STATE.onboardingDismissed = true;
+      $("llm-onboarding-bar").classList.add("hidden");
+    });
+
+    // Prompt starter chips on Tab 6 (Ask)
+    $("ask-starter-chips").addEventListener("click", (e) => {
+      const chip = e.target.closest("button.chip-btn[data-prompt]");
+      if (!chip) return;
+      const input = $("chat-input");
+      input.value = chip.dataset.prompt || "";
+      input.focus();
+    });
 
     // New client modal triggers
     ["btn-open-new-client", "btn-firm-new-client", "btn-review-new-client"].forEach((id) => {
@@ -1409,12 +1560,13 @@
     $("btn-run-classifier").addEventListener("click", async () => {
       if (!STATE.activeSlug) return;
       setInlineError("queue-action-error", "");
-      showBanner("Running local loopback LLM classifier on uncovered payee groups...", "info");
+      showBanner("Running local LLM classifier on uncovered payee groups...", "info");
       try {
         const res = await api("/api/smb/classify", {
           slug: STATE.activeSlug,
           base_url: $("classify-llm-url").value.trim(),
           model: $("classify-llm-model").value.trim(),
+          allow_private_lan: $("classify-allow-lan").checked,
         });
         showBanner("Local AI classified " + (res.groups_processed || 0) + " group(s) (" + (res.rows_updated || 0) + " rows, cache hits: " + (res.cache_hits || 0) + "). Review each badge before approving.", "ok");
         await loadReviewTab();
@@ -1670,10 +1822,17 @@
           message: msg,
           history: STATE.chatHistory,
           allow_ledger_writes: $("chat-allow-writes").checked,
+          allow_private_lan: $("chat-allow-lan").checked,
           slug: STATE.activeSlug || null,
         });
         STATE.chatHistory.push({ role: "user", content: msg }, { role: "assistant", content: res.reply });
-        let html = '<div class="hit"><div class="hit-meta">Assistant Reply</div><div class="pre-wrap">' + esc(res.reply) + "</div></div>";
+        let html = '<div class="hit"><div class="hit-meta">Assistant Reply' +
+          (res.tool_scope ? " · " + esc(res.tool_scope.toUpperCase()) + " Mode" : "") +
+          '</div><div class="pre-wrap">' + esc(res.reply) + "</div></div>";
+        if (res.reasoning_trace && res.reasoning_trace.length) {
+          html += '<details class="reasoning-box"><summary>Model Reasoning Trace (' + esc(res.reasoning_trace.length) + ')</summary><pre class="code-out">' +
+            esc(res.reasoning_trace.join("\n---\n")) + "</pre></details>";
+        }
         if (res.tool_trace && res.tool_trace.length) {
           html += '<pre class="code-out">' + esc(JSON.stringify(res.tool_trace, null, 2)) + "</pre>";
         }

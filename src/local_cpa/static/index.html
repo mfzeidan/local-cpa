@@ -40,6 +40,11 @@
 
 <main class="workbench">
   <div id="global-banner" class="banner hidden" role="status" aria-live="polite"></div>
+  <div id="llm-onboarding-bar" class="onboarding-bar hidden" role="region" aria-label="Local AI Setup Helper">
+    <div id="llm-onboarding-text"></div>
+    <button type="button" class="btn-close" id="btn-dismiss-onboarding" aria-label="Dismiss Local AI setup tip">×</button>
+  </div>
+  <datalist id="detected-llm-models"></datalist>
 
   <!-- TAB 1: FIRM / HOME -->
   <section id="tab-firm" class="panel active">
@@ -59,6 +64,7 @@
           <p class="hint">Click any client row to open its isolated SQLite workspace (`~/.local-cpa/books/&lt;slug&gt;/books.sqlite`).</p>
         </div>
         <div class="btn-row">
+          <button type="button" class="btn btn-accent-sm" id="btn-seed-demo" data-action="seed-demo">Load Sample Client (Apex Plumbing Demo)</button>
           <button type="button" class="btn btn-sec" id="btn-refresh-firm">Refresh Dashboard</button>
           <button type="button" class="btn btn-primary" id="btn-firm-new-client">+ New Client Workspace</button>
         </div>
@@ -104,8 +110,11 @@
   <section id="tab-review" class="panel">
     <div id="review-no-client" class="card empty-state">
       <h2>Select or Create a Client Workspace</h2>
-      <p class="hint">Choose a client from the header switcher or create a new Schedule C workspace to import bank/card CSV statements and work the payee-grouped review queue.</p>
-      <button type="button" class="btn btn-primary" id="btn-review-new-client">+ New Client Workspace</button>
+      <p class="hint">Choose a client from the header switcher, load the 1-click sample client, or create a new Schedule C workspace to import bank/card CSV statements and work the payee-grouped review queue.</p>
+      <div class="btn-row btn-row-center">
+        <button type="button" class="btn btn-accent-sm" data-action="seed-demo">Load Sample Client (Apex Plumbing Demo)</button>
+        <button type="button" class="btn btn-primary" id="btn-review-new-client">+ New Client Workspace</button>
+      </div>
     </div>
 
     <div id="review-workspace-content" class="hidden">
@@ -256,7 +265,13 @@
           </div>
           <div class="toolbar-group">
             <label for="classify-llm-model">Model</label>
-            <input id="classify-llm-model" type="text" value="qwen3:8b" />
+            <input id="classify-llm-model" type="text" value="qwen3:8b" list="detected-llm-models" />
+          </div>
+          <div class="toolbar-group toolbar-check">
+            <label class="inline-check">
+              <input type="checkbox" id="classify-allow-lan" />
+              Allow Office LAN Server (e.g. Mac Mini)
+            </label>
           </div>
         </div>
 
@@ -272,6 +287,9 @@
     <div id="reconcile-no-client" class="card empty-state">
       <h2>Select a Client Workspace to Reconcile</h2>
       <p class="hint">Reconcile bank &amp; credit-card statements against GL balances with zero plugs allowed.</p>
+      <div class="btn-row btn-row-center mt-10">
+        <button type="button" class="btn btn-accent-sm" data-action="seed-demo">Load Sample Client (Apex Plumbing Demo)</button>
+      </div>
     </div>
 
     <div id="reconcile-workspace-content" class="hidden grid-2">
@@ -332,6 +350,9 @@
     <div id="reports-no-client" class="card empty-state">
       <h2>Select a Client Workspace to View Workpapers</h2>
       <p class="hint">Inspect Schedule C Tax-Line Lead Sheets with GL drill-down, Book vs. Tax P&amp;L, Virtual-Close Balance Sheet, and Trial Balance.</p>
+      <div class="btn-row btn-row-center mt-10">
+        <button type="button" class="btn btn-accent-sm" data-action="seed-demo">Load Sample Client (Apex Plumbing Demo)</button>
+      </div>
     </div>
 
     <div id="reports-workspace-content" class="hidden">
@@ -368,6 +389,9 @@
     <div id="tax-no-client" class="card empty-state">
       <h2>Select a Client Workspace for 1099s, 1040-ES &amp; Year-End Packet</h2>
       <p class="hint">Track W-9 status, compute year-keyed 1099-NEC worksheets ($600 TY2025 / $2,000 TY2026 OBBBA), plan 1040-ES safe harbor, and build immutable year-end CPA packets.</p>
+      <div class="btn-row btn-row-center mt-10">
+        <button type="button" class="btn btn-accent-sm" data-action="seed-demo">Load Sample Client (Apex Plumbing Demo)</button>
+      </div>
     </div>
 
     <div id="tax-workspace-content" class="hidden">
@@ -513,25 +537,43 @@
   <!-- TAB 6: ASK (READ-ONLY) -->
   <section id="tab-ask" class="panel">
     <div class="card">
-      <h2>Ask LocalCPA — Private Local LLM Q&amp;A (Loopback Only · Read-Only by Default)</h2>
-      <p class="hint">Connects strictly to <code>127.0.0.1</code> / <code>localhost</code> (ignores HTTP proxies and blocks redirects). Scoped to the active client workspace ledger (or default institutional ledger when in Firm View) plus local public-domain IRS/OMB RAG.</p>
+      <div class="card-head">
+        <div>
+          <h2>Ask LocalCPA — Private Local LLM Q&amp;A (Read-Only by Default)</h2>
+          <p class="hint">Connects strictly to <code>127.0.0.1</code> / <code>localhost</code> by default (ignores HTTP proxies and blocks redirects). When a client is selected, uses a compact 7-tool read-only SMB toolbelt tuned for 4B–8B local models.</p>
+        </div>
+        <span class="badge-info" id="ask-scope-badge">Scope: Institutional / Firm View</span>
+      </div>
       <div class="grid-2 mb-10">
         <div>
-          <label for="llm-url">Local Endpoint (127.0.0.1 only)</label>
-          <input id="llm-url" value="http://127.0.0.1:18080/v1" />
+          <label for="llm-url">Local Endpoint (127.0.0.1 or opt-in Office LAN)</label>
+          <input id="llm-url" type="text" value="http://127.0.0.1:11434/v1" />
         </div>
         <div>
           <label for="llm-model">Model Alias / Name</label>
-          <input id="llm-model" value="qwen3" />
+          <input id="llm-model" type="text" value="qwen3:8b" list="detected-llm-models" />
         </div>
       </div>
-      <label class="inline-check mb-10">
-        <input type="checkbox" id="chat-allow-writes" />
-        Allow AI chat to post entries directly to the ledger (off by default — calculators &amp; read-only queries always work)
-      </label>
+      <div class="ask-options-row mb-10">
+        <label class="inline-check">
+          <input type="checkbox" id="chat-allow-lan" />
+          Allow Office LAN Server (e.g. Mac Mini)
+        </label>
+        <label class="inline-check">
+          <input type="checkbox" id="chat-allow-writes" />
+          Allow AI chat to post entries in Institutional Firm View (SMB client Ask is always read-only)
+        </label>
+      </div>
       <div id="llm-detected" class="hint"></div>
-      <label for="chat-input">Ask an accounting, Schedule C, GASB, Single Audit, or tax question</label>
-      <textarea id="chat-input" class="textarea-sm" placeholder="e.g. Summarize our current Schedule C profit and check whether our 2026 Single Audit Type A threshold is $1M or $750K."></textarea>
+      <div id="ask-starter-chips" class="starter-chips hidden">
+        <span class="hint">Quick CPA prompts:</span>
+        <button type="button" class="chip-btn" data-prompt="Which vendors need a 2026 1099-NEC or W-9?">Which vendors need a 2026 1099-NEC or W-9?</button>
+        <button type="button" class="chip-btn" data-prompt="Summarize Schedule C net profit &amp; 50% meals add-back">Summarize Schedule C net profit &amp; 50% meals add-back</button>
+        <button type="button" class="chip-btn" data-prompt="What is our 1040-ES safe-harbor quarterly payment?">What is our 1040-ES safe-harbor quarterly payment?</button>
+        <button type="button" class="chip-btn" data-prompt="What items still need review or client answers?">What items still need review or client answers?</button>
+      </div>
+      <label for="chat-input">Ask an accounting, Schedule C, 1099-NEC, 1040-ES, GASB, or Single Audit question</label>
+      <textarea id="chat-input" class="textarea-sm" placeholder="e.g. Which vendors need a 2026 1099-NEC or W-9? Or summarize Schedule C net profit and 50% meals add-back."></textarea>
       <div class="btn-row mt-10">
         <button type="button" class="btn btn-primary" id="chat-send">Ask Local LLM</button>
         <button type="button" class="btn btn-sec" id="chat-clear">Clear History</button>
