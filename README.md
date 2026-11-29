@@ -2,17 +2,17 @@
 
 # LocalCPA
 
-**100% local, zero-cloud-egress deterministic accounting, US GAAP, GASB, Single Audit & Tax workbench for CPAs and local LLMs.**
+**Open-source, `IRC § 7216`-safe write-up, audit, and tax-planning workbench for Small Business CPAs — plus deterministic US GAAP, GASB governmental fund accounting, and OMB Single Audit tooling.**
 
 [![License](https://img.shields.io/badge/License-Apache_2.0-0f4c81.svg)](./LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776ab.svg)](./pyproject.toml)
 [![Dependencies](https://img.shields.io/badge/Dependencies-Zero_(stdlib)-065f46.svg)](./pyproject.toml)
 [![MCP](https://img.shields.io/badge/MCP-38_Typed_Tools-111827.svg)](./src/local_cpa/mcp_server.py)
-[![Privacy](https://img.shields.io/badge/Privacy-100%25_Local_%7C_IRC_7216_Friendly-065f46.svg)](#privacy--security-architecture)
+[![Privacy](https://img.shields.io/badge/Privacy-100%25_Local_%7C_IRC_7216_Safe-065f46.svg)](#privacy--security-architecture)
 
-*Keep the math out of the AI's head. Let an untouched local LLM read, classify, explain, and draft — while exact `Decimal` calculators, a tamper-evident hash-chained ledger, and cited public-domain rules guarantee every tie-out.*
+*Keep the math out of the AI's head. Turn messy client bank and card statements into reconciled, tied-out, Schedule C–mapped workpapers on `127.0.0.1` — with zero third-party cloud disclosure and zero per-client SaaS fees.*
 
-[Quickstart](#quickstart-3-easy-ways-to-use-localcpa) · [38 Tools](#whats-included-38-deterministic-tools) · [Benchmarks](#why-local-tools-beat-fine-tuning-reproducible-benchmarks) · [Local LLM Setup](#recommended-local-models-100-offline) · [Privacy](#privacy--security-architecture) · [Roadmap](#roadmap)
+[Quickstart](#quickstart-3-easy-ways-to-use-localcpa) · [Small Business CPA Workbench](#small-business-cpa-write-up-workbench-v03) · [3-Tier Hardware Model](#3-tier-local-hardware-model-no-gpu-gatekeeping) · [38 Institutional Tools](#whats-included-38-deterministic-tools) · [Benchmarks](#why-local-tools-beat-fine-tuning-reproducible-benchmarks) · [Privacy & IRC § 7216](#privacy--security-architecture)
 
 </div>
 
@@ -20,23 +20,58 @@
 
 ## Why LocalCPA Exists
 
-CPAs, controllers, internal auditors, and municipal finance directors face two hard realities with AI today:
+Small Business CPAs, EAs, controllers, internal auditors, and municipal finance directors face two hard realities with AI and bookkeeping SaaS today:
 
-1. **Privacy & Liability (IRC § 7216):** Pasting client SSNs, K-1s, bank statements, or trial balances into consumer cloud chatbots is a non-starter for most practices.
-2. **LLMs Should Never Do Mental Accounting Math:** Even frontier models hallucinate present values, drop table rows, reverse debits and credits, or fudge bank reconciliations when forced to calculate in token space.
+1. **Privacy & `IRC § 7216` Liability:** Under `Treas. Reg. § 301.7216-1(b)(5)`, sending identifiable client Tax Return Information (TRI) — bank statements, K-1s, SSNs, or trial balances — to *any* third-party cloud LLM API (even hosted open-weight APIs) is a third-party disclosure that triggers standalone written taxpayer consent (`Rev. Proc. 2013-14`). Keeping processing strictly on `127.0.0.1` (or your firewalled office LAN) means **zero third-party disclosure occurs**.
+2. **LLMs Should Never Do Mental Accounting Math:** Even frontier models hallucinate present values, drop CSV rows, reverse debits and credits, or fudge bank reconciliations when forced to calculate in token space.
 
-**LocalCPA** solves both with a **zero-dependency, Apache-2.0 local workbench** that runs completely offline on your laptop, office workstation, or Mac Studio — including the **first open-source deterministic toolset for GASB governmental fund accounting and OMB `2 CFR Part 200` Single Audits**.
+**LocalCPA** solves both with a **zero-dependency, Apache-2.0 local workbench** that runs 100% offline on any laptop or office workstation — pairing a complete **Small Business CPA catch-up write-up & tax-planning loop** with the **only open-source deterministic toolset for GASB governmental fund accounting and OMB `2 CFR Part 200` Single Audits**.
 
 ```mermaid
 flowchart LR
-    U["CPA / Controller / Auditor"] --> UI["Browser UI (local-cpa web)<br/>or MCP Client (Claude / Cursor / omp)"]
-    UI --> LLM["Untouched Local LLM<br/>Qwen3-14B / Qwen3.8-27B<br/>(127.0.0.1 only)"]
-    LLM <-->|38 Typed Tools| MCP["LocalCPA Engine (Zero Cloud Egress)"]
-    MCP --> C["23 Exact Decimal Calculators<br/>US GAAP · GASB · Single Audit · Tax · Audit MUS"]
-    MCP --> L["Append-Only SQLite Ledger & Audit Intake<br/>Integer Cents · Hash Chain · Encumbrances · CSV/JET"]
-    MCP --> R["Local Hybrid Standards RAG<br/>BM25 + Bigram TF-IDF RRF"]
-    L --> W["Git-Diffable Workpapers<br/>Beancount · CSV · Markdown TB"]
+    U["CPA / EA / Auditor"] --> UI["Offline Browser Workbench (local-cpa web)<br/>Strict CSP · Zero CDN · 127.0.0.1 Only"]
+    UI --> W["Multi-Client Workspaces<br/>~/.local-cpa/books/&lt;slug&gt;/books.sqlite"]
+    UI --> D["Deterministic Engine (Tier 0 — Zero LLM)<br/>Tie-Outs · Guardrails · Open US Merchant Pack"]
+    UI -. "Optional Tier 1/2 (127.0.0.1)" .-> LLM["Untouched Local LLM<br/>Qwen3-4B / 8B / 14B / 27B"]
+    W --> L["Append-Only Schema v2 SQLite Ledger<br/>Integer Cents · Hash Chain · Period Locks"]
+    W --> P["Workpapers &amp; Year-End Packet (.zip)<br/>Schedule C Lead Sheet · 1099-NEC · 1040-ES · Recons"]
+    D --> C["38 Deterministic GAAP / GASB / Audit / Tax Tools<br/>+ Local Hybrid Standards RAG"]
 ```
+
+---
+
+## Small Business CPA Write-Up Workbench (`v0.3`)
+
+Built around the real catch-up and monthly write-up loop for Schedule C / single-member LLC clients — **client statements in → reconciled, tied-out, tax-mapped workpapers out**, ready to key into Drake, Lacerte, ProConnect, UltraTax, or open tax-filing engines:
+
+- **Multi-Client Workspaces & Firm Rules:** Isolated per-client SQLite files (`~/.local-cpa/books/<slug>/books.sqlite`, `0600` permissions) plus `~/.local-cpa/firm/firm.sqlite` for cross-client merchant rules and the **Firm Overview Dashboard**.
+- **Exact Integer-Cent Statement Tie-Outs & Continuity:** Stateful CSV intake with saved column & sign presets (`positive_inflow`, `positive_outflow`, `split_dr_cr`), exact `Opening + Σ = Closing` cent verification, prior-statement date/balance continuity checks, cross-batch dedupe, and `duplicate_ordinal` handling so legitimate same-day repeat charges never deadlock intake.
+- **Built-In CPA Guardrails & Open US Merchant Pack:**
+  - **Transfers & Credit-Card Payments (`XFER`):** Pairs equal-and-opposite legs within `±4` days into one hash-chained journal entry (`XFER:<fp1>:<fp2>`) or routes unmatched legs to `1099 Transfers Clearing`.
+  - **Commingled Personal Spending (`DRAW`):** 1-keystroke `Owner Draw / Personal` (`3200` / `3100`, 0% tax impact) keeps bank reconciliations exact without polluting Schedule C.
+  - **1099-K Net Processor Gross-Up:** Flags `STRIPE`, `SQUARE`, `SHOPIFY`, `TOAST`, and `PAYPAL` payouts for algebraic mixed-sign gross-up (`+$1,000` Gross Receipts + `-$29` Merchant Fees = `+$971` Cash).
+  - **Split-Required Auto-Approve Blocklist:** Payroll (`GUSTO`, `ADP`, `PAYCHEX`), loans, IRS/state tax payments, checks/ATM, and multi-category retailers (`AMAZON`, `COSTCO`, `WALMART`, `TARGET`, `VENMO`, `ZELLE`) can never receive `auto_approve=1` rules.
+  - **`$2,500` De Minimis Capitalization Flag:** Surfaces large purchases (`>= $2,500`) for `Treas. Reg. § 1.263(a)-1(f)` safe-harbor review.
+- **Keyboard-First Payee-Grouped Review Queue:** Review dozens of transactions per merchant in one decision (`/` account picker, `Enter` approve, `r` approve + save client/firm rule, `d` owner draw, `x` transfer, `s` split/gross-up, `q` ask client). Bulk Accept applies **only** to deterministic `Client Rule`, `Firm Rule`, and `History` hits — never `Local LLM` or `Merchant Pack` suggestions.
+- **Zero-Plug Reconciliations & Period Locks:** Finalize per-account statement reconciliations only when `variance == $0.00`, zero unposted rows remain, and `verify_chain()` passes; `hard_lock` enforces a SQLite trigger blocking backdated inserts.
+- **CPA Workpapers & Year-End Packet (`.zip`):**
+  - **Schedule C Tax-Line Lead Sheet** (Parts I, II, III, V, M-1 Book-to-Tax Bridge with `50%` meals `IRC § 274(n)` & `0%` penalties `IRC § 162(f)`, Owner Equity Memo, and click-to-drill-down General Ledger).
+  - **Date-Range P&L (Book vs. Tax)** and **Cumulative Balance Sheet (Virtual Close)**.
+  - **Form 1099-NEC Prep Worksheet & W-9 Chase List** (year-keyed `$600` TY2025 vs. `$2,000` TY2026 OBBBA; excludes credit card/TPSO `1099-K` rails; includes ACH/Zelle/check/wire; applies corporate exemptions with legal/medical override).
+  - **Form 1040-ES Safe-Harbor Planner** (*Planning Worksheet — Not a Tax Return*: compares `100%`/`110%` prior-year safe harbor vs. `90%` current-year projected federal tax).
+  - **Immutable Year-End CPA Workpaper Packet (`.zip`)** with SHA-256 `MANIFEST.json` bound to the verified ledger `head_hash`.
+
+---
+
+## 3-Tier Local Hardware Model (No GPU Gatekeeping)
+
+Write-up payee classification is a short-context, `thinking=off`, enum-constrained task (`~1.5K` input tokens), so **Tier 0 needs zero LLM and zero GPU**:
+
+| Tier | Hardware | What Runs | Expected Speed (1,200 txns / ~150 payees) |
+|---|---|---|---|
+| **Tier 0: Deterministic Only** | Any 8 GB Windows/Mac office PC (no LLM installed) | Exact cent tie-outs, continuity checks, transfer pairing, Guardrail detectors, bundled **Open US Merchant Pack**, firm/client rules, keyboard payee-group review, Schedule C Lead Sheet, 1099-NEC & Year-End `.zip` packet | **Instant (`<1s`)**; CPA codes unfamiliar local payees once |
+| **Tier 1: Laptop Local AI** | Standard 16 GB laptop + Ollama / `llama.cpp` (`Qwen3-4B` or `8B`) | Tier 0 + stateless loopback enum-constrained classifier (`thinking=off`, `temperature=0`, logprob / 2-pass calibrated confidence, `llm_runs` cache; **never auto-posts**) | **~1–3 min** |
+| **Tier 2: Office "CPA Box"** | 24–64 GB Mac Mini / Studio or GPU workstation on office LAN | Tier 1 + `Qwen3-14B` / `Qwen3.8-27B` multi-turn read-only `Ask` & technical GAAP/GASB/Tax reasoning | **Seconds** |
 
 ---
 
@@ -52,60 +87,72 @@ pip install -e .
 # pip install -e '.[pdf]'
 ```
 
-### Option 1 — Offline Browser App *(Easiest for CPAs & Non-Developers)*
+### Option 1 — Offline Browser Workbench *(Easiest for CPAs & Staff)*
 
 ```bash
 local-cpa web
 ```
 
-Opens **`http://127.0.0.1:8742`** locally with **zero external CDN calls** (works even with Wi-Fi turned off):
-- **Calculators tab:** Point-and-click all 23 exact-`Decimal` US GAAP, GASB, Single Audit, Audit MUS, Inventory, Payroll, and Federal Tax calculators with balanced journal entry tie-outs.
-- **Append-Only Ledger tab:** Initialize Commercial GAAP or GASB Municipal books, post balanced entries, verify the SHA-256 / HMAC audit hash chain, and export **Beancount**, **CSV**, or **Markdown Trial Balance** workpapers in one click.
-- **Standards Search tab:** Local Hybrid BM25 + TF-IDF search over public-domain OMB `2 CFR Part 200`, SEC SABs, and IRS Publications.
-- **Private Local AI Chat tab:** Auto-detects `llama.cpp`, `Ollama`, or `LM Studio` strictly on `127.0.0.1` and runs automatic multi-turn deterministic tool calls with full JSON proof traces.
+Opens **`http://127.0.0.1:8742`** locally with **strict CSP (zero `'unsafe-inline'`, zero external CDN calls)** and works 100% offline:
+1. **Firm / Home:** Multi-client Firm Overview Dashboard, active client checklist, and append-only period lock controls.
+2. **Statements & Review:** Bank/Card setup, `25 MiB` drag-and-drop CSV intake with tie-out/continuity banners, keyboard-first payee-grouped review queue, optional local AI classifier, and atomic batch posting.
+3. **Reconcile:** Per-account zero-plug reconciliation tie-out and immutable sign-off history.
+4. **Workpapers & Reports:** Schedule C Tax-Line Lead Sheet (with GL drill-down), Book vs. Tax P&L, Virtual-Close Balance Sheet, and Trial Balance.
+5. **1099s & Tax Planner:** Vendor/W-9 directory, year-keyed 1099-NEC Worksheet, 1040-ES Safe-Harbor Planner, `Ask Client` export, and 1-click `.zip` Year-End Packet download.
+6. **Ask (Read-Only):** Loopback-only local LLM Q&A scoped to the active workspace and public-domain RAG.
+7. **Institutional / Advanced:** All 23 deterministic GAAP/GASB/Single Audit/MUS calculators, manual/GASB ledger tools, and Hybrid Standards RAG.
 
-### Option 2 — 1-Command MCP Setup *(Claude Desktop, Cursor, `omp`, or Any MCP Client)*
+### Option 2 — Scriptable CLI *(Small Business Write-Up & Audit Automation)*
 
 ```bash
-# Auto-detects path, backs up your existing config (.bak), and wires all 38 MCP tools:
-local-cpa setup --client claude   # supported: claude | cursor | omp | print
+# 1. Small Business CPA catch-up write-up workflow (Tier 0 — zero LLM required)
+local-cpa smb init-client --slug acme-2026 --name "Acme Plumbing LLC" --tax-year 2026 --status mfj --industry "Plumbing"
+local-cpa smb add-account --slug acme-2026 --code 1010 --name "Chase Checking" --kind checking --sign positive_inflow --opening 10000.00 --opening-date 2026-01-01
+local-cpa smb import-csv --slug acme-2026 --account-id 1 jan_checking.csv --opening 10000.00 --closing 12450.75
+local-cpa smb review-queue --slug acme-2026 --status needs_review
+local-cpa smb approve --slug acme-2026 --txn-ids 1,2 --account 6220 --create-rule --rule-scope firm
+local-cpa smb owner-draw --slug acme-2026 --txn-ids 3
+local-cpa smb post-ready --slug acme-2026
+local-cpa smb reconcile --slug acme-2026 --account-id 1 --start-date 2026-01-01 --end-date 2026-01-31 --opening 10000.00 --closing 12450.75 --finalize
+local-cpa smb schedule-c --slug acme-2026 --tax-year 2026
+local-cpa smb 1099-nec --slug acme-2026 --tax-year 2026
+local-cpa smb 1040-es --slug acme-2026 --tax-year 2026
+local-cpa smb packet --slug acme-2026 --tax-year 2026
 
-# Verify installation, hash chain, RAG index, and running local LLM servers:
+# 2. Institutional GASB / Single Audit / GAAP calculators & fund ledger
+local-cpa calc run calc_single_audit --json '{"total_federal_awards": 30000000, "low_risk_auditee": true}'
+local-cpa ledger init --template gasb-municipal
+local-cpa ledger budget --date 2026-07-01 --fund GF --est-rev 5000000 --approp 4800000
+local-cpa ledger verify-chain
+local-cpa rag fetch-public --html-only
+```
+
+### Option 3 — MCP Server Setup *(Local-First & `IRC § 7216`-Aware)*
+
+```bash
+# Local-only MCP client (zero third-party cloud egress):
+local-cpa setup --client omp
+
+# Preview config for any MCP client (read-only ledger writes by default unless --allow-direct-post is passed):
+local-cpa setup --client print
+
+# Cloud-backed MCP clients (Claude Desktop / Cursor) send MCP tool outputs to third-party cloud servers.
+# Under IRC § 7216 / Treas. Reg. § 301.7216-1(b)(5), NEVER expose unconsented live client TRI to cloud MCP clients!
+# Writing Claude or Cursor configs requires explicit acknowledgment:
+local-cpa setup --client claude --dry-run
+local-cpa setup --client claude --acknowledge-cloud-egress
+
+# Verify installation, hash chain, RAG index, and local LLM servers:
 local-cpa doctor
 ```
 
-LocalCPA also exposes its battle-tested CPA system prompt (`cpa_workbench_prompt`) directly via MCP `prompts/get` — enforcing zero mental math, mandatory `check_je` tie-outs, authoritative citations, and strict missing-data abstention. *(Use `--client print` for any other MCP-compatible client.)*
-
-### Option 3 — Scriptable CLI *(Month-End Pipelines & Audit Automation)*
-
-```bash
-# 1. OMB 2 CFR Part 200 (2024 Revision) Single Audit Type A/B & coverage check
-local-cpa calc run calc_single_audit \
-  --json '{"total_federal_awards": 30000000, "low_risk_auditee": true}'
-
-# 2. GASB 34 Governmental Funds -> Government-Wide Net Position bridge
-local-cpa calc run calc_gasb34 \
-  --json '{"fund_change": 125000, "cap_outlay": 480000, "depr": 190000, "bond_proceeds": 300000, "principal_repaid": 85000}'
-
-# 3. Append-Only GASB Municipal Ledger + Budgetary Encumbrances + Git-Diffable Export
-local-cpa ledger init --template gasb-municipal
-local-cpa ledger budget --date 2026-07-01 --fund GF --est-rev 5000000 --approp 4800000
-local-cpa ledger encumber --date 2026-07-15 --fund GF --amount 120000 --po PO-2026-01 --desc "Dump Truck"
-local-cpa ledger liquidate --date 2026-08-01 --fund GF --encumbered 120000 --actual 115000 --exp-acct 5800 --po PO-2026-01 --desc "Dump Truck Delivered"
-local-cpa ledger budget-vs-actual --fund GF
-local-cpa ledger verify-chain
-local-cpa ledger export --format beancount --fund GF
-
-# 4. Pull 100% public-domain US Gov standards (2 CFR 200 Subparts E & F + SEC SABs; zero extra deps)
-local-cpa rag fetch-public --html-only
-local-cpa rag search "2 CFR 200.501 Single Audit threshold"
-```
+By default, `local-cpa mcp` / `local-cpa-mcp` blocks direct ledger write tools (`allow_ledger_writes=False`) to protect against autonomous unreviewed posting; pass `--allow-direct-post` (or set `LOCAL_CPA_MCP_ALLOW_WRITES=1`) only when explicitly opting into direct MCP ledger writes.
 
 ---
 
 ## Why Local Tools Beat Fine-Tuning (Reproducible Benchmarks)
 
-> **Reproduce It Yourself:** All 30 original adversarial CPA/GASB/Tax traps and archived JSON receipts are bundled in [`benchmarks/red_team_30.py`](./benchmarks/red_team_30.py), [`benchmarks/README.md`](./benchmarks/README.md), and [`benchmarks/results/fair_8k_public_summary.json`](./benchmarks/results/fair_8k_public_summary.json).
+> **Reproduce It Yourself:** All 30 original adversarial CPA/GASB/Tax traps, the synthetic 12-month SMB write-up benchmark (`benchmarks/smb_writeup_bench.py`), and archived JSON receipts are bundled in [`benchmarks/red_team_30.py`](./benchmarks/red_team_30.py), [`benchmarks/README.md`](./benchmarks/README.md), and [`benchmarks/results/fair_8k_public_summary.json`](./benchmarks/results/fair_8k_public_summary.json).
 
 Before building LocalCPA, we evaluated untouched open-weight models (`Qwen3-14B`, `Qwen3.8-27B`) against our own domain fine-tunes (`v2`, `v3-SFT`) under an `8,192`-token output budget (RTX PRO 4500 Blackwell, `llama.cpp`):
 
@@ -179,54 +226,58 @@ Before building LocalCPA, we evaluated untouched open-weight models (`Qwen3-14B`
 | `calc_expr` | **Exact Decimal AST** | Safe arithmetic evaluator supporting `pv_annuity`, `pv_factor`, `pv_lump`, `fv_lump`, `pmt_amort` (zero `eval()`) |
 
 ### Append-Only NoCRUD Ledger & GASB Budgetary Control (`11` tools)
-- `ledger_init` · `ledger_post` · `ledger_reverse` · `ledger_trial_balance` · `ledger_verify_chain` · `ledger_gasb34_bridge`
+- `ledger_init` (`gasb-municipal` | `commercial` | `schedule-c-cash`) · `ledger_post` · `ledger_reverse` · `ledger_trial_balance` · `ledger_verify_chain` · `ledger_gasb34_bridge`
 - **GASB Budgetary & Encumbrance Lifecycle:** `ledger_post_budget` · `ledger_encumber` · `ledger_liquidate_encumbrance` · `ledger_budget_vs_actual`
 - **Reviewable Workpaper Exports:** `ledger_export` (`beancount` | `csv` | `markdown`)
 
 ### Local Hybrid Standards RAG (`2` tools)
-- `rag_search` · `rag_stats` — Pure-stdlib SQLite FTS5 BM25 + Word(1,2)-gram sublinear TF-IDF cosine similarity fused via Reciprocal Rank Fusion (RRF) with exact accounting/tax citation boosting.
+- `rag_search` · `rag_stats` — Pure-stdlib SQLite FTS5 BM25 + Word(1,2)-gram sublinear TF-IDF cosine similarity fused via Reciprocal Rank Fusion (RRF) with exact accounting/tax citation boosting (including IRS Schedule C Instructions, Instructions for Forms 1099-MISC/NEC, and Pub 463).
 
 ---
 
 ## Recommended Local Models (100% Offline)
 
-| Hardware Tier | Recommended Stock Model | Launch Script | Observed Trade-Offs (Base Model, `8K` Cap) |
+| Hardware Tier | Recommended Stock Model | Launch Script | Best Fit |
 |---|---|---|---|
-| **16–24 GB VRAM** or **Apple Silicon 16–32 GB** | `Qwen3-14B` (`Q8_0`) | [`configs/start_local_llama.sh`](./configs/start_local_llama.sh) | Fast, `87.4%` overall MMLU-285, virtually zero cutoffs (`1/285`) |
-| **32+ GB VRAM** or **Apple Silicon 64+ GB** | `Qwen3.8-27B` (`Q6_K`) | [`configs/start_local_llama.sh`](./configs/start_local_llama.sh) | `88.4%` overall MMLU-285 (`25` cutoffs at `8K`; `96.9%` on 260 finished Qs), `29/30` archived Red-Team-30 core |
+| **Tier 0 (Any 8 GB PC/Mac)** | *None required* | `local-cpa web` | Full deterministic write-up, tie-outs, guardrails, Merchant Pack, Schedule C, 1099-NEC, `.zip` workpaper packet |
+| **Tier 1 (16 GB RAM Laptop)** | `Qwen3-4B` or `Qwen3-8B` (Ollama / `llama.cpp`) | Ollama / `llama.cpp` | Stateless payee-group classification (`thinking=off`, `temperature=0`) |
+| **Tier 2 (16–32 GB Apple Silicon / 16–24 GB VRAM)** | `Qwen3-14B` (`Q8_0`) | [`configs/start_local_llama.sh`](./configs/start_local_llama.sh) | Fast multi-turn `Ask` & technical GAAP/GASB/Tax (`87.4%` MMLU-285, `1/285` cutoffs) |
+| **Tier 2+ (64 GB Apple Silicon / 32+ GB VRAM)** | `Qwen3.8-27B` (`Q6_K`) | [`configs/start_local_llama.sh`](./configs/start_local_llama.sh) | Deepest technical reasoning (`88.4%` MMLU-285, `29/30` archived Red-Team-30 core) |
 
-> **Tip:** Always run with `--n-predict 8192`, `--reasoning-preserve`, and `q8_0` KV cache (`-ctk q8_0 -ctv q8_0`). Tight `1K–2K` output caps artificially cut off reasoning models mid-thought.
+> **Tip for multi-turn technical reasoning (Tier 2):** Run with `--n-predict 8192`, `--reasoning-preserve`, and `q8_0` KV cache (`-ctk q8_0 -ctv q8_0`). For payee-group write-up classification (`local-cpa smb classify`), LocalCPA automatically sends `thinking=off` and `temperature=0` so `4B–8B` laptop models stay fast and deterministic.
 
 ---
 
 ## Privacy & Security Architecture
 
-- **Zero Cloud Egress & Strict Web UI Hardening:** Every calculator, SQLite ledger operation, RAG search, and browser tab executes locally. `local-cpa web` binds strictly to `127.0.0.1` (refusing non-loopback hosts without `--allow-remote-unsafe`), validates `Host` and `Origin` headers (blocking browser CSRF and DNS rebinding), requires `Content-Type: application/json`, injects a per-session random `X-LocalCPA-Token` (defending against browser cross-origin attacks; local processes running as the same OS user already have filesystem access to `~/.local-cpa`), and keeps AI chat **read-only by default** (ledger writes require explicit opt-in).
-- **Proxy-Free, Redirect-Blocked Loopback LLM Guard:** `local-cpa web`'s `/api/chat` client verifies DNS resolution stays strictly on loopback IPs (`127.0.0.1` / `::1`), bypasses `http_proxy` / `https_proxy` environment variables (`ProxyHandler({})`), and blocks all HTTP redirects.
-- **Confined MCP Paths & Read-Only Queries:** MCP `db_path` arguments are confined strictly inside `LOCAL_CPA_HOME` (`~/.local-cpa`), new ledger DBs are created with `0600` permissions, `ledger_init` refuses to write into a RAG index DB, and read-only ledger tools open SQLite in `mode=ro`.
-- **Tamper-Evident Append-Only Ledger (Schema v2):** On connections opened by LocalCPA (`PRAGMA recursive_triggers = ON`), SQLite `BEFORE UPDATE` / `BEFORE DELETE` triggers block plain updates/deletes and `INSERT OR REPLACE` across entries, lines, used accounts/funds, and locked metadata; `BEGIN IMMEDIATE` + `UNIQUE(prev_hash)` prevents concurrent chain forks. Schema v2 binds `chain_mode` (`sha256` or keyed `hmac-sha256` via `LOCAL_CPA_HMAC_KEY`) and hashes entry metadata + fund/account types into every entry. *(Security boundary: direct raw `sqlite3` CLI access with default pragmas can bypass SQLite triggers, and an unkeyed local SQLite file or tail truncation cannot be detected without an external anchor — use `LOCAL_CPA_HMAC_KEY` and Git-committed Beancount exports for external tamper detection.)*
-- **Clean Public-Domain Corpus (`17 U.S.C. § 105`):** `local-cpa rag fetch-public` fetches *only* official US Government publications (live dated eCFR `2 CFR Part 200` Subparts E & F, SEC SABs, IRS Publications). Zero copyrighted third-party standards or exam banks.
+- **Zero Cloud Egress & Strict Web UI Hardening:** Every calculator, SQLite ledger operation, SMB write-up action, RAG search, and browser tab executes locally. `local-cpa web` binds strictly to `127.0.0.1` (refusing non-loopback hosts without `--allow-remote-unsafe`), serves extracted static assets from `src/local_cpa/static/` under a strict CSP with **zero `'unsafe-inline'`** (`default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'`), validates `Host` and `Origin` headers, enforces `X-LocalCPA-Token` on `/api/*`, caps JSON POSTs at `1 MiB` and CSV statement uploads strictly at `25 MiB` (`text/csv` / `application/octet-stream`), and confines every SMB request via validated `workspace_slug` (never accepting raw filesystem paths over HTTP).
+- **`IRC § 7216` Cloud MCP Disclosure Guard:** Cloud-backed MCP clients (`claude`, `cursor`) transmit tool outputs to third-party cloud servers and are **never** zero-egress. `local-cpa setup --client claude|cursor` blocks config writes unless `--acknowledge-cloud-egress` is explicitly passed, and `local-cpa-mcp` defaults to read-only ledger writes (`--allow-direct-post` required to enable writes).
+- **Proxy-Free, Redirect-Blocked Loopback LLM Guard:** Both `/api/chat` and `classifier.py` verify DNS resolution stays strictly on loopback IPs (`127.0.0.1` / `::1`) by default, bypass `http_proxy` / `https_proxy` environment variables (`ProxyHandler({})`), and block all HTTP redirects.
+- **Tamper-Evident Append-Only Ledger (Schema v2 + SMB v1 Sidecar):** On connections opened by LocalCPA (`PRAGMA recursive_triggers = ON`), SQLite `BEFORE UPDATE` / `BEFORE DELETE` triggers protect `journal_entries`, `journal_lines`, `bank_txns`, `import_batches`, `source_documents`, `entry_links`, `review_events`, `llm_runs`, finalized `recon_statements`, and `period_locks` (with `hard_lock` blocking backdated entries). `BEGIN IMMEDIATE` + `UNIQUE(prev_hash)` prevents concurrent chain forks. New ledgers are created with `0600` permissions and support keyed `hmac-sha256` via `LOCAL_CPA_HMAC_KEY`.
+- **Clean Public-Domain Corpus (`17 U.S.C. § 105`):** `local-cpa rag fetch-public` fetches *only* official US Government publications (live dated eCFR `2 CFR Part 200` Subparts E & F, SEC SABs, IRS Publications & Instructions). Zero copyrighted third-party standards or exam banks.
 
 ---
 
 ## Roadmap
 
-- [x] **v0.1.0:** 17 exact-`Decimal` US GAAP / GASB / Single Audit / Tax calculators (strict decimal-or-percent rate parsing), tamper-evident append-only SQLite ledger with GASB encumbrances & formula-safe CSV/Beancount/Markdown exports, Hybrid RAG, 30-tool hardened MCP server, `local-cpa setup` / `doctor`, and security-hardened offline browser UI (`local-cpa web`).
-- [ ] **v0.2.0 — Reproducible Benchmarks, Full 1040 Engine & Local PDF Intake:** Add reproducible `benchmarks/` scripts, expand `calc_tax1040` with Schedule SE / LTCG / NIIT / credits for `TaxCalcBench`, and add local `pdfplumber` + IBM `Docling` bank-statement & invoice parsing with zero-trust tie-outs and human-review exception queues.
-- [ ] **v0.3.0 — Open GASB & Audit Benchmark (`GASB-Bench`):** Publish the first public-domain governmental fund-accounting & Single Audit LLM benchmark built on official open municipal ledgers (`MA CTHRU`, `DataSF`, `Checkbook L.A.`, `GSA FAC`) alongside `FinancialAuditBench`.
+- [x] **v0.1.0 – v0.2.0:** 23 exact-`Decimal` US GAAP / GASB / Single Audit / Tax / Audit MUS calculators, tamper-evident Schema v2 append-only SQLite ledger with GASB encumbrances, Hybrid RAG, 38-tool hardened MCP server, and offline browser UI.
+- [x] **v0.3.0 — Small Business CPA Write-Up Workbench:** Multi-client workspaces + `firm.sqlite` cross-client rules, `schedule-c-cash` chart & tax-line/deductibility map, stateful CSV intake with exact cent tie-outs & continuity checks, Guardrail detectors + bundled Open US Merchant Pack, keyboard-first Payee-Grouped Review Queue, optional stateless Local LLM classifier, zero-plug reconciliations, period locks, Schedule C Lead Sheet, Book vs. Tax P&L, Virtual-Close Balance Sheet, year-keyed 1099-NEC Worksheet (`$600` TY25 / `$2,000` TY26), 1040-ES Safe-Harbor Planner, immutable `.zip` Year-End CPA Workpaper Packet, strict-CSP static Web UI, and `IRC § 7216` MCP hardening.
+- [ ] **v0.4.0 — Monthly CAS & PDF Intake:** Optional MIT-licensed `pdfplumber` digital bank-statement parser, receipt drop & exact-cent matching, Direct-Method Cash Flow statement, and anomaly prose explanations.
+- [ ] **v0.5.0 — S-Corp / Partnership / Desktop Installers:** Form 1120-S, Form 1065, and Schedule E templates, preparer → reviewer two-step sign-off, local Vision OCR for scanned receipts, and signed Windows/macOS installers.
 
 ---
 
 ## Community & Contributing
 
-Have a feature request, accounting edge case, or new calculator idea? Open a **GitHub Issue or Discussion** (see [CONTRIBUTING.md](./CONTRIBUTING.md)) — every PR is tested with `python -m unittest discover -s tests -v`.
+Have a feature request, accounting edge case, or merchant pack addition? Open a **GitHub Issue or Discussion** (see [CONTRIBUTING.md](./CONTRIBUTING.md)) — every PR is tested with `python3 -m unittest discover -s tests -v`.
 
 ---
 
 ## Professional, Tax & Legal Disclaimer
 
-**LocalCPA is open-source software built *for* CPAs, auditors, governmental finance officers, and accounting teams — it is NOT a licensed CPA firm and does NOT provide accounting, tax, audit, attestation, or legal advice.**
+**LocalCPA is open-source software built *for* CPAs, EAs, auditors, governmental finance officers, and accounting teams — it is NOT a licensed CPA firm and does NOT provide accounting, tax, audit, attestation, or legal advice.**
 
-- **Tax Calculator Scope (`calc_tax1040`):** Uses hardcoded **2025 & 2026** IRS statutory ordinary-income brackets, standard deductions, and OBBBA SALT cap rules. It computes **federal ordinary-income bracket tax only** and explicitly omits the **2026 OBBBA 35%-bracket itemized-deduction benefit cap for 37%-bracket filers (IRC § 68)**, AMT, tax credits, and state/local taxes (use `calc_schedule_se`, `calc_cap_gains`, and `calc_qbi_199a` separately for SE tax, LTCG/NIIT, and QBI).
+- **Complementary to Tax-Filing Software:** LocalCPA prepares tied-out books, Schedule C Lead Sheets, 1099-NEC Prep Worksheets, 1040-ES Planning Worksheets, and immutable CPA workpaper binders — it is not an IRS e-filing engine.
+- **Tax Calculator Scope (`calc_tax1040` & `1040-ES`):** Uses hardcoded **2025 & 2026** IRS statutory ordinary-income brackets, standard deductions, and OBBBA rules. `calc_tax1040` computes **federal ordinary-income bracket tax only** and explicitly omits the **2026 OBBBA 35%-bracket itemized-deduction benefit cap for 37%-bracket filers (IRC § 68)**, AMT, tax credits, and state/local taxes.
 - **Rate Conventions:** All calculators require unambiguous decimal fractions in `[0, 1]` (e.g., `0.01` for 1%, `0.06` for 6%) or explicit percent strings (e.g., `"1%"`, `"6%"`).
 - All schedules, reconciliations, tax estimates, and draft journal entries must be independently reviewed and approved by a qualified professional before reliance or filing. Licensed under the [Apache License 2.0](./LICENSE).

@@ -2,10 +2,13 @@
 LocalCPA Zero-Dependency Local Browser Workbench (`local-cpa web`).
 - Pure Python stdlib (`http.server` + `urllib`) — zero npm, zero CDN, works 100% air-gapped/offline
 - Strictly binds to 127.0.0.1 unless --allow-remote-unsafe is explicitly passed
+- Static assets loaded from `src/local_cpa/static/` with strict CSP (ZERO 'unsafe-inline')
 - Security hardened:
   * Per-session random token required (`X-LocalCPA-Token`) on all `/api/*` endpoints (blocks CSRF & unauthorized local calls)
   * Strict `Host` header allowlist (blocks DNS rebinding)
-  * Strict `Origin` header check + `Content-Type: application/json` enforcement on all POSTs
+  * Strict `Origin` header check + `Content-Type: application/json` enforcement on JSON POSTs
+  * Dedicated `25 MiB` upload route (`POST /api/smb/import-csv`) with strict `text/csv` / `application/octet-stream` check
+  * Server-side workspace slug confinement via `validate_workspace_slug` / `resolve_workspace_paths`
   * Proxy-bypassing (`ProxyHandler({})`), redirect-blocking, IP-verified loopback opener for `/api/chat`
   * Chat tool-calling defaults to read-only (`allow_ledger_writes=False`) unless explicitly opted in
 """
@@ -14,6 +17,7 @@ from __future__ import annotations
 import hmac
 import ipaddress
 import json
+import re
 import secrets
 import socket
 import sys
@@ -27,7 +31,10 @@ from typing import Any, Dict, List, Optional
 
 from . import __version__, get_default_ledger_path, get_default_rag_db_path
 from .calc import TOOL_DEFINITIONS as CALC_TOOLS, dispatch_calc, to_bool
+from .classifier import classify_uncovered_payees
 from .ledger import (
+    _safe_rollback,
+    _utc_now_iso,
     budget_vs_actual,
     encumber,
     export_beancount,
@@ -37,14 +44,80 @@ from .ledger import (
     init_ledger,
     post_budget,
     post_entry,
+    to_cents,
     trial_balance,
+    validate_iso_date,
     verify_chain,
 )
 from .mcp_server import LEDGER_WRITE_TOOLS, MCP_TOOLS, handle_tool_call, load_system_prompt
+from .packet import build_year_end_packet
 from .rag import rag_stats, search_index
+from .reconcile import (
+    compute_reconciliation,
+    finalize_reconciliation,
+    list_reconciliations,
+    save_draft_reconciliation,
+)
+from .reports import (
+    balance_sheet,
+    estimate_1040_es_safe_harbor,
+    firm_overview_dashboard,
+    general_ledger_detail,
+    profit_and_loss,
+    schedule_c_lead_sheet,
+)
+from .review import (
+    approve_transactions,
+    exclude_duplicate,
+    flag_ask_client,
+    get_review_queue,
+    is_auto_approve_blocked,
+    list_rules,
+    list_vendors,
+    mark_owner_draw,
+    mark_transfer,
+    post_ready_transactions,
+    reclass_posted_entry,
+    resolve_client_answer,
+    reverse_and_reopen_txn,
+    split_transaction,
+    upsert_rule,
+    upsert_vendor,
+)
+from .schema_smb import ensure_smb_schema, get_active_period_lock, has_smb_schema, set_period_lock
 from .setup_wizard import detect_local_llm_endpoints
+from .smb_intake import import_bank_csv, list_import_batches, pair_transfers
+from .tax_1099 import compute_1099_nec_worksheet, export_ask_client_sheet
+from .workspaces import (
+    VALID_FILING_STATUSES,
+    add_bank_account,
+    create_workspace,
+    get_workspace,
+    list_bank_accounts,
+    list_workspaces,
+    open_workspace_ledger,
+    open_workspace_ledger_ro,
+    resolve_workspace_paths,
+    validate_workspace_slug,
+)
 
-MAX_BODY_BYTES = 1_048_576  # 1 MiB
+MAX_BODY_BYTES = 1_048_576  # 1 MiB for JSON API calls
+MAX_UPLOAD_BYTES = 26_214_400  # 25 MiB strictly for CSV statement uploads
+
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+STATIC_FILES: Dict[str, str] = {
+    "styles.css": "text/css; charset=utf-8",
+    "app.js": "application/javascript; charset=utf-8",
+}
+STRICT_CSP = (
+    "default-src 'self'; "
+    "script-src 'self'; "
+    "style-src 'self'; "
+    "img-src 'self' data:; "
+    "connect-src 'self'; "
+    "frame-ancestors 'none'"
+)
+SAFE_BULK_SOURCES = frozenset({"client_rule", "firm_rule", "history"})
 
 CALC_EXAMPLES: Dict[str, Dict[str, Any]] = {
     "calc_single_audit": {
@@ -97,6 +170,18 @@ CALC_EXAMPLES: Dict[str, Dict[str, Any]] = {
     },
     "calc_expr": {"expr": "pv_annuity($50,000, 0.06, 5)"},
 }
+
+
+class _PayloadTooLargeError(Exception):
+    pass
+
+
+class _UnsupportedMediaTypeError(Exception):
+    pass
+
+
+class _NotFoundError(Exception):
+    pass
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -228,386 +313,307 @@ def run_local_llm_chat(
     return {"reply": "Reached maximum tool-call turns; inspect tool_trace above.", "tool_trace": tool_trace}
 
 
-HTML_PAGE_TEMPLATE = """<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>LocalCPA — Offline Accounting, GASB &amp; Audit Workbench</title>
-<style>
-  :root {
-    --bg: #f6f7f9; --card: #ffffff; --ink: #111827; --muted: #4b5563;
-    --line: #e5e7eb; --accent: #0f4c81; --accent2: #0b3a63;
-    --ok: #065f46; --ok-bg: #ecfdf5; --err: #991b1b; --err-bg: #fef2f2;
-    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-  }
-  * { box-sizing: border-box; }
-  body { margin: 0; font-family: var(--sans); background: var(--bg); color: var(--ink); }
-  header {
-    background: var(--ink); color: #fff; padding: 14px 24px;
-    display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px;
-  }
-  .brand { font-weight: 700; font-size: 18px; letter-spacing: -0.01em; }
-  .pill { font-size: 12px; padding: 4px 10px; border-radius: 999px; background: #065f46; color: #ecfdf5; font-weight: 600; }
-  nav { display: flex; gap: 6px; background: #fff; border-bottom: 1px solid var(--line); padding: 8px 24px; flex-wrap: wrap; }
-  nav button {
-    border: 1px solid transparent; background: transparent; padding: 8px 14px; border-radius: 8px;
-    cursor: pointer; font-weight: 600; color: var(--muted); font-size: 14px;
-  }
-  nav button.active { background: #eff6ff; color: var(--accent); border-color: #bfdbfe; }
-  main { max-width: 1120px; margin: 22px auto; padding: 0 20px 60px; }
-  .panel { display: none; }
-  .panel.active { display: block; }
-  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
-  @media (max-width: 860px) { .grid { grid-template-columns: 1fr; } }
-  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 18px; }
-  h2 { margin: 0 0 12px; font-size: 16px; }
-  label { display: block; font-size: 13px; font-weight: 600; color: var(--muted); margin: 10px 0 4px; }
-  select, input, textarea {
-    width: 100%; padding: 9px 11px; border: 1px solid #d1d5db; border-radius: 8px;
-    font-family: var(--sans); font-size: 14px; background: #fff;
-  }
-  textarea { font-family: var(--mono); font-size: 13px; min-height: 190px; }
-  button.primary {
-    margin-top: 12px; background: var(--accent); color: #fff; border: none; padding: 10px 16px;
-    border-radius: 8px; font-weight: 600; cursor: pointer; font-size: 14px;
-  }
-  button.primary:hover { background: var(--accent2); }
-  button.sec {
-    margin-top: 8px; background: #fff; color: var(--ink); border: 1px solid #d1d5db;
-    padding: 8px 12px; border-radius: 8px; font-weight: 600; cursor: pointer; font-size: 13px; margin-right: 6px;
-  }
-  pre {
-    background: #0f172a; color: #e2e8f0; padding: 14px; border-radius: 8px; overflow-x: auto;
-    font-family: var(--mono); font-size: 12.5px; line-height: 1.45; margin: 10px 0 0; white-space: pre-wrap;
-  }
-  .badge-ok { display: inline-block; padding: 3px 9px; border-radius: 6px; background: var(--ok-bg); color: var(--ok); font-weight: 700; font-size: 12px; }
-  .badge-err { display: inline-block; padding: 3px 9px; border-radius: 6px; background: var(--err-bg); color: var(--err); font-weight: 700; font-size: 12px; }
-  table { width: 100%; border-collapse: collapse; font-size: 13.5px; margin-top: 10px; }
-  th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--line); }
-  th.num, td.num { text-align: right; font-family: var(--mono); }
-  .hint { font-size: 12.5px; color: var(--muted); margin: 4px 0 10px; }
-  .hit { border: 1px solid var(--line); border-radius: 8px; padding: 12px; margin-top: 10px; background: #fafafa; }
-  .hit-meta { font-size: 12px; font-weight: 600; color: var(--accent); margin-bottom: 6px; }
-  footer { text-align: center; font-size: 12px; color: var(--muted); margin-top: 28px; }
-</style>
-</head>
-<body>
-<header>
-  <div>
-    <span class="brand">LocalCPA</span>
-    <span style="opacity:.75;font-size:13px;margin-left:10px;">Deterministic GAAP · GASB · Single Audit · Tax Workbench</span>
-  </div>
-  <span class="pill">100% LOCAL · ZERO CLOUD EGRESS</span>
-</header>
+def _parse_int_strict(val: Any, field: str) -> int:
+    if isinstance(val, bool):
+        raise ValueError(f"{field} must be an integer, got boolean")
+    if isinstance(val, int):
+        return val
+    if isinstance(val, str) and re.fullmatch(r"-?\d+", val.strip()):
+        return int(val.strip())
+    raise ValueError(f"{field} must be an integer, got {val!r}")
 
-<nav>
-  <button class="active" data-tab="calc">1. Calculators (23)</button>
-  <button data-tab="ledger">2. Append-Only Ledger &amp; GASB</button>
-  <button data-tab="rag">3. Standards Search</button>
-  <button data-tab="chat">4. Private Local AI Chat</button>
-</nav>
 
-<main>
-  <section id="tab-calc" class="panel active">
-    <div class="grid">
-      <div class="card">
-        <h2>Deterministic Python Decimal Calculator</h2>
-        <p class="hint">Exact 28-digit Decimal math with balanced journal entries. Pass rates as decimals (e.g. <code>0.06</code>) or explicit percent strings (e.g. <code>"6%"</code>).</p>
-        <label for="calc-op">Calculator</label>
-        <select id="calc-op"></select>
-        <div id="calc-desc" class="hint"></div>
-        <label for="calc-json">Parameters (JSON)</label>
-        <textarea id="calc-json"></textarea>
-        <button class="primary" id="calc-run">Run Calculation</button>
-      </div>
-      <div class="card">
-        <h2>Auditable Output &amp; Journal Entry Tie-Out</h2>
-        <div id="calc-status"></div>
-        <pre id="calc-out">Click "Run Calculation" to see exact Decimal results.</pre>
-      </div>
-    </div>
-  </section>
+def _parse_optional_int(val: Any, field: str) -> Optional[int]:
+    if val is None or val == "":
+        return None
+    return _parse_int_strict(val, field)
 
-  <section id="tab-ledger" class="panel">
-    <div class="grid">
-      <div class="card">
-        <h2>Append-Only SQLite Ledger</h2>
-        <p class="hint">Integer-cent arithmetic, NoCRUD SQLite triggers (with recursive_triggers=ON), hash chain, and GASB encumbrances.</p>
-        <div>
-          <button class="sec" onclick="ledgerInit('gasb-municipal')">Init GASB Municipal</button>
-          <button class="sec" onclick="ledgerInit('commercial')">Init Commercial GAAP</button>
-          <button class="sec" onclick="refreshLedger()">Refresh &amp; Verify Chain</button>
-        </div>
-        <div id="ledger-status" style="margin-top:12px;"></div>
-        <label for="post-json">Post Balanced Journal Entry (JSON)</label>
-        <textarea id="post-json" style="min-height:150px;">{
-  "entry_date": "2026-07-01",
-  "fund_code": "GF",
-  "description": "Property tax collection",
-  "reference": "TAX-001",
-  "lines": [
-    {"account_code": "1010", "side": "DR", "amount": 250000},
-    {"account_code": "4010", "side": "CR", "amount": 250000}
-  ]
-}</textarea>
-        <button class="primary" id="ledger-post-btn">Post Entry</button>
-      </div>
-      <div class="card">
-        <h2>Trial Balance &amp; Workpaper Exports</h2>
-        <div>
-          <button class="sec" onclick="exportLedger('beancount')">Export Beancount</button>
-          <button class="sec" onclick="exportLedger('csv')">Export CSV</button>
-          <button class="sec" onclick="exportLedger('markdown')">Export Markdown TB</button>
-        </div>
-        <div id="tb-container"></div>
-        <pre id="ledger-export-out" style="display:none;"></pre>
-      </div>
-    </div>
-  </section>
 
-  <section id="tab-rag" class="panel">
-    <div class="card">
-      <h2>Local Hybrid Standards Search (BM25 + Bigram TF-IDF RRF)</h2>
-      <div id="rag-stats" class="hint">Loading index status...</div>
-      <div style="display:flex;gap:8px;flex-wrap:wrap;">
-        <input id="rag-q" style="flex:1;min-width:240px;" placeholder="e.g. 2 CFR 200.501 Single Audit threshold, GASB 96 training costs..." />
-        <select id="rag-dom" style="width:150px;">
-          <option value="all">All Domains</option>
-          <option value="fasb">FASB / SEC</option>
-          <option value="gasb">GASB / Single Audit</option>
-          <option value="tax">IRS / Tax</option>
-          <option value="audit">Audit</option>
-        </select>
-        <button class="primary" style="margin-top:0;" id="rag-btn">Search</button>
-      </div>
-      <div id="rag-results"></div>
-    </div>
-  </section>
+def _parse_cents_field(
+    data: Dict[str, Any],
+    cents_key: str,
+    dollars_key: Optional[str] = None,
+    *,
+    default: Optional[int] = None,
+    required: bool = False,
+) -> Optional[int]:
+    if cents_key in data and data[cents_key] is not None and data[cents_key] != "":
+        return _parse_int_strict(data[cents_key], cents_key)
+    if dollars_key and dollars_key in data and data[dollars_key] is not None and data[dollars_key] != "":
+        return to_cents(data[dollars_key])
+    if required:
+        label = f"{cents_key} or {dollars_key}" if dollars_key else cents_key
+        raise ValueError(f"Missing required monetary field: {label}")
+    return default
 
-  <section id="tab-chat" class="panel">
-    <div class="card">
-      <h2>Private Local LLM Chat (Loopback Only · Read-Only by Default)</h2>
-      <p class="hint">Strictly connects to <code>127.0.0.1</code> / <code>localhost</code> (ignores HTTP proxies and blocks redirects). Ledger writes are disabled in chat unless explicitly enabled below.</p>
-      <div class="grid" style="margin-bottom:10px;">
-        <div>
-          <label for="llm-url">Local Endpoint (127.0.0.1 only)</label>
-          <input id="llm-url" value="http://127.0.0.1:18080/v1" />
-        </div>
-        <div>
-          <label for="llm-model">Model Alias / Name</label>
-          <input id="llm-model" value="qwen3" />
-        </div>
-      </div>
-      <label style="display:flex;align-items:center;gap:8px;cursor:pointer;margin-bottom:8px;">
-        <input type="checkbox" id="chat-allow-writes" style="width:auto;" />
-        Allow AI chat to post entries directly to the ledger (off by default — calculators &amp; read-only queries always work)
-      </label>
-      <div id="llm-detected" class="hint"></div>
-      <label for="chat-input">Ask an accounting, GASB, Single Audit, or tax question</label>
-      <textarea id="chat-input" style="min-height:90px;font-family:var(--sans);" placeholder="e.g. Our city expended $30M in federal awards and is a low-risk auditee. What is our 2024 Single Audit Type A threshold and minimum coverage?"></textarea>
-      <button class="primary" id="chat-send">Ask Local LLM</button>
-      <div id="chat-out" style="margin-top:14px;"></div>
-    </div>
-  </section>
 
-  <footer>
-    LocalCPA is open-source software built for CPAs &amp; accounting teams (Apache-2.0) — not a licensed CPA firm and not legal/tax/attestation advice. Review all draft outputs before sign-off.
-  </footer>
-</main>
+def _qs_first(qs: Dict[str, List[str]], key: str, default: Optional[str] = None) -> Optional[str]:
+    vals = qs.get(key)
+    if not vals:
+        return default
+    v = vals[0].strip()
+    return v if v != "" else default
 
-<script>
-const SESSION_TOKEN = "__LOCAL_CPA_TOKEN__";
-let CALC_META = {};
-let CHAT_HISTORY = [];
 
-function esc(s) {
-  return String(s).replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
-}
+def _require_slug_from_qs(qs: Dict[str, List[str]]) -> str:
+    raw = _qs_first(qs, "slug")
+    if not raw:
+        raise ValueError("Missing required query parameter 'slug'.")
+    return validate_workspace_slug(raw)
 
-document.querySelectorAll("nav button").forEach(btn => {
-  btn.addEventListener("click", () => {
-    document.querySelectorAll("nav button").forEach(b => b.classList.remove("active"));
-    document.querySelectorAll(".panel").forEach(p => p.classList.remove("active"));
-    btn.classList.add("active");
-    document.getElementById("tab-" + btn.dataset.tab).classList.add("active");
-    if (btn.dataset.tab === "ledger") refreshLedger();
-    if (btn.dataset.tab === "rag") loadRagStats();
-    if (btn.dataset.tab === "chat") detectLlms();
-  });
-});
 
-async function api(path, body) {
-  const headers = { "X-LocalCPA-Token": SESSION_TOKEN };
-  const opts = { headers };
-  if (body !== undefined) {
-    opts.method = "POST";
-    headers["Content-Type"] = "application/json";
-    opts.body = JSON.stringify(body);
-  }
-  const r = await fetch(path, opts);
-  const data = await r.json();
-  if (!r.ok) throw new Error(data.error || ("HTTP " + r.status));
-  return data;
-}
+def _require_slug_from_body(body: Dict[str, Any]) -> str:
+    raw = body.get("slug")
+    if not raw or not isinstance(raw, str):
+        raise ValueError("Missing required field 'slug'.")
+    return validate_workspace_slug(raw)
 
-async function initCalcTab() {
-  const data = await api("/api/calc/list");
-  const sel = document.getElementById("calc-op");
-  data.tools.forEach(t => {
-    CALC_META[t.name] = t;
-    const o = document.createElement("option");
-    o.value = t.name;
-    o.textContent = t.name;
-    sel.appendChild(o);
-  });
-  sel.addEventListener("change", () => {
-    const t = CALC_META[sel.value];
-    document.getElementById("calc-desc").textContent = t.description;
-    document.getElementById("calc-json").value = JSON.stringify(t.example || {}, null, 2);
-  });
-  sel.dispatchEvent(new Event("change"));
-}
 
-document.getElementById("calc-run").addEventListener("click", async () => {
-  const op = document.getElementById("calc-op").value;
-  const st = document.getElementById("calc-status");
-  const out = document.getElementById("calc-out");
-  try {
-    const params = JSON.parse(document.getElementById("calc-json").value);
-    const res = await api("/api/calc/run", { op, params });
-    if (res.je_check) {
-      st.innerHTML = res.je_check.balanced
-        ? '<span class="badge-ok">JE BALANCED (Dr == Cr)</span>'
-        : '<span class="badge-err">JE OUT OF BALANCE</span>';
-    } else if (res.balanced !== undefined) {
-      st.innerHTML = res.balanced
-        ? '<span class="badge-ok">BALANCED</span>'
-        : '<span class="badge-err">UNBALANCED</span>';
-    } else {
-      st.innerHTML = '<span class="badge-ok">EXACT DECIMAL RESULT</span>';
+def _load_workspace_detail(slug: str, data_dir: Optional[Path] = None) -> Dict[str, Any]:
+    paths = resolve_workspace_paths(slug, data_dir=data_dir)
+    ws = get_workspace(paths.slug, data_dir=data_dir)
+    bank_accounts = list_bank_accounts(paths.slug, data_dir=data_dir)
+    batches = list_import_batches(paths.slug, data_dir=data_dir)
+    chain = verify_chain(paths.books_db)
+
+    accounts: List[Dict[str, Any]] = []
+    active_lock: Optional[Dict[str, Any]] = None
+    tax_profile: Optional[Dict[str, Any]] = None
+    est_payments: List[Dict[str, Any]] = []
+
+    con = open_workspace_ledger_ro(paths.slug, data_dir=data_dir)
+    try:
+        smb = has_smb_schema(con)
+        if smb:
+            rows = con.execute(
+                """
+                SELECT a.code, a.name, a.acct_type, a.normal_side,
+                       m.tax_form, m.tax_line, m.report_section, m.deductibility_bps, m.track_1099
+                FROM accounts a
+                LEFT JOIN account_tax_map m ON m.account_code = a.code
+                ORDER BY a.code ASC
+                """
+            ).fetchall()
+            accounts = [dict(r) for r in rows]
+            active_lock = get_active_period_lock(con)
+            prow = con.execute(
+                "SELECT * FROM tax_profile WHERE tax_year = ?",
+                (ws["tax_year"],),
+            ).fetchone()
+            if prow is None:
+                prow = con.execute(
+                    "SELECT * FROM tax_profile ORDER BY tax_year DESC LIMIT 1"
+                ).fetchone()
+            tax_profile = dict(prow) if prow is not None else None
+            pay_rows = con.execute(
+                """
+                SELECT id, tax_year, quarter, paid_date, amount_cents, jurisdiction, reference
+                FROM est_tax_payments
+                ORDER BY tax_year DESC, quarter ASC, paid_date ASC, id ASC
+                """
+            ).fetchall()
+            est_payments = [dict(r) for r in pay_rows]
+        else:
+            rows = con.execute(
+                "SELECT code, name, acct_type, normal_side FROM accounts ORDER BY code ASC"
+            ).fetchall()
+            accounts = [dict(r) for r in rows]
+    finally:
+        con.close()
+
+    return {
+        "workspace": ws,
+        "accounts": accounts,
+        "bank_accounts": bank_accounts,
+        "batches": batches,
+        "chain": chain,
+        "active_lock": active_lock,
+        "tax_profile": tax_profile,
+        "est_tax_payments": est_payments,
     }
-    out.textContent = JSON.stringify(res, null, 2);
-  } catch (e) {
-    st.innerHTML = '<span class="badge-err">ERROR</span>';
-    out.textContent = e.message;
-  }
-});
 
-async function ledgerInit(template) {
-  const res = await api("/api/ledger/init", { template });
-  document.getElementById("ledger-status").innerHTML =
-    '<span class="badge-ok">INITIALIZED: ' + esc(res.template) + ' (' + res.funds + ' funds, ' + res.accounts + ' accounts)</span>';
-  refreshLedger();
-}
 
-async function refreshLedger() {
-  try {
-    const data = await api("/api/ledger/summary");
-    const c = data.chain;
-    const tb = data.trial_balance;
-    document.getElementById("ledger-status").innerHTML =
-      (c.valid ? '<span class="badge-ok">HASH CHAIN VERIFIED (' + c.entries_verified + ' entries · ' + esc(c.head_hash) + ')</span>'
-               : '<span class="badge-err">CHAIN ERROR: ' + esc(c.error) + '</span>') +
-      ' ' +
-      (tb.balanced ? '<span class="badge-ok">TRIAL BALANCE TIED</span>' : '<span class="badge-err">OUT OF BALANCE</span>');
+def _update_tax_profile(
+    slug: str,
+    body: Dict[str, Any],
+    *,
+    data_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    clean_slug = validate_workspace_slug(slug)
+    tax_year = _parse_int_strict(body.get("tax_year", 2026), "tax_year")
+    if not (2000 <= tax_year <= 2100):
+        raise ValueError(f"Invalid tax_year: {tax_year}")
+    filing_status = str(body.get("filing_status", "single")).strip().lower()
+    if filing_status not in VALID_FILING_STATUSES:
+        raise ValueError(f"Invalid filing_status: {filing_status!r}")
+    prior_tax_cents = _parse_cents_field(body, "prior_year_tax_cents", "prior_year_tax", default=0)
+    prior_agi_cents = _parse_cents_field(body, "prior_year_agi_cents", "prior_year_agi", default=0)
+    w2_wages_cents = _parse_cents_field(body, "w2_wages_cents", "w2_wages", default=0)
+    is_sstb = 1 if to_bool(body.get("is_sstb", False)) else 0
+    entity_type = str(body.get("entity_type", "schedule_c")).strip() or "schedule_c"
+    basis = str(body.get("accounting_basis", "cash")).strip() or "cash"
+    now = _utc_now_iso()
 
-    let html = '<table><thead><tr><th>Code</th><th>Account</th><th class="num">Debit</th><th class="num">Credit</th></tr></thead><tbody>';
-    tb.accounts.forEach(a => {
-      html += '<tr><td>' + esc(a.account_code) + '</td><td>' + esc(a.account_name) + '</td>' +
-        '<td class="num">' + (a.debit_balance ? '$' + a.debit_balance.toLocaleString(undefined,{minimumFractionDigits:2}) : '') + '</td>' +
-        '<td class="num">' + (a.credit_balance ? '$' + a.credit_balance.toLocaleString(undefined,{minimumFractionDigits:2}) : '') + '</td></tr>';
-    });
-    html += '<tr><th colspan="2">TOTAL</th><th class="num">$' + tb.total_debit.toLocaleString(undefined,{minimumFractionDigits:2}) +
-      '</th><th class="num">$' + tb.total_credit.toLocaleString(undefined,{minimumFractionDigits:2}) + '</th></tr></tbody></table>';
-    document.getElementById("tb-container").innerHTML = html;
-  } catch (e) {
-    document.getElementById("ledger-status").innerHTML = '<span class="badge-err">' + esc(e.message) + '</span>';
-  }
-}
+    con = open_workspace_ledger(clean_slug, data_dir=data_dir)
+    in_tx = False
+    try:
+        con.execute("BEGIN IMMEDIATE")
+        in_tx = True
+        ensure_smb_schema(con)
+        con.execute(
+            """
+            INSERT OR REPLACE INTO tax_profile(
+                tax_year, entity_type, filing_status, accounting_basis,
+                prior_year_tax_cents, prior_year_agi_cents, w2_wages_cents,
+                is_sstb, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                tax_year,
+                entity_type,
+                filing_status,
+                basis,
+                prior_tax_cents,
+                prior_agi_cents,
+                w2_wages_cents,
+                is_sstb,
+                now,
+            ),
+        )
+        con.execute("COMMIT")
+        in_tx = False
+    except Exception:
+        _safe_rollback(con, in_tx)
+        raise
+    finally:
+        con.close()
 
-document.getElementById("ledger-post-btn").addEventListener("click", async () => {
-  try {
-    const body = JSON.parse(document.getElementById("post-json").value);
-    await api("/api/ledger/post", body);
-    refreshLedger();
-  } catch (e) {
-    alert("Post rejected: " + e.message);
-  }
-});
-
-async function exportLedger(format) {
-  try {
-    const res = await api("/api/ledger/export?format=" + encodeURIComponent(format));
-    const pre = document.getElementById("ledger-export-out");
-    pre.style.display = "block";
-    pre.textContent = res.content;
-  } catch (e) {
-    alert("Export failed: " + e.message);
-  }
-}
-
-async function loadRagStats() {
-  const st = await api("/api/rag/stats");
-  document.getElementById("rag-stats").textContent = st.exists
-    ? "Index ready: " + st.documents + " documents, " + st.chunks + " chunks (" + st.db + ")"
-    : "No index built yet. Run: local-cpa rag fetch-public --html-only";
-}
-
-document.getElementById("rag-btn").addEventListener("click", async () => {
-  const query = document.getElementById("rag-q").value.trim();
-  const domain = document.getElementById("rag-dom").value;
-  if (!query) return;
-  const res = await api("/api/rag/search", { query, domain, top_k: 6 });
-  const box = document.getElementById("rag-results");
-  if (!res.hits.length) { box.innerHTML = '<p class="hint">No matching passages found.</p>'; return; }
-  box.innerHTML = res.hits.map(h =>
-    '<div class="hit"><div class="hit-meta">' + esc(h.title) + ' (p.' + esc(h.page) + ') · ' + esc(h.domain) +
-    (h.citations ? ' · cites: ' + esc(h.citations) : '') + '</div><div>' + esc(h.content.slice(0, 900)) + '</div></div>'
-  ).join("");
-});
-
-async function detectLlms() {
-  const res = await api("/api/llms");
-  const el = document.getElementById("llm-detected");
-  if (res.endpoints.length) {
-    document.getElementById("llm-url").value = res.endpoints[0].base_url;
-    el.innerHTML = '<span class="badge-ok">DETECTED LOCAL LLM: ' + esc(res.endpoints.map(e => e.name).join(", ")) + '</span>';
-  } else {
-    el.textContent = "No local LLM detected on localhost yet (start llama.cpp, Ollama, or LM Studio).";
-  }
-}
-
-document.getElementById("chat-send").addEventListener("click", async () => {
-  const msg = document.getElementById("chat-input").value.trim();
-  if (!msg) return;
-  const out = document.getElementById("chat-out");
-  out.innerHTML = '<p class="hint">Thinking locally &amp; calling deterministic tools...</p>';
-  try {
-    const res = await api("/api/chat", {
-      base_url: document.getElementById("llm-url").value.trim(),
-      model: document.getElementById("llm-model").value.trim(),
-      message: msg,
-      history: CHAT_HISTORY,
-      allow_ledger_writes: document.getElementById("chat-allow-writes").checked,
-    });
-    CHAT_HISTORY.push({ role: "user", content: msg }, { role: "assistant", content: res.reply });
-    let html = '<div class="hit"><div class="hit-meta">Assistant Reply</div><div style="white-space:pre-wrap;">' + esc(res.reply) + '</div></div>';
-    if (res.tool_trace && res.tool_trace.length) {
-      html += '<pre>' + esc(JSON.stringify(res.tool_trace, null, 2)) + '</pre>';
+    return {
+        "slug": clean_slug,
+        "tax_year": tax_year,
+        "filing_status": filing_status,
+        "prior_year_tax_cents": prior_tax_cents,
+        "prior_year_agi_cents": prior_agi_cents,
+        "w2_wages_cents": w2_wages_cents,
+        "is_sstb": bool(is_sstb),
+        "updated_at": now,
     }
-    out.innerHTML = html;
-  } catch (e) {
-    out.innerHTML = '<span class="badge-err">' + esc(e.message) + '</span>';
-  }
-});
 
-initCalcTab();
-</script>
-</body>
-</html>
-"""
+
+def _add_est_tax_payment(
+    slug: str,
+    body: Dict[str, Any],
+    *,
+    data_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    clean_slug = validate_workspace_slug(slug)
+    tax_year = _parse_int_strict(body.get("tax_year", 2026), "tax_year")
+    quarter = _parse_int_strict(body.get("quarter"), "quarter")
+    if quarter not in (1, 2, 3, 4):
+        raise ValueError("quarter must be 1, 2, 3, or 4")
+    paid_date = validate_iso_date(str(body.get("paid_date", "")), "paid_date")
+    amount_cents = _parse_cents_field(body, "amount_cents", "amount", required=True)
+    assert amount_cents is not None
+    if amount_cents <= 0:
+        raise ValueError("amount must be > 0")
+    jurisdiction = str(body.get("jurisdiction", "federal")).strip().lower() or "federal"
+    reference = str(body.get("reference", "")).strip()
+    now = _utc_now_iso()
+
+    con = open_workspace_ledger(clean_slug, data_dir=data_dir)
+    in_tx = False
+    try:
+        con.execute("BEGIN IMMEDIATE")
+        in_tx = True
+        ensure_smb_schema(con)
+        cur = con.execute(
+            """
+            INSERT INTO est_tax_payments(
+                tax_year, quarter, paid_date, amount_cents, jurisdiction, reference, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (tax_year, quarter, paid_date, amount_cents, jurisdiction, reference, now),
+        )
+        pay_id = int(cur.lastrowid)
+        con.execute("COMMIT")
+        in_tx = False
+    except Exception:
+        _safe_rollback(con, in_tx)
+        raise
+    finally:
+        con.close()
+
+    return {
+        "id": pay_id,
+        "slug": clean_slug,
+        "tax_year": tax_year,
+        "quarter": quarter,
+        "paid_date": paid_date,
+        "amount_cents": amount_cents,
+        "jurisdiction": jurisdiction,
+        "reference": reference,
+        "created_at": now,
+    }
+
+
+def _bulk_approve_safe(
+    slug: str,
+    *,
+    bank_account_id: Optional[int] = None,
+    actor: str = "cpa",
+    data_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """
+    Bulk-approve ONLY deterministic `client_rule`, `firm_rule`, and `history` groups
+    whose payee is not on the guardrail auto-approve blocklist.
+    NEVER bulk-approves `llm`, `merchant_pack`, or `guardrail` groups.
+    """
+    queue = get_review_queue(
+        slug,
+        status_filter="needs_review",
+        bank_account_id=bank_account_id,
+        data_dir=data_dir,
+    )
+    approved_groups = 0
+    approved_txn_count = 0
+    skipped_groups = 0
+
+    for grp in queue["groups"]:
+        src = grp.get("suggestion_source")
+        acct = grp.get("suggested_account_code")
+        if src not in SAFE_BULK_SOURCES or not acct:
+            skipped_groups += 1
+            continue
+        blocked, _reason = is_auto_approve_blocked(grp.get("norm_payee", ""))
+        if blocked:
+            skipped_groups += 1
+            continue
+        # Also verify every individual transaction in the group has a safe source
+        txns = grp.get("transactions") or []
+        if any(
+            t.get("suggestion_source") not in SAFE_BULK_SOURCES
+            or is_auto_approve_blocked(t.get("norm_payee", ""), t.get("raw_description", ""))[0]
+            for t in txns
+        ):
+            skipped_groups += 1
+            continue
+        res = approve_transactions(
+            slug,
+            grp["bank_txn_ids"],
+            target_account_code=acct,
+            actor=actor,
+            data_dir=data_dir,
+        )
+        approved_groups += 1
+        approved_txn_count += int(res["updated_count"])
+
+    return {
+        "slug": slug,
+        "approved_groups": approved_groups,
+        "approved_txn_count": approved_txn_count,
+        "skipped_groups": skipped_groups,
+        "allowed_sources": sorted(SAFE_BULK_SOURCES),
+    }
 
 
 class LocalCPAServer(ThreadingHTTPServer):
@@ -621,6 +627,7 @@ def create_server(
     ledger_path: Optional[Path] = None,
     rag_path: Optional[Path] = None,
     allow_remote_unsafe: bool = False,
+    data_dir: Optional[Path] = None,
 ) -> LocalCPAServer:
     if not allow_remote_unsafe and not is_loopback_host(host):
         raise ValueError(
@@ -630,7 +637,9 @@ def create_server(
 
     ldb = Path(ledger_path) if ledger_path else get_default_ledger_path()
     rdb = Path(rag_path) if rag_path else get_default_rag_db_path()
+    ddir = Path(data_dir).expanduser().resolve() if data_dir is not None else None
     token = secrets.token_urlsafe(32)
+    static_root = STATIC_DIR.resolve()
 
     class LocalCPAHandler(BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args: Any) -> None:
@@ -643,6 +652,24 @@ def create_server(
             self.send_header("Content-Length", str(len(raw)))
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _send_bytes(
+            self,
+            raw: bytes,
+            content_type: str,
+            status: int = HTTPStatus.OK,
+            extra_headers: Optional[Dict[str, str]] = None,
+        ) -> None:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Cache-Control", "no-store")
+            if extra_headers:
+                for k, v in extra_headers.items():
+                    self.send_header(k, v)
             self.end_headers()
             self.wfile.write(raw)
 
@@ -668,14 +695,46 @@ def create_server(
                 return False
             return True
 
+        def _parse_content_length(self, max_bytes: int) -> int:
+            raw_len = (self.headers.get("Content-Length") or "").strip()
+            if not raw_len or not re.fullmatch(r"\d+", raw_len):
+                raise ValueError("Missing or invalid Content-Length header")
+            clen = int(raw_len)
+            if clen <= 0:
+                raise ValueError("Request body must be non-empty")
+            if clen > max_bytes:
+                raise _PayloadTooLargeError(f"Payload exceeds limit of {max_bytes} bytes")
+            return clen
+
         def _read_json(self) -> Dict[str, Any]:
             ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
             if ctype != "application/json":
-                raise PermissionError("Content-Type must be application/json")
-            clen = int(self.headers.get("Content-Length", "0"))
-            if clen <= 0 or clen > MAX_BODY_BYTES:
-                raise ValueError("Invalid or oversized request body")
-            return json.loads(self.rfile.read(clen).decode("utf-8"))
+                raise _UnsupportedMediaTypeError("Content-Type must be application/json")
+            clen = self._parse_content_length(MAX_BODY_BYTES)
+            obj = json.loads(self.rfile.read(clen).decode("utf-8"))
+            if not isinstance(obj, dict):
+                raise ValueError("JSON request body must be an object")
+            return obj
+
+        def _serve_static(self, req_path: str) -> None:
+            # Strict allowlist — blocks any path traversal (`../`, URL-encoded `%2e%2e`, subdirs)
+            if not req_path.startswith("/static/"):
+                self._send_json({"error": "Not found"}, HTTPStatus.NOT_FOUND)
+                return
+            rel = req_path[len("/static/"):]
+            if rel not in STATIC_FILES:
+                self._send_json({"error": "Not found"}, HTTPStatus.NOT_FOUND)
+                return
+            file_path = (static_root / rel).resolve()
+            try:
+                file_path.relative_to(static_root)
+            except ValueError:
+                self._send_json({"error": "Forbidden"}, HTTPStatus.FORBIDDEN)
+                return
+            if not file_path.is_file():
+                self._send_json({"error": "Static asset missing"}, HTTPStatus.NOT_FOUND)
+                return
+            self._send_bytes(file_path.read_bytes(), STATIC_FILES[rel])
 
         def do_GET(self) -> None:  # noqa: N802
             if not self._check_host_and_origin():
@@ -686,21 +745,28 @@ def create_server(
             srv: LocalCPAServer = self.server  # type: ignore[assignment]
             try:
                 if p == "/":
-                    html = HTML_PAGE_TEMPLATE.replace("__LOCAL_CPA_TOKEN__", srv.session_token).encode("utf-8")
-                    self.send_response(HTTPStatus.OK)
-                    self.send_header("Content-Type", "text/html; charset=utf-8")
-                    self.send_header("Content-Length", str(len(html)))
-                    self.send_header("Cache-Control", "no-store")
-                    self.send_header("X-Frame-Options", "DENY")
-                    self.send_header("Content-Security-Policy", "default-src 'self' 'unsafe-inline'; frame-ancestors 'none'")
-                    self.end_headers()
-                    self.wfile.write(html)
+                    idx_path = (static_root / "index.html").resolve()
+                    html_str = idx_path.read_text(encoding="utf-8")
+                    html = html_str.replace("__LOCAL_CPA_TOKEN__", srv.session_token).encode("utf-8")
+                    self._send_bytes(
+                        html,
+                        "text/html; charset=utf-8",
+                        extra_headers={
+                            "X-Frame-Options": "DENY",
+                            "Content-Security-Policy": STRICT_CSP,
+                        },
+                    )
+                    return
+                if p.startswith("/static/"):
+                    self._serve_static(p)
                     return
                 if p == "/api/health":
                     self._send_json({"ok": True, "name": "local-cpa", "version": __version__})
                     return
                 if not self._check_token():
                     return
+
+                # --- Legacy v0.2 institutional & calculator routes ---
                 if p == "/api/calc/list":
                     tools = [
                         {"name": t["name"], "description": t["description"], "example": CALC_EXAMPLES.get(t["name"], {})}
@@ -725,8 +791,116 @@ def create_server(
                     self._send_json(rag_stats(rdb))
                 elif p == "/api/llms":
                     self._send_json({"endpoints": detect_local_llm_endpoints()})
+
+                # --- v0.3 SMB CPA Workbench routes (strictly slug-confined) ---
+                elif p == "/api/smb/firm-overview":
+                    self._send_json(firm_overview_dashboard(data_dir=ddir))
+                elif p == "/api/smb/workspaces":
+                    self._send_json({"workspaces": list_workspaces(data_dir=ddir)})
+                elif p == "/api/smb/workspace":
+                    slug = _require_slug_from_qs(qs)
+                    self._send_json(_load_workspace_detail(slug, data_dir=ddir))
+                elif p == "/api/smb/bank-accounts":
+                    slug = _require_slug_from_qs(qs)
+                    self._send_json({"bank_accounts": list_bank_accounts(slug, data_dir=ddir)})
+                elif p == "/api/smb/batches":
+                    slug = _require_slug_from_qs(qs)
+                    ba_id = _parse_optional_int(_qs_first(qs, "bank_account_id"), "bank_account_id")
+                    self._send_json({"batches": list_import_batches(slug, bank_account_id=ba_id, data_dir=ddir)})
+                elif p == "/api/smb/review-queue":
+                    slug = _require_slug_from_qs(qs)
+                    st = _qs_first(qs, "status")
+                    if st == "all":
+                        st = None
+                    ba_id = _parse_optional_int(_qs_first(qs, "bank_account_id"), "bank_account_id")
+                    self._send_json(get_review_queue(slug, status_filter=st, bank_account_id=ba_id, data_dir=ddir))
+                elif p == "/api/smb/rules":
+                    slug = _require_slug_from_qs(qs)
+                    self._send_json({"rules": list_rules(slug, include_firm=True, data_dir=ddir)})
+                elif p == "/api/smb/vendors":
+                    slug = _require_slug_from_qs(qs)
+                    self._send_json({"vendors": list_vendors(slug, data_dir=ddir)})
+                elif p == "/api/smb/reconciliations":
+                    slug = _require_slug_from_qs(qs)
+                    ba_id = _parse_optional_int(_qs_first(qs, "bank_account_id"), "bank_account_id")
+                    self._send_json({"reconciliations": list_reconciliations(slug, bank_account_id=ba_id, data_dir=ddir)})
+                elif p == "/api/smb/reports/schedule-c":
+                    slug = _require_slug_from_qs(qs)
+                    ty = _parse_int_strict(_qs_first(qs, "tax_year", "2026"), "tax_year")
+                    self._send_json(schedule_c_lead_sheet(slug, tax_year=ty, data_dir=ddir))
+                elif p == "/api/smb/reports/pnl":
+                    slug = _require_slug_from_qs(qs)
+                    ty = _qs_first(qs, "tax_year", "2026")
+                    sdate = _qs_first(qs, "start_date", f"{ty}-01-01")
+                    edate = _qs_first(qs, "end_date", f"{ty}-12-31")
+                    assert sdate and edate
+                    self._send_json(profit_and_loss(slug, start_date=sdate, end_date=edate, data_dir=ddir))
+                elif p == "/api/smb/reports/balance-sheet":
+                    slug = _require_slug_from_qs(qs)
+                    ty = _qs_first(qs, "tax_year", "2026")
+                    as_of = _qs_first(qs, "as_of", f"{ty}-12-31")
+                    fy_start = _qs_first(qs, "fiscal_year_start")
+                    assert as_of
+                    self._send_json(balance_sheet(slug, as_of=as_of, fiscal_year_start=fy_start, data_dir=ddir))
+                elif p == "/api/smb/reports/trial-balance":
+                    slug = _require_slug_from_qs(qs)
+                    as_of = _qs_first(qs, "as_of")
+                    paths = resolve_workspace_paths(slug, data_dir=ddir)
+                    self._send_json(trial_balance(paths.books_db, as_of=as_of))
+                elif p == "/api/smb/reports/gl":
+                    slug = _require_slug_from_qs(qs)
+                    self._send_json(
+                        general_ledger_detail(
+                            slug,
+                            start_date=_qs_first(qs, "start_date"),
+                            end_date=_qs_first(qs, "end_date"),
+                            account_code=_qs_first(qs, "account_code"),
+                            tax_line=_qs_first(qs, "tax_line"),
+                            data_dir=ddir,
+                        )
+                    )
+                elif p == "/api/smb/reports/1099-nec":
+                    slug = _require_slug_from_qs(qs)
+                    ty = _parse_int_strict(_qs_first(qs, "tax_year", "2026"), "tax_year")
+                    self._send_json(compute_1099_nec_worksheet(slug, tax_year=ty, data_dir=ddir))
+                elif p == "/api/smb/reports/1040-es":
+                    slug = _require_slug_from_qs(qs)
+                    ty = _parse_int_strict(_qs_first(qs, "tax_year", "2026"), "tax_year")
+                    ann = _qs_first(qs, "annualization_factor", "1") or "1"
+                    self._send_json(
+                        estimate_1040_es_safe_harbor(slug, tax_year=ty, annualization_factor=ann, data_dir=ddir)
+                    )
+                elif p == "/api/smb/ask-client/export":
+                    slug = _require_slug_from_qs(qs)
+                    fmt = (_qs_first(qs, "format", "markdown") or "markdown").lower()
+                    content = export_ask_client_sheet(slug, fmt=fmt, data_dir=ddir)
+                    self._send_json({"slug": slug, "format": fmt, "content": content})
+                elif p == "/api/smb/packet/download":
+                    slug = _require_slug_from_qs(qs)
+                    ty = _parse_int_strict(_qs_first(qs, "tax_year", "2026"), "tax_year")
+                    if not (2000 <= ty <= 2100):
+                        raise ValueError(f"Invalid tax_year: {ty}")
+                    paths = resolve_workspace_paths(slug, data_dir=ddir)
+                    fname = f"{paths.slug}_ty{ty}_cpa_packet.zip"
+                    exports_root = paths.exports_dir.resolve()
+                    packet_path = (exports_root / fname).resolve()
+                    try:
+                        packet_path.relative_to(exports_root)
+                    except ValueError as exc:
+                        raise ValueError("Packet path escaped workspace exports directory") from exc
+                    if not packet_path.is_file():
+                        raise _NotFoundError(f"Workpaper packet not built yet for {paths.slug} TY{ty}.")
+                    self._send_bytes(
+                        packet_path.read_bytes(),
+                        "application/zip",
+                        extra_headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+                    )
                 else:
                     self._send_json({"error": "Not found"}, HTTPStatus.NOT_FOUND)
+            except _NotFoundError as exc:
+                self._send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
+            except FileNotFoundError as exc:
+                self._send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
             except Exception as exc:
                 self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
 
@@ -735,9 +909,51 @@ def create_server(
                 return
             if not self._check_token():
                 return
-            p = urllib.parse.urlparse(self.path).path
+            parsed = urllib.parse.urlparse(self.path)
+            p = parsed.path
+            qs = urllib.parse.parse_qs(parsed.query)
             try:
+                # Dedicated binary/CSV upload endpoint capped at 25 MiB
+                if p == "/api/smb/import-csv":
+                    ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+                    if ctype not in ("text/csv", "application/octet-stream"):
+                        raise _UnsupportedMediaTypeError(
+                            "Content-Type for CSV upload must be text/csv or application/octet-stream"
+                        )
+                    clen = self._parse_content_length(MAX_UPLOAD_BYTES)
+                    slug = _require_slug_from_qs(qs)
+                    ba_id = _parse_int_strict(_qs_first(qs, "bank_account_id"), "bank_account_id")
+                    filename = _qs_first(qs, "filename", "statement.csv") or "statement.csv"
+                    opening_cents = _parse_cents_field(
+                        {"opening_cents": _qs_first(qs, "opening_cents"), "opening": _qs_first(qs, "opening")},
+                        "opening_cents",
+                        "opening",
+                    )
+                    closing_cents = _parse_cents_field(
+                        {"closing_cents": _qs_first(qs, "closing_cents"), "closing": _qs_first(qs, "closing")},
+                        "closing_cents",
+                        "closing",
+                    )
+                    period_start = _qs_first(qs, "period_start")
+                    period_end = _qs_first(qs, "period_end")
+                    csv_bytes = self.rfile.read(clen)
+                    res = import_bank_csv(
+                        slug,
+                        ba_id,
+                        csv_bytes,
+                        filename=filename,
+                        opening_balance_cents=opening_cents,
+                        closing_balance_cents=closing_cents,
+                        period_start=period_start,
+                        period_end=period_end,
+                        data_dir=ddir,
+                    )
+                    self._send_json(res)
+                    return
+
                 body = self._read_json()
+
+                # --- Legacy v0.2 routes ---
                 if p == "/api/calc/run":
                     res = dispatch_calc(body["op"], body.get("params") or {})
                     status = HTTPStatus.BAD_REQUEST if "error" in res else HTTPStatus.OK
@@ -781,20 +997,325 @@ def create_server(
                     hits = search_index(body["query"], db_path=rdb, top_k=int(body.get("top_k", 6)), domain=body.get("domain", "all"))
                     self._send_json({"hits": hits, "count": len(hits)})
                 elif p == "/api/chat":
+                    chat_ldb = ldb
+                    if body.get("slug"):
+                        ws_slug = validate_workspace_slug(str(body["slug"]))
+                        chat_ldb = resolve_workspace_paths(ws_slug, data_dir=ddir).books_db
                     res = run_local_llm_chat(
                         base_url=body["base_url"],
                         model=body.get("model", "qwen3"),
                         user_message=body["message"],
                         history=body.get("history"),
-                        ledger_path=ldb,
+                        ledger_path=chat_ldb,
                         rag_path=rdb,
                         allow_ledger_writes=to_bool(body.get("allow_ledger_writes", False)),
                     )
                     self._send_json(res)
+
+                # --- v0.3 SMB CPA Workbench POST routes ---
+                elif p == "/api/smb/workspaces":
+                    slug = _require_slug_from_body(body)
+                    res = create_workspace(
+                        slug,
+                        str(body.get("display_name", "")),
+                        template=str(body.get("template", "schedule-c-cash")),
+                        tax_year=_parse_int_strict(body.get("tax_year", 2026), "tax_year"),
+                        filing_status=str(body.get("filing_status", "single")),
+                        industry=str(body.get("industry", "")),
+                        ein_last4=str(body.get("ein_last4", "")),
+                        data_dir=ddir,
+                    )
+                    self._send_json(res)
+                elif p == "/api/smb/bank-accounts":
+                    slug = _require_slug_from_body(body)
+                    opening_cents = _parse_cents_field(body, "opening_balance_cents", "opening_balance", default=0)
+                    assert opening_cents is not None
+                    res = add_bank_account(
+                        slug,
+                        account_code=str(body.get("account_code", "")),
+                        account_name=body.get("account_name"),
+                        institution=str(body.get("institution", "")),
+                        last4=str(body.get("last4", "")),
+                        kind=str(body.get("kind", "checking")),
+                        sign_convention=str(body.get("sign_convention", "positive_inflow")),
+                        opening_balance_cents=opening_cents,
+                        opening_date=body.get("opening_date") or None,
+                        data_dir=ddir,
+                    )
+                    self._send_json(res)
+                elif p == "/api/smb/pair-transfers":
+                    slug = _require_slug_from_body(body)
+                    window_days = _parse_int_strict(body.get("window_days", 4), "window_days")
+                    self._send_json(pair_transfers(slug, window_days=window_days, data_dir=ddir))
+                elif p == "/api/smb/review/approve":
+                    slug = _require_slug_from_body(body)
+                    txn_ids = [_parse_int_strict(x, "bank_txn_ids") for x in (body.get("bank_txn_ids") or [])]
+                    res = approve_transactions(
+                        slug,
+                        txn_ids,
+                        target_account_code=str(body.get("target_account_code", "")),
+                        vendor_id=_parse_optional_int(body.get("vendor_id"), "vendor_id"),
+                        create_rule=to_bool(body.get("create_rule", False)),
+                        rule_scope=str(body.get("rule_scope", "client")),
+                        auto_approve_rule=to_bool(body.get("auto_approve_rule", False)),
+                        rule_pattern=body.get("rule_pattern") or None,
+                        actor=str(body.get("actor", "cpa")),
+                        data_dir=ddir,
+                    )
+                    self._send_json(res)
+                elif p == "/api/smb/review/bulk-approve-safe":
+                    slug = _require_slug_from_body(body)
+                    ba_id = _parse_optional_int(body.get("bank_account_id"), "bank_account_id")
+                    self._send_json(
+                        _bulk_approve_safe(
+                            slug,
+                            bank_account_id=ba_id,
+                            actor=str(body.get("actor", "cpa")),
+                            data_dir=ddir,
+                        )
+                    )
+                elif p == "/api/smb/review/owner-draw":
+                    slug = _require_slug_from_body(body)
+                    txn_ids = [_parse_int_strict(x, "bank_txn_ids") for x in (body.get("bank_txn_ids") or [])]
+                    self._send_json(
+                        mark_owner_draw(slug, txn_ids, actor=str(body.get("actor", "cpa")), data_dir=ddir)
+                    )
+                elif p == "/api/smb/review/transfer":
+                    slug = _require_slug_from_body(body)
+                    tid = _parse_int_strict(body.get("bank_txn_id"), "bank_txn_id")
+                    paired_id = _parse_optional_int(body.get("paired_bank_txn_id"), "paired_bank_txn_id")
+                    self._send_json(
+                        mark_transfer(
+                            slug,
+                            tid,
+                            paired_bank_txn_id=paired_id,
+                            actor=str(body.get("actor", "cpa")),
+                            data_dir=ddir,
+                        )
+                    )
+                elif p == "/api/smb/review/split":
+                    slug = _require_slug_from_body(body)
+                    tid = _parse_int_strict(body.get("bank_txn_id"), "bank_txn_id")
+                    raw_splits = body.get("splits") or []
+                    norm_splits: List[Dict[str, Any]] = []
+                    for item in raw_splits:
+                        if not isinstance(item, dict):
+                            raise ValueError("Each split item must be an object")
+                        sc = _parse_cents_field(item, "signed_cents", "signed_dollars", required=True)
+                        norm_splits.append(
+                            {
+                                "account_code": str(item.get("account_code", "")),
+                                "signed_cents": sc,
+                                "memo": str(item.get("memo", "")),
+                                "vendor_id": _parse_optional_int(item.get("vendor_id"), "vendor_id"),
+                            }
+                        )
+                    self._send_json(
+                        split_transaction(
+                            slug,
+                            tid,
+                            norm_splits,
+                            actor=str(body.get("actor", "cpa")),
+                            data_dir=ddir,
+                        )
+                    )
+                elif p == "/api/smb/review/ask-client":
+                    slug = _require_slug_from_body(body)
+                    txn_ids = [_parse_int_strict(x, "bank_txn_ids") for x in (body.get("bank_txn_ids") or [])]
+                    self._send_json(
+                        flag_ask_client(
+                            slug,
+                            txn_ids,
+                            str(body.get("question", "")),
+                            actor=str(body.get("actor", "cpa")),
+                            data_dir=ddir,
+                        )
+                    )
+                elif p == "/api/smb/review/resolve-answer":
+                    slug = _require_slug_from_body(body)
+                    tid = _parse_int_strict(body.get("bank_txn_id"), "bank_txn_id")
+                    self._send_json(
+                        resolve_client_answer(
+                            slug,
+                            tid,
+                            str(body.get("answer", "")),
+                            target_account_code=body.get("target_account_code") or None,
+                            vendor_id=_parse_optional_int(body.get("vendor_id"), "vendor_id"),
+                            actor=str(body.get("actor", "cpa")),
+                            data_dir=ddir,
+                        )
+                    )
+                elif p == "/api/smb/review/exclude-dup":
+                    slug = _require_slug_from_body(body)
+                    txn_ids = [_parse_int_strict(x, "bank_txn_ids") for x in (body.get("bank_txn_ids") or [])]
+                    self._send_json(
+                        exclude_duplicate(
+                            slug,
+                            txn_ids,
+                            str(body.get("reason", "")),
+                            actor=str(body.get("actor", "cpa")),
+                            data_dir=ddir,
+                        )
+                    )
+                elif p == "/api/smb/post-ready":
+                    slug = _require_slug_from_body(body)
+                    batch_id = _parse_optional_int(body.get("batch_id"), "batch_id")
+                    raw_ids = body.get("bank_txn_ids")
+                    txn_ids = [_parse_int_strict(x, "bank_txn_ids") for x in raw_ids] if raw_ids else None
+                    self._send_json(
+                        post_ready_transactions(
+                            slug,
+                            batch_id=batch_id,
+                            bank_txn_ids=txn_ids,
+                            actor=str(body.get("actor", "cpa")),
+                            data_dir=ddir,
+                        )
+                    )
+                elif p == "/api/smb/reclass":
+                    slug = _require_slug_from_body(body)
+                    amt_cents = _parse_cents_field(body, "amount_cents", "amount", required=True)
+                    assert amt_cents is not None
+                    self._send_json(
+                        reclass_posted_entry(
+                            slug,
+                            _parse_int_strict(body.get("entry_id"), "entry_id"),
+                            from_account_code=str(body.get("from_account_code", "")),
+                            to_account_code=str(body.get("to_account_code", "")),
+                            amount_cents=amt_cents,
+                            reclass_date=str(body.get("reclass_date", "")),
+                            reason=str(body.get("reason", "")),
+                            side_to_move=body.get("side_to_move") or None,
+                            vendor_id=_parse_optional_int(body.get("vendor_id"), "vendor_id"),
+                            actor=str(body.get("actor", "cpa")),
+                            data_dir=ddir,
+                        )
+                    )
+                elif p == "/api/smb/reverse-reopen":
+                    slug = _require_slug_from_body(body)
+                    self._send_json(
+                        reverse_and_reopen_txn(
+                            slug,
+                            _parse_int_strict(body.get("bank_txn_id"), "bank_txn_id"),
+                            reversal_date=str(body.get("reversal_date", "")),
+                            reason=str(body.get("reason", "")),
+                            actor=str(body.get("actor", "cpa")),
+                            data_dir=ddir,
+                        )
+                    )
+                elif p == "/api/smb/rules":
+                    slug = _require_slug_from_body(body)
+                    self._send_json(
+                        upsert_rule(
+                            slug,
+                            pattern=str(body.get("pattern", "")),
+                            target_account_code=str(body.get("target_account_code", "")),
+                            match_type=str(body.get("match_type", "contains")),
+                            scope=str(body.get("scope", "client")),
+                            vendor_id=_parse_optional_int(body.get("vendor_id"), "vendor_id"),
+                            vendor_name=str(body.get("vendor_name", "")),
+                            auto_approve=to_bool(body.get("auto_approve", False)),
+                            priority=_parse_int_strict(body.get("priority", 100), "priority"),
+                            data_dir=ddir,
+                        )
+                    )
+                elif p == "/api/smb/vendors":
+                    slug = _require_slug_from_body(body)
+                    aliases = body.get("aliases")
+                    if isinstance(aliases, str):
+                        aliases = [a.strip() for a in aliases.split(",") if a.strip()]
+                    self._send_json(
+                        upsert_vendor(
+                            slug,
+                            name=str(body.get("name", "")),
+                            tax_classification=str(body.get("tax_classification", "unknown")),
+                            w9_status=str(body.get("w9_status", "missing")),
+                            tin_last4=str(body.get("tin_last4", "")),
+                            is_legal_or_medical=to_bool(body.get("is_legal_or_medical", False)),
+                            default_account_code=body.get("default_account_code") or None,
+                            aliases=aliases,
+                            notes=str(body.get("notes", "")),
+                            data_dir=ddir,
+                        )
+                    )
+                elif p in ("/api/smb/reconcile/compute", "/api/smb/reconcile/draft", "/api/smb/reconcile/finalize"):
+                    slug = _require_slug_from_body(body)
+                    ba_id = _parse_int_strict(body.get("bank_account_id"), "bank_account_id")
+                    opening_cents = _parse_cents_field(body, "opening_cents", "opening", required=True)
+                    closing_cents = _parse_cents_field(body, "closing_cents", "closing", required=True)
+                    assert opening_cents is not None and closing_cents is not None
+                    batch_id = _parse_optional_int(body.get("batch_id"), "batch_id")
+                    common = dict(
+                        period_start=str(body.get("period_start", "")),
+                        period_end=str(body.get("period_end", "")),
+                        opening_cents=opening_cents,
+                        closing_cents=closing_cents,
+                        batch_id=batch_id,
+                        data_dir=ddir,
+                    )
+                    if p == "/api/smb/reconcile/compute":
+                        self._send_json(compute_reconciliation(slug, ba_id, **common))
+                    elif p == "/api/smb/reconcile/draft":
+                        self._send_json(
+                            save_draft_reconciliation(
+                                slug,
+                                ba_id,
+                                reconciled_by=str(body.get("reconciled_by", "cpa")),
+                                note=str(body.get("note", "")),
+                                **common,
+                            )
+                        )
+                    else:
+                        self._send_json(
+                            finalize_reconciliation(
+                                slug,
+                                ba_id,
+                                reconciled_by=str(body.get("reconciled_by", "cpa")),
+                                note=str(body.get("note", "")),
+                                **common,
+                            )
+                        )
+                elif p == "/api/smb/period-lock":
+                    slug = _require_slug_from_body(body)
+                    paths = resolve_workspace_paths(slug, data_dir=ddir)
+                    self._send_json(
+                        set_period_lock(
+                            paths.books_db,
+                            str(body.get("event_type", "")),
+                            str(body.get("lock_through_date", "")),
+                            str(body.get("reason", "")),
+                            actor=str(body.get("actor", "cpa")),
+                        )
+                    )
+                elif p == "/api/smb/tax-profile":
+                    slug = _require_slug_from_body(body)
+                    self._send_json(_update_tax_profile(slug, body, data_dir=ddir))
+                elif p == "/api/smb/est-tax-payment":
+                    slug = _require_slug_from_body(body)
+                    self._send_json(_add_est_tax_payment(slug, body, data_dir=ddir))
+                elif p == "/api/smb/classify":
+                    slug = _require_slug_from_body(body)
+                    self._send_json(
+                        classify_uncovered_payees(
+                            slug,
+                            base_url=str(body.get("base_url", "http://127.0.0.1:11434/v1")),
+                            model=str(body.get("model", "qwen3:8b")),
+                            max_groups=_parse_int_strict(body.get("max_groups", 100), "max_groups"),
+                            allow_private_lan=to_bool(body.get("allow_private_lan", False)),
+                            data_dir=ddir,
+                        )
+                    )
+                elif p == "/api/smb/packet":
+                    slug = _require_slug_from_body(body)
+                    ty = _parse_int_strict(body.get("tax_year", 2026), "tax_year")
+                    self._send_json(build_year_end_packet(slug, tax_year=ty, data_dir=ddir))
                 else:
                     self._send_json({"error": "Not found"}, HTTPStatus.NOT_FOUND)
-            except PermissionError as exc:
+            except _PayloadTooLargeError as exc:
+                self._send_json({"error": str(exc)}, HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+            except (_UnsupportedMediaTypeError, PermissionError) as exc:
                 self._send_json({"error": str(exc)}, HTTPStatus.UNSUPPORTED_MEDIA_TYPE)
+            except FileNotFoundError as exc:
+                self._send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
             except Exception as exc:
                 self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
 
@@ -818,6 +1339,7 @@ def serve_web(
     ledger_path: Optional[Path] = None,
     rag_path: Optional[Path] = None,
     allow_remote_unsafe: bool = False,
+    data_dir: Optional[Path] = None,
 ) -> None:
     if allow_remote_unsafe and not is_loopback_host(host):
         print(
@@ -831,6 +1353,7 @@ def serve_web(
         ledger_path=ledger_path,
         rag_path=rag_path,
         allow_remote_unsafe=allow_remote_unsafe,
+        data_dir=data_dir,
     )
     url = f"http://{host}:{srv.server_address[1]}"
     print(f"LocalCPA Workbench running at {url} (100% local · Ctrl+C to stop)")

@@ -1,0 +1,1776 @@
+(() => {
+  "use strict";
+
+  const tokenMeta = document.querySelector('meta[name="local-cpa-token"]');
+  const SESSION_TOKEN = tokenMeta ? tokenMeta.content : "";
+
+  const STATE = {
+    activeSlug: "",
+    activeTab: "firm",
+    activeReport: "schedule-c",
+    activeAdv: "calc",
+    workspaces: [],
+    workspaceDetail: null,
+    queueData: null,
+    visibleGroups: [],
+    selectedGroupIdx: 0,
+    expandedGroups: new Set(),
+    calcMeta: {},
+    chatHistory: [],
+    pendingRuleGroup: null,
+    pendingSplitTxn: null,
+    pendingAskTxnIds: [],
+    lastReconCheck: null,
+    selectedCsvFile: null,
+  };
+
+  function $(id) {
+    return document.getElementById(id);
+  }
+
+  function esc(val) {
+    return String(val == null ? "" : val).replace(/[&<>"']/g, (m) => ({
+      "&": "&amp;",
+      "<": "&lt;",
+      ">": "&gt;",
+      '"': "&quot;",
+      "'": "&#39;",
+    }[m]));
+  }
+
+  function fmtCents(cents) {
+    const n = Number(cents || 0);
+    const neg = n < 0;
+    const abs = Math.abs(Math.trunc(n));
+    const dollars = Math.floor(abs / 100);
+    const rem = String(abs % 100).padStart(2, "0");
+    return (neg ? "-$" : "$") + dollars.toLocaleString("en-US") + "." + rem;
+  }
+
+  function parseDollarsToCents(raw) {
+    const cleaned = String(raw == null ? "" : raw).replace(/[$,\s]/g, "");
+    if (!cleaned) return null;
+    const m = /^([+-]?)(\d+)(?:\.(\d{1,2}))?$/.exec(cleaned);
+    if (!m) {
+      throw new Error("Invalid dollar amount: " + raw + " (use e.g. 1234.56 or -45.00)");
+    }
+    const sign = m[1] === "-" ? -1 : 1;
+    const whole = parseInt(m[2], 10);
+    const frac = parseInt((m[3] || "").padEnd(2, "0"), 10);
+    return sign * (whole * 100 + frac);
+  }
+
+  function showBanner(msg, kind = "info") {
+    const el = $("global-banner");
+    el.className = "banner banner-" + kind;
+    el.textContent = msg;
+    el.classList.remove("hidden");
+  }
+
+  function hideBanner() {
+    $("global-banner").classList.add("hidden");
+  }
+
+  function setInlineError(id, msg) {
+    const el = $(id);
+    if (!el) return;
+    if (!msg) {
+      el.textContent = "";
+      el.classList.add("hidden");
+    } else {
+      el.textContent = msg;
+      el.classList.remove("hidden");
+    }
+  }
+
+  function openModal(id) {
+    const el = $(id);
+    if (el) el.classList.remove("hidden");
+  }
+
+  function closeModal(id) {
+    const el = $(id);
+    if (el) el.classList.add("hidden");
+  }
+
+  function anyModalOpen() {
+    return Boolean(document.querySelector(".modal-backdrop:not(.hidden)"));
+  }
+
+  async function api(path, body) {
+    const headers = { "X-LocalCPA-Token": SESSION_TOKEN };
+    const opts = { headers };
+    if (body !== undefined) {
+      opts.method = "POST";
+      headers["Content-Type"] = "application/json";
+      opts.body = JSON.stringify(body);
+    }
+    const resp = await fetch(path, opts);
+    const data = await resp.json();
+    if (!resp.ok) {
+      throw new Error(data.error || "HTTP " + resp.status);
+    }
+    return data;
+  }
+
+  function sourceBadge(src) {
+    const map = {
+      guardrail: ["Guardrail", "badge-warn"],
+      firm_rule: ["Firm Rule", "badge-ok"],
+      client_rule: ["Client Rule", "badge-ok"],
+      merchant_pack: ["Merchant Pack", "badge-info"],
+      history: ["History", "badge-ok"],
+      llm: ["Local LLM", "badge-purple"],
+      manual: ["Manual", "badge-muted"],
+      none: ["Uncovered", "badge-muted"],
+    };
+    const pair = map[src] || [src || "None", "badge-muted"];
+    return '<span class="' + pair[1] + '">' + esc(pair[0]) + "</span>";
+  }
+
+  function statusBadge(st) {
+    const map = {
+      needs_review: ["Needs Review", "badge-warn"],
+      ready: ["Ready", "badge-info"],
+      ask_client: ["Ask Client", "badge-err"],
+      posted: ["Posted", "badge-ok"],
+      excluded_dup: ["Excluded Dup", "badge-muted"],
+    };
+    const pair = map[st] || [st, "badge-muted"];
+    return '<span class="' + pair[1] + '">' + esc(pair[0]) + "</span>";
+  }
+
+  function accountOptionsHtml(selectedCode) {
+    const accts = (STATE.workspaceDetail && STATE.workspaceDetail.accounts) || [];
+    let html = '<option value="">-- Select GL Account --</option>';
+    accts.forEach((a) => {
+      const sel = a.code === selectedCode ? " selected" : "";
+      const tag = a.tax_line && a.tax_line !== "NONE_balance_sheet" ? " [" + a.tax_line + "]" : "";
+      html += '<option value="' + esc(a.code) + '"' + sel + ">" + esc(a.code + " · " + a.name + tag) + "</option>";
+    });
+    return html;
+  }
+
+  function switchTab(tabName) {
+    STATE.activeTab = tabName;
+    document.querySelectorAll(".nav-btn").forEach((b) => {
+      b.classList.toggle("active", b.dataset.tab === tabName);
+    });
+    document.querySelectorAll(".panel").forEach((p) => {
+      p.classList.toggle("active", p.id === "tab-" + tabName);
+    });
+
+    if (tabName === "firm") loadFirmOverview();
+    if (tabName === "review" && STATE.activeSlug) loadReviewTab();
+    if (tabName === "reconcile" && STATE.activeSlug) loadReconcileTab();
+    if (tabName === "reports" && STATE.activeSlug) runActiveReport();
+    if (tabName === "tax" && STATE.activeSlug) loadTaxTab();
+    if (tabName === "ask") detectLlms();
+    if (tabName === "advanced") {
+      if (STATE.activeAdv === "ledger") refreshAdvLedger();
+      if (STATE.activeAdv === "rag") loadRagStats();
+    }
+  }
+
+  function updateClientVisibility() {
+    const hasClient = Boolean(STATE.activeSlug);
+    $("active-client-home").classList.toggle("hidden", !hasClient);
+    $("review-no-client").classList.toggle("hidden", hasClient);
+    $("review-workspace-content").classList.toggle("hidden", !hasClient);
+    $("reconcile-no-client").classList.toggle("hidden", hasClient);
+    $("reconcile-workspace-content").classList.toggle("hidden", !hasClient);
+    $("reports-no-client").classList.toggle("hidden", hasClient);
+    $("reports-workspace-content").classList.toggle("hidden", !hasClient);
+    $("tax-no-client").classList.toggle("hidden", hasClient);
+    $("tax-workspace-content").classList.toggle("hidden", !hasClient);
+  }
+
+  async function selectWorkspace(slug) {
+    STATE.activeSlug = slug || "";
+    STATE.workspaceDetail = null;
+    STATE.queueData = null;
+    STATE.expandedGroups.clear();
+    STATE.selectedGroupIdx = 0;
+    $("client-switcher").value = STATE.activeSlug;
+    updateClientVisibility();
+
+    const chainPill = $("pill-chain-status");
+    if (!STATE.activeSlug) {
+      chainPill.className = "pill pill-neutral";
+      chainPill.textContent = "Firm View";
+      await loadFirmOverview();
+      return;
+    }
+
+    try {
+      const detail = await api("/api/smb/workspace?slug=" + encodeURIComponent(STATE.activeSlug));
+      STATE.workspaceDetail = detail;
+      const c = detail.chain || {};
+      if (c.valid) {
+        chainPill.className = "pill pill-ok";
+        chainPill.textContent = "Chain Verified (" + c.entries_verified + " JEs)";
+      } else {
+        chainPill.className = "pill pill-err";
+        chainPill.textContent = "Chain Error";
+      }
+
+      const ty = String((detail.workspace && detail.workspace.tax_year) || 2026);
+      $("report-year").value = ty;
+      $("report-start").value = ty + "-01-01";
+      $("report-end").value = ty + "-12-31";
+      $("tax-1099-year").value = ty === "2025" ? "2025" : "2026";
+      $("packet-year").value = ty === "2025" ? "2025" : "2026";
+      $("lock-through").value = ty + "-12-31";
+
+      populateWorkspaceSelects();
+      renderActiveClientHome();
+
+      if (STATE.activeTab === "review") await loadReviewTab();
+      if (STATE.activeTab === "reconcile") await loadReconcileTab();
+      if (STATE.activeTab === "reports") await runActiveReport();
+      if (STATE.activeTab === "tax") await loadTaxTab();
+    } catch (err) {
+      showBanner("Failed to load workspace: " + err.message, "err");
+    }
+  }
+
+  function populateWorkspaceSelects() {
+    const detail = STATE.workspaceDetail;
+    if (!detail) return;
+
+    const acctHtml = accountOptionsHtml("");
+    $("active-account-picker").innerHTML = acctHtml;
+    $("rule-account").innerHTML = acctHtml;
+
+    const bankAccts = detail.bank_accounts || [];
+    const baOpts = bankAccts.length
+      ? bankAccts.map((b) => '<option value="' + esc(b.id) + '">' + esc(b.account_code + " · " + b.account_name + (b.last4 ? " (••" + b.last4 + ")" : "") + " [" + b.kind + "]") + "</option>").join("")
+      : '<option value="">-- Add a Bank / Card Account First --</option>';
+
+    $("csv-bank-account").innerHTML = baOpts;
+    $("recon-account").innerHTML = baOpts;
+    $("queue-acct-filter").innerHTML = '<option value="">All Accounts</option>' + (bankAccts.length ? baOpts : "");
+
+    // Bank accounts list card
+    if (!bankAccts.length) {
+      $("bank-accounts-list").innerHTML = '<p class="hint">No bank or credit-card accounts added yet. Click "+ Add Account" to configure checking/card CSV sign conventions and opening balances.</p>';
+    } else {
+      let html = "<table><thead><tr><th>GL</th><th>Account</th><th>Kind</th><th>Sign</th></tr></thead><tbody>";
+      bankAccts.forEach((b) => {
+        html += "<tr><td><code>" + esc(b.account_code) + "</code></td><td>" +
+          esc(b.account_name) + (b.institution ? " <span class=\"hint\">(" + esc(b.institution) + (b.last4 ? " ••" + esc(b.last4) : "") + ")</span>" : "") +
+          "</td><td>" + esc(b.kind) + "</td><td><code>" + esc(b.sign_convention) + "</code></td></tr>";
+      });
+      html += "</tbody></table>";
+      $("bank-accounts-list").innerHTML = html;
+    }
+
+    // Populate recon batches dropdown
+    const batches = detail.batches || [];
+    let batchHtml = '<option value="">Manual Period Entry</option>';
+    batches.forEach((b) => {
+      batchHtml += '<option value="' + esc(b.id) + '" data-ba="' + esc(b.bank_account_id) +
+        '" data-start="' + esc(b.period_start) + '" data-end="' + esc(b.period_end) +
+        '" data-open="' + esc(b.opening_cents == null ? "" : b.opening_cents) +
+        '" data-close="' + esc(b.closing_cents == null ? "" : b.closing_cents) + '">' +
+        esc("Batch #" + b.id + " · " + b.period_start + " → " + b.period_end + " (" + b.row_count + " rows)") +
+        "</option>";
+    });
+    $("recon-batch").innerHTML = batchHtml;
+
+    // Populate Tax Profile fields
+    const tp = detail.tax_profile || {};
+    $("tp-status").value = tp.filing_status || (detail.workspace && detail.workspace.filing_status) || "single";
+    $("tp-prior-tax").value = ((Number(tp.prior_year_tax_cents || 0)) / 100).toFixed(2);
+    $("tp-prior-agi").value = ((Number(tp.prior_year_agi_cents || 0)) / 100).toFixed(2);
+    $("tp-w2").value = ((Number(tp.w2_wages_cents || 0)) / 100).toFixed(2);
+    $("tp-sstb").checked = Boolean(tp.is_sstb);
+  }
+
+  // ==================== TAB 1: FIRM / HOME ====================
+
+  async function loadFirmOverview() {
+    try {
+      const data = await api("/api/smb/firm-overview");
+      STATE.workspaces = data.clients || [];
+
+      const sw = $("client-switcher");
+      const current = STATE.activeSlug;
+      sw.innerHTML = '<option value="">All Clients — Firm Dashboard</option>' +
+        STATE.workspaces.map((c) => '<option value="' + esc(c.slug) + '">' + esc(c.display_name + " (" + c.slug + " · TY" + c.tax_year + ")") + "</option>").join("");
+      sw.value = current;
+
+      $("kpi-clients").textContent = String(data.client_count || 0);
+      const t = data.totals || {};
+      $("kpi-needs-review").textContent = String(t.needs_review_count || 0);
+      $("kpi-ready").textContent = String(t.ready_unposted_count || 0);
+      $("kpi-ask").textContent = String(t.ask_client_count || 0);
+      $("kpi-unrecon").textContent = String(t.unreconciled_batches_count || 0);
+      $("kpi-w9").textContent = String(t.missing_w9_1099_count || 0);
+
+      if (!STATE.workspaces.length) {
+        $("firm-clients-table").innerHTML = '<p class="hint">No client workspaces created yet. Click <strong>+ New Client Workspace</strong> to start a Schedule C catch-up write-up.</p>';
+      } else {
+        let html = "<table><thead><tr><th>Client</th><th>Tax Year</th><th class=\"num\">Needs Review</th><th class=\"num\">Ready</th><th class=\"num\">Ask Client</th><th class=\"num\">Unreconciled</th><th class=\"num\">Missing W-9</th><th>Lock</th><th>Hash Chain</th></tr></thead><tbody>";
+        STATE.workspaces.forEach((c) => {
+          const lockLabel = c.active_period_lock
+            ? '<span class="badge-info">' + esc(c.active_period_lock.event_type + " " + c.active_period_lock.lock_through_date) + "</span>"
+            : '<span class="badge-muted">Open</span>';
+          const chainLabel = c.chain_valid
+            ? '<span class="badge-ok">Verified (' + esc(c.entries_verified) + ")</span>"
+            : '<span class="badge-err">Invalid</span>';
+          html += '<tr class="clickable-row" data-select-slug="' + esc(c.slug) + '">' +
+            "<td><strong>" + esc(c.display_name) + "</strong><div class=\"reason-sub\">" + esc(c.slug) + "</div></td>" +
+            "<td>" + esc(c.tax_year) + "</td>" +
+            '<td class="num">' + esc(c.needs_review_count) + "</td>" +
+            '<td class="num">' + esc(c.ready_unposted_count) + "</td>" +
+            '<td class="num">' + esc(c.ask_client_count) + "</td>" +
+            '<td class="num">' + esc(c.unreconciled_batches_count) + "</td>" +
+            '<td class="num">' + esc(c.missing_w9_1099_count) + "</td>" +
+            "<td>" + lockLabel + "</td>" +
+            "<td>" + chainLabel + "</td></tr>";
+        });
+        html += "</tbody></table>";
+        $("firm-clients-table").innerHTML = html;
+      }
+
+      if (STATE.activeSlug) {
+        renderActiveClientHome();
+      }
+    } catch (err) {
+      showBanner("Firm overview failed: " + err.message, "err");
+    }
+  }
+
+  function renderActiveClientHome() {
+    const detail = STATE.workspaceDetail;
+    if (!detail) return;
+    const ws = detail.workspace;
+    const firmRow = STATE.workspaces.find((c) => c.slug === ws.slug) || {};
+    const chain = detail.chain || {};
+    const batches = detail.batches || [];
+
+    const checkHtml =
+      "<p><strong>" + esc(ws.display_name) + "</strong> · <code>" + esc(ws.slug) + "</code> · TY" + esc(ws.tax_year) + " · " + esc(ws.filing_status.toUpperCase()) + "</p>" +
+      "<table><tbody>" +
+      "<tr><td>Bank / Card Accounts Configured</td><td class=\"num\">" + esc((detail.bank_accounts || []).length) + "</td></tr>" +
+      "<tr><td>Imported Statements</td><td class=\"num\">" + esc(batches.length) + "</td></tr>" +
+      "<tr><td>Transactions Needing Review</td><td class=\"num\">" + esc(firmRow.needs_review_count ?? 0) + "</td></tr>" +
+      "<tr><td>Transactions Ready to Post</td><td class=\"num\">" + esc(firmRow.ready_unposted_count ?? 0) + "</td></tr>" +
+      "<tr><td>Open Ask-Client Items</td><td class=\"num\">" + esc(firmRow.ask_client_count ?? 0) + "</td></tr>" +
+      "<tr><td>Unreconciled Statement Batches</td><td class=\"num\">" + esc(firmRow.unreconciled_batches_count ?? 0) + "</td></tr>" +
+      "<tr><td>1099 Vendors Missing W-9</td><td class=\"num\">" + esc(firmRow.missing_w9_1099_count ?? 0) + "</td></tr>" +
+      "<tr><td>Ledger Hash Chain Head</td><td class=\"num\"><code>" + esc(String(chain.head_hash || "GENESIS").slice(0, 16)) + "</code></td></tr>" +
+      "</tbody></table>";
+    $("client-checklist-body").innerHTML = checkHtml;
+
+    const lk = detail.active_lock;
+    $("client-lock-status").innerHTML = lk
+      ? '<span class="badge-info">Active: ' + esc(lk.event_type) + " through " + esc(lk.lock_through_date) + "</span> <span class=\"hint\">" + esc(lk.reason) + "</span>"
+      : '<span class="badge-muted">No period lock recorded (all dates open).</span>';
+  }
+
+  // ==================== TAB 2: STATEMENTS & REVIEW ====================
+
+  async function loadReviewTab() {
+    if (!STATE.activeSlug) return;
+    setInlineError("queue-action-error", "");
+    try {
+      const st = $("queue-status-filter").value;
+      const ba = $("queue-acct-filter").value;
+      let url = "/api/smb/review-queue?slug=" + encodeURIComponent(STATE.activeSlug);
+      if (st && st !== "all") url += "&status=" + encodeURIComponent(st);
+      if (ba) url += "&bank_account_id=" + encodeURIComponent(ba);
+      const data = await api(url);
+      STATE.queueData = data;
+      renderReviewQueue();
+    } catch (err) {
+      setInlineError("queue-action-error", "Failed to load review queue: " + err.message);
+    }
+  }
+
+  function renderReviewQueue() {
+    const data = STATE.queueData;
+    if (!data) return;
+
+    const c = data.counts_by_status || {};
+    $("ready-count-badge").textContent = String(c.ready || 0);
+    $("queue-status-counts").innerHTML =
+      '<span class="badge-warn">Needs Review: ' + esc(c.needs_review || 0) + "</span>" +
+      '<span class="badge-info">Ready: ' + esc(c.ready || 0) + "</span>" +
+      '<span class="badge-err">Ask Client: ' + esc(c.ask_client || 0) + "</span>" +
+      '<span class="badge-ok">Posted: ' + esc(c.posted || 0) + "</span>" +
+      '<span class="badge-muted">Excluded: ' + esc(c.excluded_dup || 0) + "</span>";
+
+    const search = ($("queue-search").value || "").trim().toLowerCase();
+    const groups = (data.groups || []).filter((g) => {
+      if (!search) return true;
+      if ((g.norm_payee || "").toLowerCase().includes(search)) return true;
+      return (g.transactions || []).some((t) => (t.raw_description || "").toLowerCase().includes(search));
+    });
+    STATE.visibleGroups = groups;
+    if (STATE.selectedGroupIdx >= groups.length) {
+      STATE.selectedGroupIdx = Math.max(0, groups.length - 1);
+    }
+
+    const box = $("review-queue-container");
+    if (!groups.length) {
+      box.innerHTML = '<p class="hint">No transaction groups match the current filter.</p>';
+      return;
+    }
+
+    syncAccountPickerToSelected();
+
+    let html = "<table><thead><tr><th>Payee Group</th><th class=\"num\">Txns</th><th class=\"num\">Net Amount</th><th>Suggested GL</th><th>Provenance &amp; Guardrails</th><th>Status</th><th>Actions</th></tr></thead><tbody>";
+
+    groups.forEach((g, idx) => {
+      const key = g.norm_payee + "|" + g.status;
+      const isSel = idx === STATE.selectedGroupIdx;
+      const isExp = STATE.expandedGroups.has(key);
+      const arrow = isExp ? "▾" : "▸";
+      const hasRepeat = (g.transactions || []).some((t) => t.within_batch_repeat);
+      const confTxt = g.confidence != null ? " · " + Math.round(Number(g.confidence) * 100) + "%" : "";
+
+      let flagsHtml = "";
+      if (g.has_de_minimis_flag) {
+        flagsHtml += ' <span class="badge-warn">$2,500 De Minimis</span>';
+      }
+      if (hasRepeat) {
+        flagsHtml += ' <span class="badge-info">Repeat Charge</span>';
+      }
+      if (g.paired_count > 0) {
+        flagsHtml += ' <span class="badge-ok">Paired XFER (' + esc(g.paired_count) + ")</span>";
+      }
+      (g.guardrail_flags || []).forEach((fl) => {
+        flagsHtml += ' <span class="badge-warn">' + esc(fl) + "</span>";
+      });
+
+      const canAct = g.status !== "posted";
+      html += '<tr class="group-row' + (isSel ? " selected" : "") + '" data-group-idx="' + idx + '">' +
+        '<td><button type="button" class="btn btn-sec btn-xs" data-action="toggle-expand" data-group-idx="' + idx + '">' + arrow + "</button> <strong>" + esc(g.norm_payee) + "</strong></td>" +
+        '<td class="num">' + esc(g.txn_count) + "</td>" +
+        '<td class="num">' + esc(fmtCents(g.net_cents)) + "</td>" +
+        "<td><code>" + esc(g.suggested_account_code || "—") + "</code></td>" +
+        "<td>" + sourceBadge(g.suggestion_source) + '<span class="hint">' + esc(confTxt) + "</span>" + flagsHtml +
+        (g.reason ? '<div class="reason-sub">' + esc(g.reason) + "</div>" : "") + "</td>" +
+        "<td>" + statusBadge(g.status) + "</td>" +
+        '<td><div class="btn-row">' +
+        (canAct
+          ? '<button type="button" class="btn btn-primary btn-xs" data-action="approve-group" data-group-idx="' + idx + '">Approve</button>' +
+            '<button type="button" class="btn btn-sec btn-xs" data-action="rule-group" data-group-idx="' + idx + '">+Rule</button>' +
+            '<button type="button" class="btn btn-sec btn-xs" data-action="draw-group" data-group-idx="' + idx + '">Draw</button>' +
+            '<button type="button" class="btn btn-sec btn-xs" data-action="xfer-group" data-group-idx="' + idx + '">Xfer</button>' +
+            '<button type="button" class="btn btn-sec btn-xs" data-action="split-group" data-group-idx="' + idx + '">Split</button>' +
+            '<button type="button" class="btn btn-sec btn-xs" data-action="ask-group" data-group-idx="' + idx + '">Ask</button>'
+          : '<span class="hint">Posted</span>') +
+        "</div></td></tr>";
+
+      if (isExp) {
+        html += '<tr class="detail-row"><td colspan="7"><table class="detail-table"><thead><tr><th>ID</th><th>Date</th><th>Acct</th><th>Raw Statement Description</th><th class="num">Amount</th><th>Flags / Notes</th><th>Row Actions</th></tr></thead><tbody>';
+        (g.transactions || []).forEach((t) => {
+          let rowFlags = "";
+          if (t.de_minimis_flag) rowFlags += ' <span class="badge-warn">&ge;$2,500</span>';
+          if (t.within_batch_repeat) rowFlags += ' <span class="badge-info">Repeat #' + esc(t.duplicate_ordinal) + "</span>";
+          if (t.paired_bank_txn_id) rowFlags += ' <span class="badge-ok">Paired #' + esc(t.paired_bank_txn_id) + "</span>";
+          if (t.splits && t.splits.length) rowFlags += ' <span class="badge-info">Split (' + esc(t.splits.length) + ")</span>";
+          if (t.client_question) rowFlags += '<div class="reason-sub">Q: ' + esc(t.client_question) + "</div>";
+          html += "<tr><td>#" + esc(t.bank_txn_id) + "</td><td>" + esc(t.txn_date) + "</td><td><code>" + esc(t.bank_account_code) + "</code></td><td>" + esc(t.raw_description) + "</td>" +
+            '<td class="num">' + esc(fmtCents(t.signed_cents)) + "</td><td>" + rowFlags + "</td><td><div class=\"btn-row\">" +
+            (t.status !== "posted"
+              ? '<button type="button" class="btn btn-sec btn-xs" data-action="split-txn" data-txn-id="' + esc(t.bank_txn_id) + '">Split</button>' +
+                '<button type="button" class="btn btn-sec btn-xs" data-action="xfer-txn" data-txn-id="' + esc(t.bank_txn_id) + '">Xfer</button>' +
+                '<button type="button" class="btn btn-sec btn-xs" data-action="ask-txn" data-txn-id="' + esc(t.bank_txn_id) + '">Ask</button>'
+              : '<span class="hint">JE #' + esc(t.posted_entry_id) + "</span>") +
+            "</div></td></tr>";
+        });
+        html += "</tbody></table></td></tr>";
+      }
+    });
+
+    html += "</tbody></table>";
+    box.innerHTML = html;
+  }
+
+  function getSelectedGroup() {
+    if (!STATE.visibleGroups.length) return null;
+    return STATE.visibleGroups[STATE.selectedGroupIdx] || null;
+  }
+
+  function findTxnById(tid) {
+    for (const g of STATE.visibleGroups) {
+      for (const t of (g.transactions || [])) {
+        if (Number(t.bank_txn_id) === Number(tid)) return t;
+      }
+    }
+    return null;
+  }
+
+  function syncAccountPickerToSelected() {
+    const g = getSelectedGroup();
+    if (!g) return;
+    const picker = $("active-account-picker");
+    if (g.suggested_account_code) {
+      picker.value = g.suggested_account_code;
+    }
+  }
+
+  async function approveGroup(group) {
+    if (!group || group.status === "posted") return;
+    setInlineError("queue-action-error", "");
+    const acct = $("active-account-picker").value || group.suggested_account_code;
+    if (!acct) {
+      setInlineError("queue-action-error", "Select a GL account in the account picker (press /) before approving.");
+      $("active-account-picker").focus();
+      return;
+    }
+    try {
+      await api("/api/smb/review/approve", {
+        slug: STATE.activeSlug,
+        bank_txn_ids: group.bank_txn_ids,
+        target_account_code: acct,
+      });
+      showBanner("Approved " + group.txn_count + " transaction(s) for " + group.norm_payee + " → " + acct, "ok");
+      await loadReviewTab();
+    } catch (err) {
+      setInlineError("queue-action-error", err.message);
+    }
+  }
+
+  function openRuleModal(group) {
+    if (!group || group.status === "posted") return;
+    STATE.pendingRuleGroup = group;
+    $("rule-pattern").value = group.norm_payee || "";
+    $("rule-account").value = $("active-account-picker").value || group.suggested_account_code || "";
+    $("rule-scope").value = "client";
+    $("rule-auto-approve").checked = false;
+    setInlineError("rule-error", "");
+    openModal("modal-rule");
+  }
+
+  async function markGroupDraw(group) {
+    if (!group || group.status === "posted") return;
+    setInlineError("queue-action-error", "");
+    try {
+      await api("/api/smb/review/owner-draw", {
+        slug: STATE.activeSlug,
+        bank_txn_ids: group.bank_txn_ids,
+      });
+      showBanner("Marked " + group.txn_count + " transaction(s) as Owner Draw / Personal (3200/3100).", "ok");
+      await loadReviewTab();
+    } catch (err) {
+      setInlineError("queue-action-error", err.message);
+    }
+  }
+
+  async function markTransferForTxns(txns) {
+    setInlineError("queue-action-error", "");
+    try {
+      for (const t of txns) {
+        if (t.status === "posted") continue;
+        await api("/api/smb/review/transfer", {
+          slug: STATE.activeSlug,
+          bank_txn_id: t.bank_txn_id,
+          paired_bank_txn_id: t.paired_bank_txn_id || null,
+        });
+      }
+      showBanner("Marked transfer ready (" + txns.length + " line(s)).", "ok");
+      await loadReviewTab();
+    } catch (err) {
+      setInlineError("queue-action-error", err.message);
+    }
+  }
+
+  function openSplitModal(txn) {
+    if (!txn || txn.status === "posted") return;
+    STATE.pendingSplitTxn = txn;
+    $("split-txn-summary").textContent =
+      "Txn #" + txn.bank_txn_id + " · " + txn.txn_date + " · " + txn.raw_description + " · Target Signed Amount: " + fmtCents(txn.signed_cents);
+    setInlineError("split-error", "");
+
+    const container = $("split-rows");
+    container.innerHTML = "";
+    const existing = (txn.splits && txn.splits.length >= 2) ? txn.splits : [
+      { account_code: txn.signed_cents > 0 ? "4010" : "6220", signed_cents: txn.signed_cents, memo: "" },
+      { account_code: txn.signed_cents > 0 ? "6272" : "6180", signed_cents: 0, memo: "" },
+    ];
+    existing.forEach((s) => addSplitRow(s.account_code, (Number(s.signed_cents || 0) / 100).toFixed(2), s.memo || ""));
+    updateSplitBalanceIndicator();
+    openModal("modal-split");
+  }
+
+  function addSplitRow(acctCode = "", dollars = "", memo = "") {
+    const row = document.createElement("div");
+    row.className = "split-line-row";
+    row.innerHTML =
+      '<select class="split-acct">' + accountOptionsHtml(acctCode) + "</select>" +
+      '<input type="text" class="split-amt" placeholder="Signed $" value="' + esc(dollars) + '" />' +
+      '<input type="text" class="split-memo" placeholder="Memo" value="' + esc(memo) + '" />' +
+      '<button type="button" class="btn btn-sec btn-xs" data-action="remove-split-row">×</button>';
+    $("split-rows").appendChild(row);
+  }
+
+  function updateSplitBalanceIndicator() {
+    const txn = STATE.pendingSplitTxn;
+    if (!txn) return;
+    const rows = Array.from(document.querySelectorAll("#split-rows .split-line-row"));
+    let sum = 0;
+    let valid = true;
+    rows.forEach((r) => {
+      try {
+        const c = parseDollarsToCents(r.querySelector(".split-amt").value);
+        if (c != null) sum += c;
+      } catch (_e) {
+        valid = false;
+      }
+    });
+    const ind = $("split-balance-indicator");
+    const diff = txn.signed_cents - sum;
+    if (!valid) {
+      ind.className = "badge-err";
+      ind.textContent = "Invalid dollar input";
+    } else if (diff === 0) {
+      ind.className = "badge-ok";
+      ind.textContent = "Balanced (" + fmtCents(sum) + ")";
+    } else {
+      ind.className = "badge-warn";
+      ind.textContent = "Remaining to allocate: " + fmtCents(diff);
+    }
+  }
+
+  function openAskModal(txnIds, label) {
+    STATE.pendingAskTxnIds = txnIds;
+    $("ask-modal-summary").textContent = "Flagging " + txnIds.length + " transaction(s) for " + label;
+    $("ask-question-text").value = "";
+    setInlineError("ask-error", "");
+    openModal("modal-ask-client");
+  }
+
+  // ==================== TAB 3: RECONCILE ====================
+
+  async function loadReconcileTab() {
+    if (!STATE.activeSlug) return;
+    try {
+      const data = await api("/api/smb/reconciliations?slug=" + encodeURIComponent(STATE.activeSlug));
+      const rows = data.reconciliations || [];
+      if (!rows.length) {
+        $("recon-history-table").innerHTML = '<p class="hint">No statements reconciled yet.</p>';
+      } else {
+        let html = "<table><thead><tr><th>Acct</th><th>Period</th><th class=\"num\">Closing</th><th class=\"num\">Variance</th><th>Status</th><th>Head Hash</th></tr></thead><tbody>";
+        rows.forEach((r) => {
+          html += "<tr><td><code>" + esc(r.account_code) + "</code></td><td>" + esc(r.period_start + " → " + r.period_end) + "</td>" +
+            '<td class="num">' + esc(fmtCents(r.closing_cents)) + "</td>" +
+            '<td class="num">' + esc(fmtCents(r.variance_cents)) + "</td>" +
+            "<td>" + (r.status === "reconciled" ? '<span class="badge-ok">Reconciled</span>' : '<span class="badge-warn">Draft</span>') + "</td>" +
+            "<td><code>" + esc(String(r.head_hash || "").slice(0, 12)) + "</code></td></tr>";
+        });
+        html += "</tbody></table>";
+        $("recon-history-table").innerHTML = html;
+      }
+    } catch (err) {
+      showBanner("Failed to load reconciliations: " + err.message, "err");
+    }
+  }
+
+  async function runReconcileAction(finalize) {
+    if (!STATE.activeSlug) return;
+    try {
+      const baId = parseInt($("recon-account").value, 10);
+      if (!baId) throw new Error("Select a bank/card account.");
+      const openCents = parseDollarsToCents($("recon-opening").value);
+      const closeCents = parseDollarsToCents($("recon-closing").value);
+      if (openCents == null || closeCents == null) throw new Error("Enter opening and closing statement balances.");
+      const batchVal = $("recon-batch").value;
+      const payload = {
+        slug: STATE.activeSlug,
+        bank_account_id: baId,
+        period_start: $("recon-start").value,
+        period_end: $("recon-end").value,
+        opening_cents: openCents,
+        closing_cents: closeCents,
+        batch_id: batchVal ? parseInt(batchVal, 10) : null,
+        note: $("recon-note").value.trim(),
+      };
+      const endpoint = finalize ? "/api/smb/reconcile/finalize" : "/api/smb/reconcile/compute";
+      const res = await api(endpoint, payload);
+      STATE.lastReconCheck = res;
+      $("btn-recon-finalize").disabled = !res.can_reconcile;
+
+      let html = '<div class="banner ' + (res.can_reconcile ? "banner-ok" : "banner-warn") + '">' +
+        (finalize ? "RECONCILIATION FINALIZED &amp; SIGNED OFF" : (res.can_reconcile ? "READY TO FINALIZE ($0.00 Variance · Chain Verified)" : "BLOCKED — RESOLVE VARIANCE / UNPOSTED ROWS")) +
+        "</div>" +
+        "<table><tbody>" +
+        "<tr><td>GL Opening</td><td class=\"num\">" + esc(fmtCents(res.gl_opening_cents)) + "</td></tr>" +
+        "<tr><td>Statement Opening</td><td class=\"num\">" + esc(fmtCents(res.opening_cents)) + "</td></tr>" +
+        "<tr><td>GL Closing</td><td class=\"num\">" + esc(fmtCents(res.gl_closing_cents)) + "</td></tr>" +
+        "<tr><td>Statement Closing</td><td class=\"num\">" + esc(fmtCents(res.closing_cents)) + "</td></tr>" +
+        "<tr><td><strong>Closing Variance</strong></td><td class=\"num\"><strong>" + esc(fmtCents(res.variance_cents)) + "</strong></td></tr>" +
+        "<tr><td>Unposted Txns in Period</td><td class=\"num\">" + esc(res.unposted_txn_count) + "</td></tr>" +
+        "</tbody></table>";
+      if (res.blocking_reasons && res.blocking_reasons.length) {
+        html += '<ul class="mt-10">' + res.blocking_reasons.map((r) => "<li>" + esc(r) + "</li>").join("") + "</ul>";
+      }
+      $("recon-result-box").innerHTML = html;
+      if (finalize) {
+        showBanner("Statement reconciled and locked with head hash " + String(res.head_hash || "").slice(0, 12), "ok");
+        await loadReconcileTab();
+      }
+    } catch (err) {
+      $("recon-result-box").innerHTML = '<div class="banner banner-err">' + esc(err.message) + "</div>";
+    }
+  }
+
+  // ==================== TAB 4: WORKPAPERS & REPORTS ====================
+
+  async function runActiveReport() {
+    if (!STATE.activeSlug) return;
+    const slug = encodeURIComponent(STATE.activeSlug);
+    const ty = $("report-year").value || "2026";
+    const sdate = $("report-start").value || (ty + "-01-01");
+    const edate = $("report-end").value || (ty + "-12-31");
+    const box = $("report-output-container");
+    box.innerHTML = '<p class="hint">Computing exact integer-cent workpaper...</p>';
+
+    try {
+      if (STATE.activeReport === "schedule-c") {
+        const d = await api("/api/smb/reports/schedule-c?slug=" + slug + "&tax_year=" + encodeURIComponent(ty));
+        renderScheduleC(d);
+      } else if (STATE.activeReport === "pnl") {
+        const d = await api("/api/smb/reports/pnl?slug=" + slug + "&start_date=" + encodeURIComponent(sdate) + "&end_date=" + encodeURIComponent(edate));
+        renderPnL(d);
+      } else if (STATE.activeReport === "balance-sheet") {
+        const d = await api("/api/smb/reports/balance-sheet?slug=" + slug + "&as_of=" + encodeURIComponent(edate));
+        renderBalanceSheet(d);
+      } else {
+        const d = await api("/api/smb/reports/trial-balance?slug=" + slug + "&as_of=" + encodeURIComponent(edate));
+        renderTrialBalance(d);
+      }
+    } catch (err) {
+      box.innerHTML = '<div class="banner banner-err">' + esc(err.message) + "</div>";
+    }
+  }
+
+  function renderScheduleC(d) {
+    const bridge = d.book_to_tax_bridge || {};
+    const eq = d.owner_equity_memo || {};
+
+    function lineRows(lines) {
+      return (lines || []).map((ln) =>
+        '<tr class="clickable-row" data-drill-tax-line="' + esc(ln.tax_line) + '">' +
+        "<td><code>" + esc(ln.form_line) + "</code></td>" +
+        "<td>" + esc(ln.label) + "</td>" +
+        '<td class="num">' + esc(ln.book_formatted) + "</td>" +
+        '<td class="num">' + esc(ln.disallowed_formatted) + "</td>" +
+        '<td class="num"><strong>' + esc(ln.tax_formatted) + "</strong></td></tr>"
+      ).join("");
+    }
+
+    let html =
+      '<div class="card-head"><div><h2>' + esc(d.form) + " — " + esc(d.display_name) + " (TY" + esc(d.tax_year) + ")</h2>" +
+      '<p class="hint">Click any Schedule C line or Part V account to drill down into linked General Ledger entries and source bank statement rows.</p></div>' +
+      '<span class="' + (bridge.reconciles ? "badge-ok" : "badge-err") + '">M-1 Bridge: ' + (bridge.reconciles ? "Reconciled" : "Discrepancy") + "</span></div>" +
+      "<h3>Part I — Income</h3>" +
+      "<table><thead><tr><th>Line</th><th>Description</th><th class=\"num\">Book</th><th class=\"num\">Adj</th><th class=\"num\">Tax Return</th></tr></thead><tbody>" +
+      lineRows(d.part_i_income) +
+      "<tr><th>Line 7</th><th>Gross Income</th><th class=\"num\"></th><th class=\"num\"></th><th class=\"num\">" + esc(d.line_7_gross_income_formatted) + "</th></tr>" +
+      "</tbody></table>" +
+      "<h3>Part III — Cost of Goods Sold</h3>" +
+      "<table><thead><tr><th>Line</th><th>Description</th><th class=\"num\">Book</th><th class=\"num\">Adj</th><th class=\"num\">Tax Return</th></tr></thead><tbody>" +
+      lineRows(d.part_iii_cogs) +
+      "<tr><th>Line 4/42</th><th>Total COGS</th><th class=\"num\"></th><th class=\"num\"></th><th class=\"num\">" + esc(d.line_4_cogs_formatted) + "</th></tr>" +
+      "</tbody></table>" +
+      "<h3>Part II — Expenses (Lines 8–26)</h3>" +
+      "<table><thead><tr><th>Line</th><th>Description</th><th class=\"num\">Book</th><th class=\"num\">Disallowed</th><th class=\"num\">Tax Deductible</th></tr></thead><tbody>" +
+      lineRows(d.part_ii_expenses) +
+      "</tbody></table>" +
+      "<h3>Part V — Other Expenses (Line 27a Itemized)</h3>" +
+      "<table><thead><tr><th>GL Code</th><th>Account</th><th class=\"num\">Book</th><th class=\"num\">Disallowed</th><th class=\"num\">Tax Deductible</th></tr></thead><tbody>" +
+      ((d.part_v_other_expenses || []).map((a) =>
+        '<tr class="clickable-row" data-drill-acct="' + esc(a.account_code) + '"><td><code>' + esc(a.account_code) + "</code></td><td>" + esc(a.account_name) + "</td>" +
+        '<td class="num">' + esc(a.book_formatted) + '</td><td class="num">' + esc(a.disallowed_formatted) + '</td><td class="num"><strong>' + esc(a.tax_formatted) + "</strong></td></tr>"
+      ).join("") || '<tr><td colspan="5" class="hint">No Part V activity.</td></tr>') +
+      "<tr><th colspan=\"4\">Line 28 — Total Expenses</th><th class=\"num\">" + esc(d.line_28_total_expenses_formatted) + "</th></tr>" +
+      "<tr><th colspan=\"4\">Line 31 — Net Profit (Tentative)</th><th class=\"num\">" + esc(d.line_31_tentative_profit_formatted) + "</th></tr>" +
+      "</tbody></table>" +
+      '<div class="grid-2 mt-16">' +
+      '<div class="card"><h3>M-1 Book-to-Tax Bridge</h3><table><tbody>' +
+      "<tr><td>Book Net Income</td><td class=\"num\">" + esc(bridge.book_net_income_formatted) + "</td></tr>" +
+      "<tr><td>+ 50% Meals Disallowed (IRC § 274(n))</td><td class=\"num\">" + esc(bridge.meals_50pct_disallowed_formatted) + "</td></tr>" +
+      "<tr><td>+ Nondeductible Penalties (IRC § 162(f))</td><td class=\"num\">" + esc(bridge.nondeductible_penalties_formatted) + "</td></tr>" +
+      "<tr><td>+ Other Disallowed / Adjustments</td><td class=\"num\">" + esc(bridge.other_disallowed_formatted) + "</td></tr>" +
+      "<tr><th>Schedule C Line 31 Net Profit</th><th class=\"num\">" + esc(bridge.line_31_tentative_profit_formatted) + "</th></tr>" +
+      "</tbody></table></div>" +
+      '<div class="card"><h3>Owner Equity Memo (Excluded from Schedule C)</h3><p class="hint">' + esc(eq.note) + "</p><table><tbody>" +
+      "<tr><td>Owner Contributions (3100)</td><td class=\"num\">" + esc(eq.owner_contributions_formatted) + "</td></tr>" +
+      "<tr><td>Owner Draws &amp; Personal (3200)</td><td class=\"num\">" + esc(eq.owner_draws_formatted) + "</td></tr>" +
+      "<tr><td>Owner Est. Taxes Paid (3300)</td><td class=\"num\">" + esc(eq.owner_est_taxes_paid_formatted) + "</td></tr>" +
+      "</tbody></table></div></div>";
+
+    $("report-output-container").innerHTML = html;
+  }
+
+  function renderPnL(d) {
+    function secRows(arr) {
+      return (arr || []).map((a) =>
+        '<tr class="clickable-row" data-drill-acct="' + esc(a.account_code) + '"><td><code>' + esc(a.account_code) + "</code></td><td>" + esc(a.account_name) + "</td>" +
+        '<td class="num">' + esc(a.book_formatted) + '</td><td class="num">' + esc(a.disallowed_formatted) + '</td><td class="num">' + esc(a.tax_deductible_formatted) + "</td></tr>"
+      ).join("");
+    }
+    $("report-output-container").innerHTML =
+      "<h2>Profit &amp; Loss (Book vs. Tax) · " + esc(d.start_date) + " to " + esc(d.end_date) + "</h2>" +
+      "<table><thead><tr><th>Code</th><th>Account</th><th class=\"num\">Book</th><th class=\"num\">Disallowed</th><th class=\"num\">Tax Deductible</th></tr></thead><tbody>" +
+      '<tr><th colspan="5">Income</th></tr>' + secRows(d.income) +
+      "<tr><th colspan=\"2\">Total Income</th><th class=\"num\">" + esc(d.total_income_formatted) + "</th><th></th><th class=\"num\">" + esc(d.tax_total_income_formatted) + "</th></tr>" +
+      '<tr><th colspan="5">COGS</th></tr>' + secRows(d.cogs) +
+      '<tr><th colspan="5">Operating Expenses</th></tr>' + secRows(d.operating_expenses) +
+      '<tr><th colspan="5">Nondeductible Expenses</th></tr>' + secRows(d.nondeductible_expenses) +
+      "<tr><th colspan=\"2\">Net Income / Tax Profit</th><th class=\"num\">" + esc(d.book_net_income_formatted) + "</th><th class=\"num\">" + esc(d.non_deductible_addback_formatted) + "</th><th class=\"num\">" + esc(d.tax_net_profit_formatted) + "</th></tr>" +
+      "</tbody></table>";
+  }
+
+  function renderBalanceSheet(d) {
+    function bsRows(arr) {
+      return (arr || []).map((a) =>
+        '<tr class="clickable-row" data-drill-acct="' + esc(a.account_code) + '"><td><code>' + esc(a.account_code) + "</code></td><td>" + esc(a.account_name) + '</td><td class="num">' + esc(a.balance_formatted) + "</td></tr>"
+      ).join("");
+    }
+    $("report-output-container").innerHTML =
+      '<div class="card-head"><h2>Balance Sheet (Virtual Close) · As of ' + esc(d.as_of) + '</h2><span class="' + (d.balanced ? "badge-ok" : "badge-err") + '">' + (d.balanced ? "BALANCED (A == L + E)" : "OUT OF BALANCE") + "</span></div>" +
+      "<table><thead><tr><th>Code</th><th>Account</th><th class=\"num\">Balance</th></tr></thead><tbody>" +
+      '<tr><th colspan="3">Assets</th></tr>' + bsRows(d.assets) +
+      "<tr><th colspan=\"2\">Total Assets</th><th class=\"num\">" + esc(d.total_assets_formatted) + "</th></tr>" +
+      '<tr><th colspan="3">Liabilities</th></tr>' + bsRows(d.liabilities) +
+      "<tr><th colspan=\"2\">Total Liabilities</th><th class=\"num\">" + esc(d.total_liabilities_formatted) + "</th></tr>" +
+      '<tr><th colspan="3">Equity &amp; Virtual Close</th></tr>' + bsRows(d.posted_equity) +
+      "<tr><td>—</td><td>Prior Years Retained Earnings (&lt; " + esc(d.fiscal_year_start) + ')</td><td class="num">' + esc(d.prior_years_retained_earnings_formatted) + "</td></tr>" +
+      "<tr><td>—</td><td>Current Year Net Income</td><td class=\"num\">" + esc(d.current_year_net_income_formatted) + "</td></tr>" +
+      "<tr><th colspan=\"2\">Total Liabilities &amp; Equity</th><th class=\"num\">" + esc(d.total_liabilities_and_equity_formatted) + "</th></tr>" +
+      "</tbody></table>";
+  }
+
+  function renderTrialBalance(tb) {
+    let html = '<div class="card-head"><h2>Trial Balance</h2><span class="' + (tb.balanced ? "badge-ok" : "badge-err") + '">' + (tb.balanced ? "BALANCED" : "OUT OF BALANCE") + "</span></div>" +
+      "<table><thead><tr><th>Code</th><th>Account</th><th class=\"num\">Debit</th><th class=\"num\">Credit</th></tr></thead><tbody>";
+    (tb.accounts || []).forEach((a) => {
+      html += '<tr class="clickable-row" data-drill-acct="' + esc(a.account_code) + '"><td><code>' + esc(a.account_code) + "</code></td><td>" + esc(a.account_name) + "</td>" +
+        '<td class="num">' + (a.debit_balance ? esc("$" + Number(a.debit_balance).toLocaleString("en-US", { minimumFractionDigits: 2 })) : "") + "</td>" +
+        '<td class="num">' + (a.credit_balance ? esc("$" + Number(a.credit_balance).toLocaleString("en-US", { minimumFractionDigits: 2 })) : "") + "</td></tr>";
+    });
+    html += "<tr><th colspan=\"2\">TOTAL</th><th class=\"num\">" + esc("$" + Number(tb.total_debit || 0).toLocaleString("en-US", { minimumFractionDigits: 2 })) +
+      "</th><th class=\"num\">" + esc("$" + Number(tb.total_credit || 0).toLocaleString("en-US", { minimumFractionDigits: 2 })) + "</th></tr></tbody></table>";
+    $("report-output-container").innerHTML = html;
+  }
+
+  async function openGlDrilldown(opts) {
+    if (!STATE.activeSlug) return;
+    const ty = $("report-year").value || "2026";
+    let url = "/api/smb/reports/gl?slug=" + encodeURIComponent(STATE.activeSlug) +
+      "&start_date=" + encodeURIComponent(ty + "-01-01") +
+      "&end_date=" + encodeURIComponent(ty + "-12-31");
+    if (opts.accountCode) url += "&account_code=" + encodeURIComponent(opts.accountCode);
+    if (opts.taxLine) url += "&tax_line=" + encodeURIComponent(opts.taxLine);
+    $("gl-modal-body").innerHTML = '<p class="hint">Loading General Ledger lines...</p>';
+    openModal("modal-gl");
+    try {
+      const d = await api(url);
+      let html = "<p class=\"hint\">Entries: " + esc(d.entry_count) + " · Lines: " + esc(d.line_count) + " · Net: <strong>" + esc(d.net_formatted) + "</strong></p>";
+      if (!d.lines.length) {
+        html += '<p class="hint">No posted GL lines found for this selection.</p>';
+      } else {
+        html += "<table><thead><tr><th>JE</th><th>Date</th><th>Account</th><th>Description / Source</th><th>Vendor</th><th class=\"num\">Debit</th><th class=\"num\">Credit</th></tr></thead><tbody>";
+        d.lines.forEach((l) => {
+          html += "<tr><td>#" + esc(l.entry_id) + "</td><td>" + esc(l.entry_date) + "</td><td><code>" + esc(l.account_code) + "</code></td>" +
+            "<td>" + esc(l.description) + (l.raw_description ? '<div class="reason-sub">CSV: ' + esc(l.raw_description) + "</div>" : "") + "</td>" +
+            "<td>" + esc(l.vendor_name || "—") + "</td>" +
+            '<td class="num">' + (l.debit_cents ? esc(l.debit_formatted) : "") + "</td>" +
+            '<td class="num">' + (l.credit_cents ? esc(l.credit_formatted) : "") + "</td></tr>";
+        });
+        html += "</tbody></table>";
+      }
+      $("gl-modal-body").innerHTML = html;
+    } catch (err) {
+      $("gl-modal-body").innerHTML = '<div class="banner banner-err">' + esc(err.message) + "</div>";
+    }
+  }
+
+  // ==================== TAB 5: 1099s & TAX PLANNER ====================
+
+  async function loadTaxTab() {
+    if (!STATE.activeSlug) return;
+    await Promise.all([load1099Worksheet(), loadVendors(), load1040Es()]);
+  }
+
+  async function load1099Worksheet() {
+    if (!STATE.activeSlug) return;
+    const ty = $("tax-1099-year").value || "2026";
+    try {
+      const d = await api("/api/smb/reports/1099-nec?slug=" + encodeURIComponent(STATE.activeSlug) + "&tax_year=" + encodeURIComponent(ty));
+      const s = d.summary || {};
+      let html = '<div class="banner banner-info">' + esc(d.notice) + " · Threshold: <strong>" + esc(d.threshold_formatted) + "</strong> (" + esc(d.authority) + ")</div>" +
+        '<div class="status-bar mb-10">' +
+        '<span class="badge-info">Requires 1099-NEC: ' + esc(s.requires_1099_nec_count || 0) + "</span>" +
+        '<span class="badge-warn">W-9 Chase: ' + esc(s.w9_chase_count || 0) + "</span>" +
+        '<span class="badge-muted">Unmapped Payees: ' + esc(s.unmapped_payees_count || 0) + "</span>" +
+        '<span class="badge-ok">Reportable Rail: ' + esc(s.total_reportable_rail_formatted || "$0.00") + "</span>" +
+        "</div>";
+
+      if (d.w9_chase_list && d.w9_chase_list.length) {
+        html += "<h3>W-9 Chase List</h3><table><thead><tr><th>Vendor</th><th>Priority</th><th>W-9</th><th class=\"num\">Reportable</th></tr></thead><tbody>" +
+          d.w9_chase_list.map((w) =>
+            "<tr><td><strong>" + esc(w.vendor_name) + '</strong><div class="reason-sub">' + esc(w.reason) + "</div></td>" +
+            '<td><span class="' + (w.priority === "HIGH" ? "badge-err" : "badge-warn") + '">' + esc(w.priority) + "</span></td>" +
+            "<td>" + esc(w.w9_status) + '</td><td class="num">' + esc(w.reportable_rail_formatted) + "</td></tr>"
+          ).join("") + "</tbody></table>";
+      }
+
+      if (d.vendors && d.vendors.length) {
+        html += "<h3>Vendor 1099 Summary</h3><table><thead><tr><th>Vendor</th><th>Class</th><th>W-9</th><th class=\"num\">Reportable</th><th class=\"num\">Card/TPSO Excl</th><th>1099-NEC?</th></tr></thead><tbody>" +
+          d.vendors.map((v) =>
+            "<tr><td>" + esc(v.vendor_name) + "</td><td><code>" + esc(v.tax_classification) + "</code></td><td>" + esc(v.w9_status) + "</td>" +
+            '<td class="num">' + esc(v.reportable_rail_formatted) + '</td><td class="num">' + esc(v.excluded_card_or_tpso_formatted) + "</td>" +
+            "<td>" + (v.requires_1099_nec ? '<span class="badge-warn">YES</span>' : '<span class="badge-muted">No</span>') + "</td></tr>"
+          ).join("") + "</tbody></table>";
+      } else {
+        html += '<p class="hint">No posted 1099-tracked vendor payments in TY' + esc(ty) + ".</p>";
+      }
+
+      if (d.unmapped_payees && d.unmapped_payees.length) {
+        html += "<h3>Unmapped 1099-Tracked Payees</h3><table><thead><tr><th>Payee</th><th class=\"num\">Reportable</th><th>Note</th></tr></thead><tbody>" +
+          d.unmapped_payees.map((u) => "<tr><td>" + esc(u.payee) + '</td><td class="num">' + esc(u.reportable_rail_formatted) + "</td><td>" + esc(u.note) + "</td></tr>").join("") +
+          "</tbody></table>";
+      }
+      $("tax-1099-output").innerHTML = html;
+    } catch (err) {
+      $("tax-1099-output").innerHTML = '<div class="banner banner-err">' + esc(err.message) + "</div>";
+    }
+  }
+
+  async function loadVendors() {
+    if (!STATE.activeSlug) return;
+    try {
+      const d = await api("/api/smb/vendors?slug=" + encodeURIComponent(STATE.activeSlug));
+      const rows = d.vendors || [];
+      if (!rows.length) {
+        $("vendors-list").innerHTML = '<p class="hint">No vendors saved yet.</p>';
+        return;
+      }
+      let html = "<table><thead><tr><th>Vendor</th><th>Class</th><th>W-9</th><th>TIN-4</th></tr></thead><tbody>";
+      rows.forEach((v) => {
+        html += "<tr><td><strong>" + esc(v.name) + "</strong></td><td><code>" + esc(v.tax_classification) + "</code></td><td>" + esc(v.w9_status) + "</td><td>" + esc(v.tin_last4 || "—") + "</td></tr>";
+      });
+      html += "</tbody></table>";
+      $("vendors-list").innerHTML = html;
+    } catch (err) {
+      $("vendors-list").innerHTML = '<div class="banner banner-err">' + esc(err.message) + "</div>";
+    }
+  }
+
+  async function load1040Es() {
+    if (!STATE.activeSlug) return;
+    const ty = $("tax-1099-year").value || "2026";
+    const ann = ($("tp-ann").value || "1").trim();
+    try {
+      const d = await api("/api/smb/reports/1040-es?slug=" + encodeURIComponent(STATE.activeSlug) + "&tax_year=" + encodeURIComponent(ty) + "&annualization_factor=" + encodeURIComponent(ann));
+      let html = "<table><tbody>" +
+        "<tr><td>Projected Schedule C Profit</td><td class=\"num\">" + esc(d.projected_schedule_c_profit_formatted) + "</td></tr>" +
+        "<tr><td>Self-Employment Tax (Schedule SE)</td><td class=\"num\">" + esc(d.se_tax_formatted) + "</td></tr>" +
+        "<tr><td>QBI Deduction (§ 199A)</td><td class=\"num\">" + esc(d.qbi_deduction_formatted) + "</td></tr>" +
+        "<tr><td>Ordinary Income Tax (1040)</td><td class=\"num\">" + esc(d.ordinary_income_tax_formatted) + "</td></tr>" +
+        "<tr><th>Projected Total Federal Tax</th><th class=\"num\">" + esc(d.projected_total_federal_tax_formatted) + "</th></tr>" +
+        "<tr><td>90% Current-Year Target</td><td class=\"num\">" + esc(d.current_year_90pct_target_formatted) + "</td></tr>" +
+        "<tr><td>Prior-Year Safe Harbor (" + esc(d.prior_year_safe_harbor_pct) + ")</td><td class=\"num\">" + esc(d.prior_year_safe_harbor_formatted) + "</td></tr>" +
+        "<tr><th>Required Annual Payment (" + esc(d.binding_safe_harbor) + ")</th><th class=\"num\">" + esc(d.required_annual_payment_formatted) + "</th></tr>" +
+        "<tr><th>Quarterly Installment (÷ 4)</th><th class=\"num\">" + esc(d.quarterly_installment_formatted) + "</th></tr>" +
+        "<tr><td>Remaining Due (after payments made)</td><td class=\"num\">" + esc(d.remaining_due_formatted) + "</td></tr>" +
+        "</tbody></table>" +
+        '<p class="hint mt-10">' + esc((d.scope_limitations || []).join(" ")) + "</p>";
+      $("tax-1040es-output").innerHTML = html;
+    } catch (err) {
+      $("tax-1040es-output").innerHTML = '<div class="banner banner-err">' + esc(err.message) + "</div>";
+    }
+  }
+
+  async function buildPacket() {
+    if (!STATE.activeSlug) return;
+    const ty = parseInt($("packet-year").value || "2026", 10);
+    $("packet-status-box").innerHTML = '<p class="hint">Building deterministic CPA workpaper packet...</p>';
+    try {
+      const res = await api("/api/smb/packet", { slug: STATE.activeSlug, tax_year: ty });
+      const b = res.blockers || {};
+      $("btn-download-packet").classList.remove("hidden");
+      $("packet-status-box").innerHTML =
+        '<div class="banner banner-ok">Built ' + esc(res.file_count) + " files (" + esc(res.byte_size) + " bytes) · SHA-256: <code>" + esc(String(res.packet_sha256).slice(0, 16)) + "</code></div>" +
+        '<div class="status-bar">' +
+        '<span class="badge-ok">Chain: ' + (res.chain_valid ? "Verified" : "Invalid") + "</span>" +
+        '<span class="badge-muted">Needs Review: ' + esc(b.needs_review_count || 0) + "</span>" +
+        '<span class="badge-muted">Unreconciled: ' + esc(b.unreconciled_batches_count || 0) + "</span>" +
+        '<span class="badge-muted">Missing W-9: ' + esc(b.missing_w9_1099_count || 0) + "</span>" +
+        "</div>";
+    } catch (err) {
+      $("packet-status-box").innerHTML = '<div class="banner banner-err">' + esc(err.message) + "</div>";
+    }
+  }
+
+  async function downloadPacket() {
+    if (!STATE.activeSlug) return;
+    const ty = $("packet-year").value || "2026";
+    try {
+      const resp = await fetch(
+        "/api/smb/packet/download?slug=" + encodeURIComponent(STATE.activeSlug) + "&tax_year=" + encodeURIComponent(ty),
+        { headers: { "X-LocalCPA-Token": SESSION_TOKEN } }
+      );
+      if (!resp.ok) {
+        const errObj = await resp.json().catch(() => ({ error: "HTTP " + resp.status }));
+        throw new Error(errObj.error || "Download failed");
+      }
+      const blob = await resp.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = STATE.activeSlug + "_ty" + ty + "_cpa_packet.zip";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      showBanner("Packet download failed: " + err.message, "err");
+    }
+  }
+
+  // ==================== TAB 6: ASK (READ-ONLY) ====================
+
+  async function detectLlms() {
+    try {
+      const res = await api("/api/llms");
+      const el = $("llm-detected");
+      const pill = $("pill-ai-status");
+      if (res.endpoints && res.endpoints.length) {
+        $("llm-url").value = res.endpoints[0].base_url;
+        $("classify-llm-url").value = res.endpoints[0].base_url;
+        const names = res.endpoints.map((e) => e.name).join(", ");
+        el.innerHTML = '<span class="badge-ok">DETECTED LOCAL LLM: ' + esc(names) + "</span>";
+        pill.className = "pill pill-ok";
+        pill.textContent = "Local AI Ready: " + names;
+      } else {
+        el.textContent = "No local LLM detected on localhost yet (Tier 0 deterministic workbench works 100% without an LLM).";
+        pill.className = "pill pill-neutral";
+        pill.textContent = "Tier 0: Deterministic";
+      }
+    } catch (_err) {
+      // Non-fatal
+    }
+  }
+
+  // ==================== TAB 7: INSTITUTIONAL / ADVANCED ====================
+
+  async function initCalcTab() {
+    try {
+      const data = await api("/api/calc/list");
+      const sel = $("calc-op");
+      sel.innerHTML = "";
+      (data.tools || []).forEach((t) => {
+        STATE.calcMeta[t.name] = t;
+        const o = document.createElement("option");
+        o.value = t.name;
+        o.textContent = t.name;
+        sel.appendChild(o);
+      });
+      sel.dispatchEvent(new Event("change"));
+    } catch (err) {
+      showBanner("Failed to load calculators: " + err.message, "err");
+    }
+  }
+
+  async function ledgerInit(template) {
+    try {
+      const res = await api("/api/ledger/init", { template });
+      $("ledger-status").innerHTML = '<span class="badge-ok">INITIALIZED: ' + esc(res.template) + " (" + esc(res.funds) + " funds, " + esc(res.accounts) + " accounts)</span>";
+      await refreshAdvLedger();
+    } catch (err) {
+      $("ledger-status").innerHTML = '<span class="badge-err">' + esc(err.message) + "</span>";
+    }
+  }
+
+  async function refreshAdvLedger() {
+    try {
+      const data = await api("/api/ledger/summary");
+      const c = data.chain;
+      const tb = data.trial_balance;
+      $("ledger-status").innerHTML =
+        (c.valid
+          ? '<span class="badge-ok">HASH CHAIN VERIFIED (' + esc(c.entries_verified) + " entries · " + esc(String(c.head_hash).slice(0, 14)) + ")</span>"
+          : '<span class="badge-err">CHAIN ERROR: ' + esc(c.error) + "</span>") +
+        " " +
+        (tb.balanced ? '<span class="badge-ok">TRIAL BALANCE TIED</span>' : '<span class="badge-err">OUT OF BALANCE</span>');
+
+      let html = "<table><thead><tr><th>Code</th><th>Account</th><th class=\"num\">Debit</th><th class=\"num\">Credit</th></tr></thead><tbody>";
+      (tb.accounts || []).forEach((a) => {
+        html += "<tr><td>" + esc(a.account_code) + "</td><td>" + esc(a.account_name) + "</td>" +
+          '<td class="num">' + (a.debit_balance ? "$" + Number(a.debit_balance).toLocaleString("en-US", { minimumFractionDigits: 2 }) : "") + "</td>" +
+          '<td class="num">' + (a.credit_balance ? "$" + Number(a.credit_balance).toLocaleString("en-US", { minimumFractionDigits: 2 }) : "") + "</td></tr>";
+      });
+      html += "<tr><th colspan=\"2\">TOTAL</th><th class=\"num\">$" + Number(tb.total_debit || 0).toLocaleString("en-US", { minimumFractionDigits: 2 }) +
+        "</th><th class=\"num\">$" + Number(tb.total_credit || 0).toLocaleString("en-US", { minimumFractionDigits: 2 }) + "</th></tr></tbody></table>";
+      $("tb-container").innerHTML = html;
+    } catch (err) {
+      $("ledger-status").innerHTML = '<span class="badge-err">' + esc(err.message) + "</span>";
+    }
+  }
+
+  async function exportAdvLedger(format) {
+    try {
+      const res = await api("/api/ledger/export?format=" + encodeURIComponent(format));
+      const pre = $("ledger-export-out");
+      pre.classList.remove("hidden");
+      pre.textContent = res.content;
+    } catch (err) {
+      $("ledger-status").innerHTML = '<span class="badge-err">Export failed: ' + esc(err.message) + "</span>";
+    }
+  }
+
+  async function loadRagStats() {
+    try {
+      const st = await api("/api/rag/stats");
+      $("rag-stats").textContent = st.exists
+        ? "Index ready: " + st.documents + " documents, " + st.chunks + " chunks (" + st.db + ")"
+        : "No index built yet. Run: local-cpa rag fetch-public --html-only";
+    } catch (err) {
+      $("rag-stats").textContent = "RAG stats error: " + err.message;
+    }
+  }
+
+  // ==================== EVENT WIRING ====================
+
+  function bindEvents() {
+    // Primary nav tabs
+    document.querySelectorAll(".nav-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        hideBanner();
+        switchTab(btn.dataset.tab);
+      });
+    });
+
+    // Client switcher
+    $("client-switcher").addEventListener("change", (e) => {
+      selectWorkspace(e.target.value);
+    });
+
+    // Firm overview click row
+    $("firm-clients-table").addEventListener("click", (e) => {
+      const tr = e.target.closest("tr[data-select-slug]");
+      if (tr) {
+        selectWorkspace(tr.dataset.selectSlug);
+      }
+    });
+
+    $("btn-refresh-firm").addEventListener("click", loadFirmOverview);
+
+    // New client modal triggers
+    ["btn-open-new-client", "btn-firm-new-client", "btn-review-new-client"].forEach((id) => {
+      $(id).addEventListener("click", () => {
+        setInlineError("nc-error", "");
+        openModal("modal-new-client");
+      });
+    });
+
+    // Close modals
+    document.querySelectorAll("[data-close-modal]").forEach((btn) => {
+      btn.addEventListener("click", () => closeModal(btn.dataset.closeModal));
+    });
+
+    // Create new client workspace
+    $("form-new-client").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      setInlineError("nc-error", "");
+      try {
+        const res = await api("/api/smb/workspaces", {
+          slug: $("nc-slug").value.trim(),
+          display_name: $("nc-name").value.trim(),
+          tax_year: parseInt($("nc-year").value, 10),
+          filing_status: $("nc-status").value,
+          industry: $("nc-industry").value.trim(),
+          ein_last4: $("nc-ein").value.trim(),
+        });
+        closeModal("modal-new-client");
+        $("form-new-client").reset();
+        $("nc-year").value = "2026";
+        await loadFirmOverview();
+        await selectWorkspace(res.slug);
+        showBanner("Created workspace '" + res.display_name + "' (" + res.slug + ").", "ok");
+      } catch (err) {
+        setInlineError("nc-error", err.message);
+      }
+    });
+
+    // Period lock form
+    $("form-period-lock").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      if (!STATE.activeSlug) return;
+      try {
+        const res = await api("/api/smb/period-lock", {
+          slug: STATE.activeSlug,
+          event_type: $("lock-type").value,
+          lock_through_date: $("lock-through").value,
+          reason: $("lock-reason").value.trim(),
+        });
+        showBanner("Recorded " + res.event_type + " through " + res.lock_through_date + ".", "ok");
+        await selectWorkspace(STATE.activeSlug);
+        await loadFirmOverview();
+      } catch (err) {
+        showBanner("Period lock failed: " + err.message, "err");
+      }
+    });
+
+    // Add bank account form toggle & submit
+    $("btn-toggle-add-acct").addEventListener("click", () => {
+      $("form-add-bank-account").classList.toggle("hidden");
+    });
+    $("btn-cancel-add-acct").addEventListener("click", () => {
+      $("form-add-bank-account").classList.add("hidden");
+    });
+    $("form-add-bank-account").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      if (!STATE.activeSlug) return;
+      try {
+        const openingCents = parseDollarsToCents($("ba-opening").value || "0") || 0;
+        await api("/api/smb/bank-accounts", {
+          slug: STATE.activeSlug,
+          account_code: $("ba-code").value.trim(),
+          account_name: $("ba-name").value.trim() || null,
+          institution: $("ba-inst").value.trim(),
+          last4: $("ba-last4").value.trim(),
+          kind: $("ba-kind").value,
+          sign_convention: $("ba-sign").value,
+          opening_balance_cents: openingCents,
+          opening_date: $("ba-opening-date").value || null,
+        });
+        $("form-add-bank-account").classList.add("hidden");
+        showBanner("Added bank/card account " + $("ba-code").value.trim() + ".", "ok");
+        await selectWorkspace(STATE.activeSlug);
+      } catch (err) {
+        showBanner("Add account failed: " + err.message, "err");
+      }
+    });
+
+    // CSV Dropzone & Upload
+    const dz = $("csv-dropzone");
+    const fileInput = $("csv-file-input");
+    dz.addEventListener("click", () => fileInput.click());
+    dz.addEventListener("dragover", (e) => { e.preventDefault(); dz.classList.add("drag-over"); });
+    dz.addEventListener("dragleave", () => dz.classList.remove("drag-over"));
+    dz.addEventListener("drop", (e) => {
+      e.preventDefault();
+      dz.classList.remove("drag-over");
+      if (e.dataTransfer.files && e.dataTransfer.files[0]) {
+        STATE.selectedCsvFile = e.dataTransfer.files[0];
+        $("csv-file-label").textContent = "Selected: " + STATE.selectedCsvFile.name + " (" + STATE.selectedCsvFile.size + " bytes)";
+      }
+    });
+    fileInput.addEventListener("change", () => {
+      if (fileInput.files && fileInput.files[0]) {
+        STATE.selectedCsvFile = fileInput.files[0];
+        $("csv-file-label").textContent = "Selected: " + STATE.selectedCsvFile.name + " (" + STATE.selectedCsvFile.size + " bytes)";
+      }
+    });
+
+    $("form-import-csv").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      if (!STATE.activeSlug) return;
+      const banner = $("import-tieout-banner");
+      banner.classList.add("hidden");
+      try {
+        if (!STATE.selectedCsvFile) throw new Error("Choose or drop a CSV file first.");
+        const baId = $("csv-bank-account").value;
+        if (!baId) throw new Error("Select a bank/card account first.");
+        const params = new URLSearchParams({
+          slug: STATE.activeSlug,
+          bank_account_id: baId,
+          filename: STATE.selectedCsvFile.name || "statement.csv",
+        });
+        const oCents = parseDollarsToCents($("csv-opening").value);
+        const cCents = parseDollarsToCents($("csv-closing").value);
+        if (oCents != null) params.set("opening_cents", String(oCents));
+        if (cCents != null) params.set("closing_cents", String(cCents));
+        if ($("csv-start").value) params.set("period_start", $("csv-start").value);
+        if ($("csv-end").value) params.set("period_end", $("csv-end").value);
+
+        const resp = await fetch("/api/smb/import-csv?" + params.toString(), {
+          method: "POST",
+          headers: {
+            "X-LocalCPA-Token": SESSION_TOKEN,
+            "Content-Type": "text/csv",
+          },
+          body: STATE.selectedCsvFile,
+        });
+        const res = await resp.json();
+        if (!resp.ok) throw new Error(res.error || "HTTP " + resp.status);
+
+        const tied = Boolean(res.reconciled_tie_out);
+        const pairedCnt = res.transfer_pairing ? Number(res.transfer_pairing.paired_count || 0) : 0;
+        banner.className = "banner " + (tied ? "banner-ok" : "banner-warn") + " mt-10";
+        banner.textContent =
+          "Imported " + res.rows_inserted + " rows (skipped " + res.cross_batch_duplicates_skipped + " cross-batch dups, " +
+          res.within_batch_repeats + " repeat charges) · Tie-Out: " +
+          (tied ? "$0.00 TIED" : "Variance " + fmtCents(res.variance_cents)) +
+          " · Continuity: " + res.continuity_status +
+          (pairedCnt ? " · Paired Transfers: " + pairedCnt : "");
+        banner.classList.remove("hidden");
+
+        STATE.selectedCsvFile = null;
+        fileInput.value = "";
+        $("csv-file-label").textContent = "Drop statement CSV here or click to browse (max 25 MiB)";
+        await selectWorkspace(STATE.activeSlug);
+        await loadReviewTab();
+      } catch (err) {
+        banner.className = "banner banner-err mt-10";
+        banner.textContent = "Import failed: " + err.message;
+        banner.classList.remove("hidden");
+      }
+    });
+
+    // Review queue filters & actions
+    $("queue-status-filter").addEventListener("change", loadReviewTab);
+    $("queue-acct-filter").addEventListener("change", loadReviewTab);
+    $("queue-search").addEventListener("input", renderReviewQueue);
+
+    $("review-queue-container").addEventListener("click", (e) => {
+      const btn = e.target.closest("button[data-action]");
+      if (btn) {
+        const act = btn.dataset.action;
+        if (btn.dataset.groupIdx != null) {
+          const idx = parseInt(btn.dataset.groupIdx, 10);
+          STATE.selectedGroupIdx = idx;
+          const grp = STATE.visibleGroups[idx];
+          if (act === "toggle-expand") {
+            const k = grp.norm_payee + "|" + grp.status;
+            if (STATE.expandedGroups.has(k)) STATE.expandedGroups.delete(k);
+            else STATE.expandedGroups.add(k);
+            renderReviewQueue();
+          } else if (act === "approve-group") {
+            approveGroup(grp);
+          } else if (act === "rule-group") {
+            openRuleModal(grp);
+          } else if (act === "draw-group") {
+            markGroupDraw(grp);
+          } else if (act === "xfer-group") {
+            markTransferForTxns(grp.transactions || []);
+          } else if (act === "split-group") {
+            if (grp.transactions && grp.transactions[0]) openSplitModal(grp.transactions[0]);
+          } else if (act === "ask-group") {
+            openAskModal(grp.bank_txn_ids, grp.norm_payee);
+          }
+          return;
+        }
+        if (btn.dataset.txnId != null) {
+          const txn = findTxnById(btn.dataset.txnId);
+          if (!txn) return;
+          if (act === "split-txn") openSplitModal(txn);
+          if (act === "xfer-txn") markTransferForTxns([txn]);
+          if (act === "ask-txn") openAskModal([txn.bank_txn_id], "#" + txn.bank_txn_id);
+          return;
+        }
+      }
+      const row = e.target.closest("tr.group-row");
+      if (row) {
+        STATE.selectedGroupIdx = parseInt(row.dataset.groupIdx, 10);
+        renderReviewQueue();
+      }
+    });
+
+    $("btn-pair-transfers").addEventListener("click", async () => {
+      if (!STATE.activeSlug) return;
+      try {
+        const res = await api("/api/smb/pair-transfers", { slug: STATE.activeSlug });
+        showBanner("Transfer pairing complete: " + res.paired_count + " pair(s) matched.", "ok");
+        await loadReviewTab();
+      } catch (err) {
+        setInlineError("queue-action-error", err.message);
+      }
+    });
+
+    $("btn-bulk-accept").addEventListener("click", async () => {
+      if (!STATE.activeSlug) return;
+      setInlineError("queue-action-error", "");
+      try {
+        const baVal = $("queue-acct-filter").value;
+        const res = await api("/api/smb/review/bulk-approve-safe", {
+          slug: STATE.activeSlug,
+          bank_account_id: baVal ? parseInt(baVal, 10) : null,
+        });
+        showBanner(
+          "Bulk-approved " + res.approved_groups + " safe Rule/History group(s) (" + res.approved_txn_count + " txns). Skipped " + res.skipped_groups + " group(s) requiring human confirmation.",
+          "ok"
+        );
+        await loadReviewTab();
+      } catch (err) {
+        setInlineError("queue-action-error", err.message);
+      }
+    });
+
+    $("btn-run-classifier").addEventListener("click", async () => {
+      if (!STATE.activeSlug) return;
+      setInlineError("queue-action-error", "");
+      showBanner("Running local loopback LLM classifier on uncovered payee groups...", "info");
+      try {
+        const res = await api("/api/smb/classify", {
+          slug: STATE.activeSlug,
+          base_url: $("classify-llm-url").value.trim(),
+          model: $("classify-llm-model").value.trim(),
+        });
+        showBanner("Local AI classified " + (res.groups_processed || 0) + " group(s) (" + (res.rows_updated || 0) + " rows, cache hits: " + (res.cache_hits || 0) + "). Review each badge before approving.", "ok");
+        await loadReviewTab();
+      } catch (err) {
+        setInlineError("queue-action-error", "Local AI classifier failed: " + err.message);
+      }
+    });
+
+    $("btn-post-ready").addEventListener("click", async () => {
+      if (!STATE.activeSlug) return;
+      setInlineError("queue-action-error", "");
+      try {
+        const res = await api("/api/smb/post-ready", { slug: STATE.activeSlug });
+        showBanner("Posted " + res.posted_entries + " hash-chained journal entries covering " + res.posted_txns + " bank line(s).", "ok");
+        await selectWorkspace(STATE.activeSlug);
+        await loadReviewTab();
+      } catch (err) {
+        setInlineError("queue-action-error", "Post failed: " + err.message);
+      }
+    });
+
+    // Save Rule modal submit
+    $("form-rule").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const grp = STATE.pendingRuleGroup;
+      if (!grp) return;
+      setInlineError("rule-error", "");
+      try {
+        await api("/api/smb/review/approve", {
+          slug: STATE.activeSlug,
+          bank_txn_ids: grp.bank_txn_ids,
+          target_account_code: $("rule-account").value,
+          create_rule: true,
+          rule_scope: $("rule-scope").value,
+          auto_approve_rule: $("rule-auto-approve").checked,
+          rule_pattern: $("rule-pattern").value.trim(),
+        });
+        closeModal("modal-rule");
+        showBanner("Approved " + grp.norm_payee + " and saved " + $("rule-scope").value + " rule.", "ok");
+        await loadReviewTab();
+      } catch (err) {
+        setInlineError("rule-error", err.message);
+      }
+    });
+
+    // Split modal events
+    $("btn-add-split-row").addEventListener("click", () => {
+      addSplitRow();
+      updateSplitBalanceIndicator();
+    });
+    $("split-rows").addEventListener("input", updateSplitBalanceIndicator);
+    $("split-rows").addEventListener("click", (e) => {
+      const btn = e.target.closest("button[data-action='remove-split-row']");
+      if (btn) {
+        btn.closest(".split-line-row").remove();
+        updateSplitBalanceIndicator();
+      }
+    });
+    $("btn-save-split").addEventListener("click", async () => {
+      const txn = STATE.pendingSplitTxn;
+      if (!txn) return;
+      setInlineError("split-error", "");
+      try {
+        const rows = Array.from(document.querySelectorAll("#split-rows .split-line-row"));
+        const splits = rows.map((r) => ({
+          account_code: r.querySelector(".split-acct").value,
+          signed_cents: parseDollarsToCents(r.querySelector(".split-amt").value),
+          memo: r.querySelector(".split-memo").value.trim(),
+        }));
+        await api("/api/smb/review/split", {
+          slug: STATE.activeSlug,
+          bank_txn_id: txn.bank_txn_id,
+          splits,
+        });
+        closeModal("modal-split");
+        showBanner("Saved split for bank txn #" + txn.bank_txn_id + ".", "ok");
+        await loadReviewTab();
+      } catch (err) {
+        setInlineError("split-error", err.message);
+      }
+    });
+
+    // Ask Client modal submit
+    $("form-ask-client").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      setInlineError("ask-error", "");
+      try {
+        await api("/api/smb/review/ask-client", {
+          slug: STATE.activeSlug,
+          bank_txn_ids: STATE.pendingAskTxnIds,
+          question: $("ask-question-text").value.trim(),
+        });
+        closeModal("modal-ask-client");
+        showBanner("Flagged " + STATE.pendingAskTxnIds.length + " transaction(s) for Ask Client.", "ok");
+        await loadReviewTab();
+      } catch (err) {
+        setInlineError("ask-error", err.message);
+      }
+    });
+
+    // Keyboard shortcuts on Review Queue
+    document.addEventListener("keydown", (e) => {
+      if (STATE.activeTab !== "review" || !STATE.activeSlug || anyModalOpen()) return;
+      const tag = (document.activeElement && document.activeElement.tagName || "").toUpperCase();
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
+        if (e.key === "Escape") document.activeElement.blur();
+        return;
+      }
+      const grp = getSelectedGroup();
+      if (e.key === "/") {
+        e.preventDefault();
+        $("active-account-picker").focus();
+      } else if (e.key === "ArrowDown") {
+        e.preventDefault();
+        if (STATE.selectedGroupIdx < STATE.visibleGroups.length - 1) {
+          STATE.selectedGroupIdx += 1;
+          renderReviewQueue();
+        }
+      } else if (e.key === "ArrowUp") {
+        e.preventDefault();
+        if (STATE.selectedGroupIdx > 0) {
+          STATE.selectedGroupIdx -= 1;
+          renderReviewQueue();
+        }
+      } else if (e.key === "Enter" && grp) {
+        e.preventDefault();
+        approveGroup(grp);
+      } else if (e.key === "r" && grp) {
+        e.preventDefault();
+        openRuleModal(grp);
+      } else if (e.key === "d" && grp) {
+        e.preventDefault();
+        markGroupDraw(grp);
+      } else if (e.key === "x" && grp) {
+        e.preventDefault();
+        markTransferForTxns(grp.transactions || []);
+      } else if (e.key === "s" && grp && grp.transactions && grp.transactions[0]) {
+        e.preventDefault();
+        openSplitModal(grp.transactions[0]);
+      } else if (e.key === "q" && grp) {
+        e.preventDefault();
+        openAskModal(grp.bank_txn_ids, grp.norm_payee);
+      }
+    });
+
+    // Reconcile tab
+    $("recon-batch").addEventListener("change", (e) => {
+      const opt = e.target.selectedOptions[0];
+      if (!opt || !opt.value) return;
+      if (opt.dataset.ba) $("recon-account").value = opt.dataset.ba;
+      if (opt.dataset.start) $("recon-start").value = opt.dataset.start;
+      if (opt.dataset.end) $("recon-end").value = opt.dataset.end;
+      if (opt.dataset.open !== "") $("recon-opening").value = (Number(opt.dataset.open) / 100).toFixed(2);
+      if (opt.dataset.close !== "") $("recon-closing").value = (Number(opt.dataset.close) / 100).toFixed(2);
+    });
+    $("btn-recon-compute").addEventListener("click", () => runReconcileAction(false));
+    $("btn-recon-finalize").addEventListener("click", () => runReconcileAction(true));
+    $("btn-recon-refresh").addEventListener("click", loadReconcileTab);
+
+    // Reports subtabs & GL drill-down
+    $("report-subtabs").addEventListener("click", (e) => {
+      const btn = e.target.closest("button[data-report]");
+      if (!btn) return;
+      STATE.activeReport = btn.dataset.report;
+      document.querySelectorAll("#report-subtabs .subtab").forEach((b) => b.classList.toggle("active", b === btn));
+      runActiveReport();
+    });
+    $("btn-run-report").addEventListener("click", runActiveReport);
+    $("report-output-container").addEventListener("click", (e) => {
+      const tr = e.target.closest("tr[data-drill-tax-line], tr[data-drill-acct]");
+      if (!tr) return;
+      openGlDrilldown({
+        taxLine: tr.dataset.drillTaxLine || null,
+        accountCode: tr.dataset.drillAcct || null,
+      });
+    });
+
+    // Tax & 1099s tab
+    $("tax-1099-year").addEventListener("change", () => { load1099Worksheet(); load1040Es(); });
+    $("btn-refresh-1099").addEventListener("click", load1099Worksheet);
+    $("btn-refresh-1040es").addEventListener("click", load1040Es);
+    $("form-vendor").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      if (!STATE.activeSlug) return;
+      try {
+        await api("/api/smb/vendors", {
+          slug: STATE.activeSlug,
+          name: $("v-name").value.trim(),
+          tax_classification: $("v-class").value,
+          w9_status: $("v-w9").value,
+          tin_last4: $("v-tin").value.trim(),
+          aliases: $("v-aliases").value.trim(),
+          is_legal_or_medical: $("v-legal").checked,
+        });
+        $("form-vendor").reset();
+        showBanner("Saved vendor record.", "ok");
+        await loadTaxTab();
+      } catch (err) {
+        showBanner("Vendor save failed: " + err.message, "err");
+      }
+    });
+    $("form-tax-profile").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      if (!STATE.activeSlug) return;
+      try {
+        const ty = parseInt($("tax-1099-year").value || "2026", 10);
+        await api("/api/smb/tax-profile", {
+          slug: STATE.activeSlug,
+          tax_year: ty,
+          filing_status: $("tp-status").value,
+          prior_year_tax_cents: parseDollarsToCents($("tp-prior-tax").value || "0") || 0,
+          prior_year_agi_cents: parseDollarsToCents($("tp-prior-agi").value || "0") || 0,
+          w2_wages_cents: parseDollarsToCents($("tp-w2").value || "0") || 0,
+          is_sstb: $("tp-sstb").checked,
+        });
+        showBanner("Updated tax profile for TY" + ty + ".", "ok");
+        await load1040Es();
+      } catch (err) {
+        showBanner("Tax profile update failed: " + err.message, "err");
+      }
+    });
+    $("btn-build-packet").addEventListener("click", buildPacket);
+    $("btn-download-packet").addEventListener("click", downloadPacket);
+    $("btn-export-ask-md").addEventListener("click", async () => {
+      if (!STATE.activeSlug) return;
+      const d = await api("/api/smb/ask-client/export?slug=" + encodeURIComponent(STATE.activeSlug) + "&format=markdown");
+      const pre = $("ask-export-out");
+      pre.classList.remove("hidden");
+      pre.textContent = d.content;
+    });
+    $("btn-export-ask-csv").addEventListener("click", async () => {
+      if (!STATE.activeSlug) return;
+      const d = await api("/api/smb/ask-client/export?slug=" + encodeURIComponent(STATE.activeSlug) + "&format=csv");
+      const pre = $("ask-export-out");
+      pre.classList.remove("hidden");
+      pre.textContent = d.content;
+    });
+
+    // Ask (Read-Only) chat
+    $("chat-clear").addEventListener("click", () => {
+      STATE.chatHistory = [];
+      $("chat-out").innerHTML = "";
+    });
+    $("chat-send").addEventListener("click", async () => {
+      const msg = $("chat-input").value.trim();
+      if (!msg) return;
+      const out = $("chat-out");
+      out.innerHTML = '<p class="hint">Thinking locally &amp; calling deterministic tools...</p>';
+      try {
+        const res = await api("/api/chat", {
+          base_url: $("llm-url").value.trim(),
+          model: $("llm-model").value.trim(),
+          message: msg,
+          history: STATE.chatHistory,
+          allow_ledger_writes: $("chat-allow-writes").checked,
+          slug: STATE.activeSlug || null,
+        });
+        STATE.chatHistory.push({ role: "user", content: msg }, { role: "assistant", content: res.reply });
+        let html = '<div class="hit"><div class="hit-meta">Assistant Reply</div><div class="pre-wrap">' + esc(res.reply) + "</div></div>";
+        if (res.tool_trace && res.tool_trace.length) {
+          html += '<pre class="code-out">' + esc(JSON.stringify(res.tool_trace, null, 2)) + "</pre>";
+        }
+        out.innerHTML = html;
+      } catch (err) {
+        out.innerHTML = '<span class="badge-err">' + esc(err.message) + "</span>";
+      }
+    });
+
+    // Institutional / Advanced subtabs
+    $("adv-subtabs").addEventListener("click", (e) => {
+      const btn = e.target.closest("button[data-adv]");
+      if (!btn) return;
+      STATE.activeAdv = btn.dataset.adv;
+      document.querySelectorAll("#adv-subtabs .subtab").forEach((b) => b.classList.toggle("active", b === btn));
+      document.querySelectorAll(".adv-panel").forEach((p) => p.classList.toggle("active", p.id === "adv-" + STATE.activeAdv));
+      if (STATE.activeAdv === "ledger") refreshAdvLedger();
+      if (STATE.activeAdv === "rag") loadRagStats();
+    });
+
+    // Calculators
+    $("calc-op").addEventListener("change", () => {
+      const t = STATE.calcMeta[$("calc-op").value];
+      if (!t) return;
+      $("calc-desc").textContent = t.description;
+      $("calc-json").value = JSON.stringify(t.example || {}, null, 2);
+    });
+    $("calc-run").addEventListener("click", async () => {
+      const op = $("calc-op").value;
+      const st = $("calc-status");
+      const out = $("calc-out");
+      try {
+        const params = JSON.parse($("calc-json").value);
+        const res = await api("/api/calc/run", { op, params });
+        if (res.je_check) {
+          st.innerHTML = res.je_check.balanced
+            ? '<span class="badge-ok">JE BALANCED (Dr == Cr)</span>'
+            : '<span class="badge-err">JE OUT OF BALANCE</span>';
+        } else if (res.balanced !== undefined) {
+          st.innerHTML = res.balanced
+            ? '<span class="badge-ok">BALANCED</span>'
+            : '<span class="badge-err">UNBALANCED</span>';
+        } else {
+          st.innerHTML = '<span class="badge-ok">EXACT DECIMAL RESULT</span>';
+        }
+        out.textContent = JSON.stringify(res, null, 2);
+      } catch (err) {
+        st.innerHTML = '<span class="badge-err">ERROR</span>';
+        out.textContent = err.message;
+      }
+    });
+
+    // Manual / GASB Ledger
+    $("btn-ledger-init-gasb").addEventListener("click", () => ledgerInit("gasb-municipal"));
+    $("btn-ledger-init-comm").addEventListener("click", () => ledgerInit("commercial"));
+    $("btn-ledger-init-schedc").addEventListener("click", () => ledgerInit("schedule-c-cash"));
+    $("btn-ledger-refresh").addEventListener("click", refreshAdvLedger);
+    $("ledger-post-btn").addEventListener("click", async () => {
+      try {
+        const body = JSON.parse($("post-json").value);
+        await api("/api/ledger/post", body);
+        await refreshAdvLedger();
+      } catch (err) {
+        $("ledger-status").innerHTML = '<span class="badge-err">Post rejected: ' + esc(err.message) + "</span>";
+      }
+    });
+    $("btn-export-beancount").addEventListener("click", () => exportAdvLedger("beancount"));
+    $("btn-export-csv").addEventListener("click", () => exportAdvLedger("csv"));
+    $("btn-export-md").addEventListener("click", () => exportAdvLedger("markdown"));
+
+    // Hybrid RAG Search
+    $("rag-btn").addEventListener("click", async () => {
+      const query = $("rag-q").value.trim();
+      const domain = $("rag-dom").value;
+      if (!query) return;
+      try {
+        const res = await api("/api/rag/search", { query, domain, top_k: 6 });
+        const box = $("rag-results");
+        if (!res.hits || !res.hits.length) {
+          box.innerHTML = '<p class="hint">No matching passages found.</p>';
+          return;
+        }
+        box.innerHTML = res.hits.map((h) =>
+          '<div class="hit"><div class="hit-meta">' + esc(h.title) + " (p." + esc(h.page) + ") · " + esc(h.domain) +
+          (h.citations ? " · cites: " + esc(h.citations) : "") + "</div><div>" + esc(h.content.slice(0, 900)) + "</div></div>"
+        ).join("");
+      } catch (err) {
+        $("rag-results").innerHTML = '<span class="badge-err">' + esc(err.message) + "</span>";
+      }
+    });
+  }
+
+  async function boot() {
+    bindEvents();
+    updateClientVisibility();
+    await Promise.all([loadFirmOverview(), initCalcTab(), detectLlms()]);
+  }
+
+  document.addEventListener("DOMContentLoaded", boot);
+})();

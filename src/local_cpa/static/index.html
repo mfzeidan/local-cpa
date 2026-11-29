@@ -1,0 +1,773 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta name="local-cpa-token" content="__LOCAL_CPA_TOKEN__" />
+<title>LocalCPA — Offline Small Business CPA Write-Up, Audit &amp; Tax Workbench</title>
+<link rel="stylesheet" href="/static/styles.css" />
+<script src="/static/app.js" defer></script>
+</head>
+<body>
+<header class="topbar">
+  <div class="topbar-left">
+    <span class="brand">LocalCPA</span>
+    <span class="subtitle">Small Business CPA Write-Up · GAAP · GASB · Tax</span>
+    <div class="workspace-switcher">
+      <label class="sr-only" for="client-switcher">Active Client Workspace</label>
+      <select id="client-switcher" aria-label="Active Client Workspace">
+        <option value="">All Clients — Firm Dashboard</option>
+      </select>
+      <button type="button" class="btn btn-accent-sm" id="btn-open-new-client">+ New Client</button>
+    </div>
+  </div>
+  <div class="topbar-pills">
+    <span class="pill pill-ok">100% Local · IRC § 7216 Safe</span>
+    <span class="pill pill-neutral" id="pill-ai-status">Tier 0: Deterministic</span>
+    <span class="pill pill-neutral" id="pill-chain-status">Firm View</span>
+  </div>
+</header>
+
+<nav class="primary-nav" aria-label="Workbench Sections">
+  <button type="button" class="nav-btn active" data-tab="firm">1. Firm / Home</button>
+  <button type="button" class="nav-btn" data-tab="review">2. Statements &amp; Review</button>
+  <button type="button" class="nav-btn" data-tab="reconcile">3. Reconcile</button>
+  <button type="button" class="nav-btn" data-tab="reports">4. Workpapers &amp; Reports</button>
+  <button type="button" class="nav-btn" data-tab="tax">5. 1099s &amp; Tax Planner</button>
+  <button type="button" class="nav-btn" data-tab="ask">6. Ask (Read-Only)</button>
+  <button type="button" class="nav-btn" data-tab="advanced">7. Institutional / Advanced</button>
+</nav>
+
+<main class="workbench">
+  <div id="global-banner" class="banner hidden" role="status" aria-live="polite"></div>
+
+  <!-- TAB 1: FIRM / HOME -->
+  <section id="tab-firm" class="panel active">
+    <div class="kpi-strip" id="firm-kpis">
+      <div class="kpi-card"><div class="kpi-label">Clients</div><div class="kpi-val" id="kpi-clients">0</div></div>
+      <div class="kpi-card"><div class="kpi-label">Needs Review</div><div class="kpi-val" id="kpi-needs-review">0</div></div>
+      <div class="kpi-card"><div class="kpi-label">Ready to Post</div><div class="kpi-val" id="kpi-ready">0</div></div>
+      <div class="kpi-card"><div class="kpi-label">Ask Client</div><div class="kpi-val" id="kpi-ask">0</div></div>
+      <div class="kpi-card"><div class="kpi-label">Unreconciled</div><div class="kpi-val" id="kpi-unrecon">0</div></div>
+      <div class="kpi-card"><div class="kpi-label">Missing W-9s</div><div class="kpi-val" id="kpi-w9">0</div></div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <div>
+          <h2>Firm Overview — All Client Workspaces</h2>
+          <p class="hint">Click any client row to open its isolated SQLite workspace (`~/.local-cpa/books/&lt;slug&gt;/books.sqlite`).</p>
+        </div>
+        <div class="btn-row">
+          <button type="button" class="btn btn-sec" id="btn-refresh-firm">Refresh Dashboard</button>
+          <button type="button" class="btn btn-primary" id="btn-firm-new-client">+ New Client Workspace</button>
+        </div>
+      </div>
+      <div id="firm-clients-table"></div>
+    </div>
+
+    <div id="active-client-home" class="grid-2 hidden mt-16">
+      <div class="card">
+        <h2>Active Client Checklist</h2>
+        <div id="client-checklist-body"></div>
+      </div>
+      <div class="card">
+        <h2>Period Lock Controls (Append-Only Audit Trail)</h2>
+        <p class="hint">A <code>hard_lock</code> enforces a SQLite trigger blocking any <code>journal_entries</code> dated on or before the lock date until explicitly reopened.</p>
+        <div id="client-lock-status" class="mb-10"></div>
+        <form id="form-period-lock" class="form-grid">
+          <div>
+            <label for="lock-type">Lock Event</label>
+            <select id="lock-type">
+              <option value="soft_lock">Soft Lock (Advisory)</option>
+              <option value="hard_lock">Hard Lock (Trigger Enforced)</option>
+              <option value="reopen">Reopen Period</option>
+            </select>
+          </div>
+          <div>
+            <label for="lock-through">Lock Through Date</label>
+            <input id="lock-through" type="date" required />
+          </div>
+          <div class="span-2">
+            <label for="lock-reason">CPA Audit Memo / Reason</label>
+            <input id="lock-reason" type="text" placeholder="e.g. TY2026 Schedule C filed &amp; reconciled" required />
+          </div>
+          <div class="span-2">
+            <button type="submit" class="btn btn-primary">Record Lock Event</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 2: STATEMENTS & REVIEW -->
+  <section id="tab-review" class="panel">
+    <div id="review-no-client" class="card empty-state">
+      <h2>Select or Create a Client Workspace</h2>
+      <p class="hint">Choose a client from the header switcher or create a new Schedule C workspace to import bank/card CSV statements and work the payee-grouped review queue.</p>
+      <button type="button" class="btn btn-primary" id="btn-review-new-client">+ New Client Workspace</button>
+    </div>
+
+    <div id="review-workspace-content" class="hidden">
+      <div class="grid-2 mb-16">
+        <div class="card">
+          <div class="card-head">
+            <h2>Bank &amp; Credit-Card Accounts</h2>
+            <button type="button" class="btn btn-sec" id="btn-toggle-add-acct">+ Add Account</button>
+          </div>
+          <div id="bank-accounts-list"></div>
+          <form id="form-add-bank-account" class="form-grid hidden mt-12">
+            <div>
+              <label for="ba-code">GL Account Code</label>
+              <input id="ba-code" type="text" value="1010" placeholder="1010 or 2110" required />
+            </div>
+            <div>
+              <label for="ba-name">Account Name</label>
+              <input id="ba-name" type="text" placeholder="Chase Business Checking" />
+            </div>
+            <div>
+              <label for="ba-inst">Institution</label>
+              <input id="ba-inst" type="text" placeholder="Chase" />
+            </div>
+            <div>
+              <label for="ba-last4">Last 4 Digits</label>
+              <input id="ba-last4" type="text" maxlength="4" placeholder="4821" />
+            </div>
+            <div>
+              <label for="ba-kind">Account Kind</label>
+              <select id="ba-kind">
+                <option value="checking">Checking (Asset)</option>
+                <option value="savings">Savings (Asset)</option>
+                <option value="credit_card">Credit Card (Liability)</option>
+              </select>
+            </div>
+            <div>
+              <label for="ba-sign">CSV Sign Convention</label>
+              <select id="ba-sign">
+                <option value="positive_inflow">Positive = Inflow / Deposit</option>
+                <option value="positive_outflow">Positive = Outflow / Charge</option>
+                <option value="split_dr_cr">Split Debit &amp; Credit Columns</option>
+              </select>
+            </div>
+            <div>
+              <label for="ba-opening">Opening Balance ($)</label>
+              <input id="ba-opening" type="text" value="0.00" placeholder="15000.00" />
+            </div>
+            <div>
+              <label for="ba-opening-date">Opening Date</label>
+              <input id="ba-opening-date" type="date" />
+            </div>
+            <div class="span-2 btn-row">
+              <button type="submit" class="btn btn-primary">Save Account</button>
+              <button type="button" class="btn btn-sec" id="btn-cancel-add-acct">Cancel</button>
+            </div>
+          </form>
+        </div>
+
+        <div class="card">
+          <h2>Import Bank / Card Statement CSV</h2>
+          <p class="hint">Exact integer-cent tie-out (<code>Opening + Σ = Closing</code>), prior-statement continuity check, cross-batch dedupe, and transfer pairing.</p>
+          <form id="form-import-csv" class="form-grid">
+            <div class="span-2">
+              <label for="csv-bank-account">Statement Account</label>
+              <select id="csv-bank-account" required></select>
+            </div>
+            <div>
+              <label for="csv-opening">Statement Opening ($)</label>
+              <input id="csv-opening" type="text" placeholder="e.g. 10000.00" />
+            </div>
+            <div>
+              <label for="csv-closing">Statement Closing ($)</label>
+              <input id="csv-closing" type="text" placeholder="e.g. 12450.75" />
+            </div>
+            <div>
+              <label for="csv-start">Period Start</label>
+              <input id="csv-start" type="date" />
+            </div>
+            <div>
+              <label for="csv-end">Period End</label>
+              <input id="csv-end" type="date" />
+            </div>
+            <div class="span-2">
+              <div id="csv-dropzone" class="dropzone" tabindex="0">
+                <input id="csv-file-input" type="file" accept=".csv,text/csv" class="sr-only" />
+                <span id="csv-file-label">Drop statement CSV here or click to browse (max 25 MiB)</span>
+              </div>
+            </div>
+            <div class="span-2">
+              <button type="submit" class="btn btn-primary">Import &amp; Tie Out Statement</button>
+            </div>
+          </form>
+          <div id="import-tieout-banner" class="mt-10 hidden"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>Payee-Grouped Review Queue</h2>
+            <div class="shortcut-strip">
+              <span><kbd>/</kbd> Account Filter/Picker</span>
+              <span><kbd>↑</kbd><kbd>↓</kbd> Select Group</span>
+              <span><kbd>Enter</kbd> Approve</span>
+              <span><kbd>r</kbd> Approve + Rule</span>
+              <span><kbd>d</kbd> Owner Draw</span>
+              <span><kbd>x</kbd> Transfer</span>
+              <span><kbd>s</kbd> Split / Gross-Up</span>
+              <span><kbd>q</kbd> Ask Client</span>
+            </div>
+          </div>
+          <div class="btn-row">
+            <button type="button" class="btn btn-sec" id="btn-pair-transfers">Pair Transfers</button>
+            <button type="button" class="btn btn-sec" id="btn-bulk-accept" title="Approves ONLY deterministic Client Rule, Firm Rule, and History suggestions — never LLM or Merchant Pack">Bulk Accept Safe (Rules/History)</button>
+            <button type="button" class="btn btn-sec" id="btn-run-classifier">Run Local AI Classifier</button>
+            <button type="button" class="btn btn-primary" id="btn-post-ready">Post Ready Transactions (<span id="ready-count-badge">0</span>)</button>
+          </div>
+        </div>
+
+        <div class="toolbar">
+          <div class="toolbar-group">
+            <label for="queue-status-filter">Status</label>
+            <select id="queue-status-filter">
+              <option value="needs_review">Needs Review</option>
+              <option value="ready">Ready to Post</option>
+              <option value="ask_client">Ask Client</option>
+              <option value="posted">Posted</option>
+              <option value="all">All Statuses</option>
+            </select>
+          </div>
+          <div class="toolbar-group">
+            <label for="queue-acct-filter">Bank / Card</label>
+            <select id="queue-acct-filter">
+              <option value="">All Accounts</option>
+            </select>
+          </div>
+          <div class="toolbar-group grow">
+            <label for="queue-search">Filter Payee / Description</label>
+            <input id="queue-search" type="text" placeholder="Type to filter payees..." />
+          </div>
+          <div class="toolbar-group grow">
+            <label for="active-account-picker">Selected Group GL Account (<kbd>/</kbd>)</label>
+            <select id="active-account-picker"></select>
+          </div>
+          <div class="toolbar-group">
+            <label for="classify-llm-url">Local AI URL</label>
+            <input id="classify-llm-url" type="text" value="http://127.0.0.1:11434/v1" />
+          </div>
+          <div class="toolbar-group">
+            <label for="classify-llm-model">Model</label>
+            <input id="classify-llm-model" type="text" value="qwen3:8b" />
+          </div>
+        </div>
+
+        <div id="queue-status-counts" class="status-bar mb-10"></div>
+        <div id="queue-action-error" class="banner banner-err hidden mb-10"></div>
+        <div id="review-queue-container"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 3: RECONCILE -->
+  <section id="tab-reconcile" class="panel">
+    <div id="reconcile-no-client" class="card empty-state">
+      <h2>Select a Client Workspace to Reconcile</h2>
+      <p class="hint">Reconcile bank &amp; credit-card statements against GL balances with zero plugs allowed.</p>
+    </div>
+
+    <div id="reconcile-workspace-content" class="hidden grid-2">
+      <div class="card">
+        <h2>Statement Reconciliation Check &amp; Sign-Off</h2>
+        <p class="hint">Zero plugs: Finalize requires <code>variance == $0.00</code>, zero unposted statement rows in the period, and a verified ledger hash chain.</p>
+        <form id="form-reconcile" class="form-grid">
+          <div class="span-2">
+            <label for="recon-account">Bank / Card Account</label>
+            <select id="recon-account" required></select>
+          </div>
+          <div class="span-2">
+            <label for="recon-batch">Optional Statement Batch Preset</label>
+            <select id="recon-batch">
+              <option value="">Manual Period Entry</option>
+            </select>
+          </div>
+          <div>
+            <label for="recon-start">Period Start</label>
+            <input id="recon-start" type="date" required />
+          </div>
+          <div>
+            <label for="recon-end">Period End</label>
+            <input id="recon-end" type="date" required />
+          </div>
+          <div>
+            <label for="recon-opening">Statement Opening ($)</label>
+            <input id="recon-opening" type="text" required placeholder="0.00" />
+          </div>
+          <div>
+            <label for="recon-closing">Statement Closing ($)</label>
+            <input id="recon-closing" type="text" required placeholder="0.00" />
+          </div>
+          <div class="span-2">
+            <label for="recon-note">Preparer Sign-Off Note</label>
+            <input id="recon-note" type="text" placeholder="Tied to PDF statement ending 12/31" />
+          </div>
+          <div class="span-2 btn-row">
+            <button type="button" class="btn btn-sec" id="btn-recon-compute">1. Compute Tie-Out</button>
+            <button type="button" class="btn btn-primary" id="btn-recon-finalize" disabled>2. Finalize &amp; Sign Off</button>
+          </div>
+        </form>
+        <div id="recon-result-box" class="mt-14"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>Reconciliation History</h2>
+          <button type="button" class="btn btn-sec" id="btn-recon-refresh">Refresh</button>
+        </div>
+        <div id="recon-history-table"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 4: WORKPAPERS & REPORTS -->
+  <section id="tab-reports" class="panel">
+    <div id="reports-no-client" class="card empty-state">
+      <h2>Select a Client Workspace to View Workpapers</h2>
+      <p class="hint">Inspect Schedule C Tax-Line Lead Sheets with GL drill-down, Book vs. Tax P&amp;L, Virtual-Close Balance Sheet, and Trial Balance.</p>
+    </div>
+
+    <div id="reports-workspace-content" class="hidden">
+      <div class="card mb-16">
+        <div class="toolbar">
+          <div class="subtabs" id="report-subtabs">
+            <button type="button" class="subtab active" data-report="schedule-c">Schedule C Lead Sheet</button>
+            <button type="button" class="subtab" data-report="pnl">Profit &amp; Loss (Book vs Tax)</button>
+            <button type="button" class="subtab" data-report="balance-sheet">Balance Sheet</button>
+            <button type="button" class="subtab" data-report="trial-balance">Trial Balance</button>
+          </div>
+          <div class="toolbar-group">
+            <label for="report-year">Tax Year</label>
+            <input id="report-year" type="number" value="2026" min="2020" max="2035" />
+          </div>
+          <div class="toolbar-group">
+            <label for="report-start">Start Date</label>
+            <input id="report-start" type="date" value="2026-01-01" />
+          </div>
+          <div class="toolbar-group">
+            <label for="report-end">End / As-Of Date</label>
+            <input id="report-end" type="date" value="2026-12-31" />
+          </div>
+          <button type="button" class="btn btn-primary" id="btn-run-report">Run Report</button>
+        </div>
+      </div>
+
+      <div id="report-output-container" class="card"></div>
+    </div>
+  </section>
+
+  <!-- TAB 5: 1099s & TAX PLANNER -->
+  <section id="tab-tax" class="panel">
+    <div id="tax-no-client" class="card empty-state">
+      <h2>Select a Client Workspace for 1099s, 1040-ES &amp; Year-End Packet</h2>
+      <p class="hint">Track W-9 status, compute year-keyed 1099-NEC worksheets ($600 TY2025 / $2,000 TY2026 OBBBA), plan 1040-ES safe harbor, and build immutable year-end CPA packets.</p>
+    </div>
+
+    <div id="tax-workspace-content" class="hidden">
+      <div class="grid-2 mb-16">
+        <div class="card">
+          <div class="card-head">
+            <h2>1099-NEC Worksheet &amp; W-9 Chase List</h2>
+            <div class="btn-row">
+              <select id="tax-1099-year" aria-label="1099 Tax Year">
+                <option value="2026">TY 2026 ($2,000 OBBBA)</option>
+                <option value="2025">TY 2025 ($600)</option>
+              </select>
+              <button type="button" class="btn btn-sec" id="btn-refresh-1099">Refresh</button>
+            </div>
+          </div>
+          <div id="tax-1099-output"></div>
+        </div>
+
+        <div class="card">
+          <h2>Vendor &amp; W-9 Directory</h2>
+          <form id="form-vendor" class="form-grid mb-12">
+            <div>
+              <label for="v-name">Vendor Name</label>
+              <input id="v-name" type="text" placeholder="Jane Doe Design LLC" required />
+            </div>
+            <div>
+              <label for="v-class">Tax Classification</label>
+              <select id="v-class">
+                <option value="individual_sole_prop">Individual / Sole Prop</option>
+                <option value="single_member_llc">Single-Member LLC</option>
+                <option value="partnership_llc">Partnership / Multi-Member LLC</option>
+                <option value="s_corp">S-Corp</option>
+                <option value="c_corp">C-Corp</option>
+                <option value="nonprofit_gov">Nonprofit / Gov</option>
+                <option value="tpso_card">TPSO / Card Network</option>
+                <option value="unknown">Unknown</option>
+              </select>
+            </div>
+            <div>
+              <label for="v-w9">W-9 Status</label>
+              <select id="v-w9">
+                <option value="missing">Missing</option>
+                <option value="requested">Requested</option>
+                <option value="received">Received</option>
+                <option value="exempt">Exempt</option>
+              </select>
+            </div>
+            <div>
+              <label for="v-tin">TIN Last 4 Only</label>
+              <input id="v-tin" type="text" maxlength="4" placeholder="1234" />
+            </div>
+            <div>
+              <label for="v-aliases">Payee Aliases (comma-sep)</label>
+              <input id="v-aliases" type="text" placeholder="JANE DOE, ZELLE JANE DOE" />
+            </div>
+            <div class="checkbox-field">
+              <label class="inline-check">
+                <input id="v-legal" type="checkbox" />
+                Legal / Medical (IRC § 6045(f) override)
+              </label>
+            </div>
+            <div class="span-2">
+              <button type="submit" class="btn btn-primary">Save Vendor / W-9</button>
+            </div>
+          </form>
+          <div id="vendors-list"></div>
+        </div>
+      </div>
+
+      <div class="grid-2 mb-16">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2>1040-ES Safe-Harbor Planner</h2>
+              <span class="badge-warn">Planning Worksheet — Not a Tax Return</span>
+            </div>
+            <button type="button" class="btn btn-sec" id="btn-refresh-1040es">Recompute</button>
+          </div>
+          <form id="form-tax-profile" class="form-grid mb-12 mt-10">
+            <div>
+              <label for="tp-status">Filing Status</label>
+              <select id="tp-status">
+                <option value="single">Single</option>
+                <option value="mfj">Married Filing Jointly</option>
+                <option value="mfs">Married Filing Separately</option>
+                <option value="hoh">Head of Household</option>
+              </select>
+            </div>
+            <div>
+              <label for="tp-ann">Annualization Factor</label>
+              <input id="tp-ann" type="text" value="1" placeholder="1 or 1.3333" />
+            </div>
+            <div>
+              <label for="tp-prior-tax">Prior-Year Total Tax ($)</label>
+              <input id="tp-prior-tax" type="text" value="0.00" />
+            </div>
+            <div>
+              <label for="tp-prior-agi">Prior-Year AGI ($)</label>
+              <input id="tp-prior-agi" type="text" value="0.00" />
+            </div>
+            <div>
+              <label for="tp-w2">Current-Year W-2 Wages ($)</label>
+              <input id="tp-w2" type="text" value="0.00" />
+            </div>
+            <div class="checkbox-field">
+              <label class="inline-check">
+                <input id="tp-sstb" type="checkbox" />
+                Specified Service Trade or Business (SSTB)
+              </label>
+            </div>
+            <div class="span-2">
+              <button type="submit" class="btn btn-primary">Update Tax Profile &amp; Recompute</button>
+            </div>
+          </form>
+          <div id="tax-1040es-output"></div>
+        </div>
+
+        <div class="card">
+          <h2>Year-End CPA Workpaper Packet (`.zip`) &amp; Ask-Client Export</h2>
+          <p class="hint">Generates a deterministic `.zip` binder with Schedule C Lead Sheet, P&amp;L, Balance Sheet, Trial Balance, GL CSV, Reconciliations, 1099-NEC Worksheet, Open Questions, Beancount ledger, and SHA-256 `MANIFEST.json` bound to `head_hash`.</p>
+          <div class="btn-row mb-12">
+            <select id="packet-year" aria-label="Packet Tax Year">
+              <option value="2026">TY 2026</option>
+              <option value="2025">TY 2025</option>
+            </select>
+            <button type="button" class="btn btn-primary" id="btn-build-packet">Build Year-End Packet (.zip)</button>
+            <button type="button" class="btn btn-sec hidden" id="btn-download-packet">Download .zip</button>
+          </div>
+          <div id="packet-status-box" class="mb-16"></div>
+
+          <hr class="divider" />
+          <h3>Ask-Client Open Questions Sheet</h3>
+          <div class="btn-row mb-10">
+            <button type="button" class="btn btn-sec" id="btn-export-ask-md">Preview Markdown Table</button>
+            <button type="button" class="btn btn-sec" id="btn-export-ask-csv">Preview Formula-Safe CSV</button>
+          </div>
+          <pre id="ask-export-out" class="code-out hidden"></pre>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 6: ASK (READ-ONLY) -->
+  <section id="tab-ask" class="panel">
+    <div class="card">
+      <h2>Ask LocalCPA — Private Local LLM Q&amp;A (Loopback Only · Read-Only by Default)</h2>
+      <p class="hint">Connects strictly to <code>127.0.0.1</code> / <code>localhost</code> (ignores HTTP proxies and blocks redirects). Scoped to the active client workspace ledger (or default institutional ledger when in Firm View) plus local public-domain IRS/OMB RAG.</p>
+      <div class="grid-2 mb-10">
+        <div>
+          <label for="llm-url">Local Endpoint (127.0.0.1 only)</label>
+          <input id="llm-url" value="http://127.0.0.1:18080/v1" />
+        </div>
+        <div>
+          <label for="llm-model">Model Alias / Name</label>
+          <input id="llm-model" value="qwen3" />
+        </div>
+      </div>
+      <label class="inline-check mb-10">
+        <input type="checkbox" id="chat-allow-writes" />
+        Allow AI chat to post entries directly to the ledger (off by default — calculators &amp; read-only queries always work)
+      </label>
+      <div id="llm-detected" class="hint"></div>
+      <label for="chat-input">Ask an accounting, Schedule C, GASB, Single Audit, or tax question</label>
+      <textarea id="chat-input" class="textarea-sm" placeholder="e.g. Summarize our current Schedule C profit and check whether our 2026 Single Audit Type A threshold is $1M or $750K."></textarea>
+      <div class="btn-row mt-10">
+        <button type="button" class="btn btn-primary" id="chat-send">Ask Local LLM</button>
+        <button type="button" class="btn btn-sec" id="chat-clear">Clear History</button>
+      </div>
+      <div id="chat-out" class="mt-14"></div>
+    </div>
+  </section>
+
+  <!-- TAB 7: INSTITUTIONAL / ADVANCED -->
+  <section id="tab-advanced" class="panel">
+    <div class="card mb-16">
+      <div class="subtabs" id="adv-subtabs">
+        <button type="button" class="subtab active" data-adv="calc">Deterministic Calculators (23)</button>
+        <button type="button" class="subtab" data-adv="ledger">Manual / GASB Ledger</button>
+        <button type="button" class="subtab" data-adv="rag">Hybrid Standards RAG</button>
+      </div>
+    </div>
+
+    <div id="adv-calc" class="adv-panel active grid-2">
+      <div class="card">
+        <h2>Deterministic Python Decimal Calculator</h2>
+        <p class="hint">Exact 28-digit Decimal math with balanced journal entries. Pass rates as decimals (e.g. <code>0.06</code>) or explicit percent strings (e.g. <code>"6%"</code>).</p>
+        <label for="calc-op">Calculator</label>
+        <select id="calc-op"></select>
+        <div id="calc-desc" class="hint"></div>
+        <label for="calc-json">Parameters (JSON)</label>
+        <textarea id="calc-json" class="code-input"></textarea>
+        <button type="button" class="btn btn-primary mt-10" id="calc-run">Run Calculation</button>
+      </div>
+      <div class="card">
+        <h2>Auditable Output &amp; Journal Entry Tie-Out</h2>
+        <div id="calc-status"></div>
+        <pre id="calc-out" class="code-out">Click "Run Calculation" to see exact Decimal results.</pre>
+      </div>
+    </div>
+
+    <div id="adv-ledger" class="adv-panel grid-2">
+      <div class="card">
+        <h2>Append-Only SQLite Ledger (Manual &amp; GASB)</h2>
+        <p class="hint">Integer-cent arithmetic, NoCRUD SQLite triggers (<code>recursive_triggers=ON</code>), SHA-256/HMAC hash chain, and GASB budgetary encumbrances.</p>
+        <div class="btn-row">
+          <button type="button" class="btn btn-sec" id="btn-ledger-init-gasb">Init GASB Municipal</button>
+          <button type="button" class="btn btn-sec" id="btn-ledger-init-comm">Init Commercial GAAP</button>
+          <button type="button" class="btn btn-sec" id="btn-ledger-init-schedc">Init Schedule C Cash</button>
+          <button type="button" class="btn btn-sec" id="btn-ledger-refresh">Refresh &amp; Verify Chain</button>
+        </div>
+        <div id="ledger-status" class="mt-12"></div>
+        <label for="post-json">Post Balanced Journal Entry (JSON)</label>
+        <textarea id="post-json" class="code-input">{
+  "entry_date": "2026-07-01",
+  "fund_code": "GF",
+  "description": "Property tax collection",
+  "reference": "TAX-001",
+  "lines": [
+    {"account_code": "1010", "side": "DR", "amount": 250000},
+    {"account_code": "4010", "side": "CR", "amount": 250000}
+  ]
+}</textarea>
+        <button type="button" class="btn btn-primary mt-10" id="ledger-post-btn">Post Entry</button>
+      </div>
+      <div class="card">
+        <h2>Trial Balance &amp; Workpaper Exports</h2>
+        <div class="btn-row">
+          <button type="button" class="btn btn-sec" id="btn-export-beancount">Export Beancount</button>
+          <button type="button" class="btn btn-sec" id="btn-export-csv">Export CSV</button>
+          <button type="button" class="btn btn-sec" id="btn-export-md">Export Markdown TB</button>
+        </div>
+        <div id="tb-container"></div>
+        <pre id="ledger-export-out" class="code-out hidden"></pre>
+      </div>
+    </div>
+
+    <div id="adv-rag" class="adv-panel">
+      <div class="card">
+        <h2>Local Hybrid Standards Search (BM25 + Bigram TF-IDF RRF)</h2>
+        <div id="rag-stats" class="hint">Loading index status...</div>
+        <div class="toolbar">
+          <input id="rag-q" class="grow" placeholder="e.g. 2 CFR 200.501 Single Audit threshold, Schedule C meals 50%, GASB 96 training..." />
+          <select id="rag-dom" aria-label="Standards Domain">
+            <option value="all">All Domains</option>
+            <option value="fasb">FASB / SEC</option>
+            <option value="gasb">GASB / Single Audit</option>
+            <option value="tax">IRS / Tax</option>
+            <option value="audit">Audit</option>
+          </select>
+          <button type="button" class="btn btn-primary" id="rag-btn">Search</button>
+        </div>
+        <div id="rag-results"></div>
+      </div>
+    </div>
+  </section>
+
+  <footer class="footer">
+    LocalCPA is open-source software built for CPAs &amp; accounting teams (Apache-2.0) — not a licensed CPA firm and not legal/tax/attestation advice. Review all draft workpapers before sign-off.
+  </footer>
+</main>
+
+<!-- MODAL: NEW CLIENT -->
+<div id="modal-new-client" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-new-client-title">
+  <div class="modal-card">
+    <div class="card-head">
+      <h2 id="modal-new-client-title">New Client Workspace</h2>
+      <button type="button" class="btn-close" data-close-modal="modal-new-client" aria-label="Close">×</button>
+    </div>
+    <form id="form-new-client" class="form-grid">
+      <div>
+        <label for="nc-slug">Workspace Slug (a-z, 0-9, -, _)</label>
+        <input id="nc-slug" type="text" required placeholder="acme-plumbing-2026" />
+      </div>
+      <div>
+        <label for="nc-name">Client Display Name</label>
+        <input id="nc-name" type="text" required placeholder="Acme Plumbing LLC" />
+      </div>
+      <div>
+        <label for="nc-year">Tax Year</label>
+        <input id="nc-year" type="number" value="2026" min="2020" max="2035" required />
+      </div>
+      <div>
+        <label for="nc-status">Filing Status</label>
+        <select id="nc-status">
+          <option value="single">Single</option>
+          <option value="mfj">Married Filing Jointly</option>
+          <option value="mfs">Married Filing Separately</option>
+          <option value="hoh">Head of Household</option>
+        </select>
+      </div>
+      <div>
+        <label for="nc-industry">Industry / Business Activity</label>
+        <input id="nc-industry" type="text" placeholder="Residential Plumbing Contractor" />
+      </div>
+      <div>
+        <label for="nc-ein">EIN Last 4 (optional)</label>
+        <input id="nc-ein" type="text" maxlength="4" placeholder="1234" />
+      </div>
+      <div class="span-2">
+        <div id="nc-error" class="banner banner-err hidden"></div>
+      </div>
+      <div class="span-2 btn-row">
+        <button type="submit" class="btn btn-primary">Create Workspace</button>
+        <button type="button" class="btn btn-sec" data-close-modal="modal-new-client">Cancel</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<!-- MODAL: SAVE RULE -->
+<div id="modal-rule" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-rule-title">
+  <div class="modal-card">
+    <div class="card-head">
+      <h2 id="modal-rule-title">Approve &amp; Save Categorization Rule</h2>
+      <button type="button" class="btn-close" data-close-modal="modal-rule" aria-label="Close">×</button>
+    </div>
+    <form id="form-rule" class="form-grid">
+      <div class="span-2">
+        <label for="rule-pattern">Payee Pattern</label>
+        <input id="rule-pattern" type="text" required />
+      </div>
+      <div>
+        <label for="rule-account">Target GL Account</label>
+        <select id="rule-account" required></select>
+      </div>
+      <div>
+        <label for="rule-scope">Rule Scope</label>
+        <select id="rule-scope">
+          <option value="client">Client Only</option>
+          <option value="firm">Firm-Wide (All Clients)</option>
+        </select>
+      </div>
+      <div class="span-2">
+        <label class="inline-check">
+          <input id="rule-auto-approve" type="checkbox" />
+          Auto-approve future matches (blocked automatically for split/ambiguous payees like Amazon, Zelle, Gusto, IRS, transfers)
+        </label>
+      </div>
+      <div class="span-2">
+        <div id="rule-error" class="banner banner-err hidden"></div>
+      </div>
+      <div class="span-2 btn-row">
+        <button type="submit" class="btn btn-primary">Approve &amp; Save Rule</button>
+        <button type="button" class="btn btn-sec" data-close-modal="modal-rule">Cancel</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<!-- MODAL: SPLIT / GROSS-UP -->
+<div id="modal-split" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-split-title">
+  <div class="modal-card modal-wide">
+    <div class="card-head">
+      <h2 id="modal-split-title">Split Transaction / 1099-K Processor Gross-Up</h2>
+      <button type="button" class="btn-close" data-close-modal="modal-split" aria-label="Close">×</button>
+    </div>
+    <div id="split-txn-summary" class="hint mb-10"></div>
+    <p class="hint">Signed amounts must sum algebraically to the bank transaction's signed amount (e.g. Stripe net deposit <code>+$971.00</code> = <code>+1000.00</code> Gross Receipts <code>4010</code> + <code>-29.00</code> Merchant Fees <code>6272</code>).</p>
+    <div id="split-rows"></div>
+    <div class="btn-row mt-10 mb-10">
+      <button type="button" class="btn btn-sec" id="btn-add-split-row">+ Add Split Line</button>
+      <span id="split-balance-indicator" class="badge-info"></span>
+    </div>
+    <div id="split-error" class="banner banner-err hidden mb-10"></div>
+    <div class="btn-row">
+      <button type="button" class="btn btn-primary" id="btn-save-split">Save Split &amp; Mark Ready</button>
+      <button type="button" class="btn btn-sec" data-close-modal="modal-split">Cancel</button>
+    </div>
+  </div>
+</div>
+
+<!-- MODAL: ASK CLIENT -->
+<div id="modal-ask-client" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-ask-title">
+  <div class="modal-card">
+    <div class="card-head">
+      <h2 id="modal-ask-title">Flag for Client Clarification</h2>
+      <button type="button" class="btn-close" data-close-modal="modal-ask-client" aria-label="Close">×</button>
+    </div>
+    <div id="ask-modal-summary" class="hint mb-10"></div>
+    <form id="form-ask-client">
+      <label for="ask-question-text">Question for Client</label>
+      <textarea id="ask-question-text" class="textarea-sm" required placeholder="e.g. Was this Amazon purchase business supplies or personal? Please attach invoice."></textarea>
+      <div id="ask-error" class="banner banner-err hidden mt-10"></div>
+      <div class="btn-row mt-12">
+        <button type="submit" class="btn btn-primary">Flag Ask Client</button>
+        <button type="button" class="btn btn-sec" data-close-modal="modal-ask-client">Cancel</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<!-- MODAL: GL DRILL-DOWN -->
+<div id="modal-gl" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-gl-title">
+  <div class="modal-card modal-wide">
+    <div class="card-head">
+      <h2 id="modal-gl-title">General Ledger Drill-Down</h2>
+      <button type="button" class="btn-close" data-close-modal="modal-gl" aria-label="Close">×</button>
+    </div>
+    <div id="gl-modal-body"></div>
+  </div>
+</div>
+</body>
+</html>

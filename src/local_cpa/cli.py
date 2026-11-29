@@ -1,13 +1,15 @@
-"""Unified CLI (`local-cpa`) for LocalCPA: local browser UI, setup wizard, doctor, calculators, immutable ledger, Hybrid RAG, and MCP server."""
+"""Unified CLI (`local-cpa`) for LocalCPA: Small Business CPA write-up workbench, local browser UI, setup wizard, doctor, calculators, immutable ledger, Hybrid RAG, and MCP server."""
 from __future__ import annotations
 
 import argparse
 import json
 import sys
 from pathlib import Path
+from typing import List, Optional
 
 from . import __version__, get_default_ledger_path, get_default_rag_db_path
 from .calc import TOOL_DEFINITIONS, dispatch_calc
+from .classifier import classify_uncovered_payees
 from .corpus import fetch_public_corpus
 from .intake import audit_bank_csv, audit_gl_anomalies
 from .ledger import (
@@ -22,19 +24,49 @@ from .ledger import (
     post_budget,
     post_entry,
     reverse_entry,
+    to_cents,
     trial_balance,
     verify_chain,
 )
 from .mcp_server import load_system_prompt, main as mcp_main
+from .packet import build_year_end_packet
 from .rag import ingest_path, rag_stats, search_index
+from .reconcile import compute_reconciliation, finalize_reconciliation
+from .reports import (
+    estimate_1040_es_safe_harbor,
+    firm_overview_dashboard,
+    schedule_c_lead_sheet,
+)
+from .review import (
+    approve_transactions,
+    get_review_queue,
+    mark_owner_draw,
+    post_ready_transactions,
+)
+from .schema_smb import set_period_lock
 from .setup_wizard import configure_mcp_client, run_doctor
+from .smb_intake import import_bank_csv
+from .tax_1099 import compute_1099_nec_worksheet, export_ask_client_sheet
 from .web import serve_web
+from .workspaces import (
+    add_bank_account,
+    create_workspace,
+    list_workspaces,
+    resolve_workspace_paths,
+)
 
 
-def main() -> None:
+def _parse_id_csv(raw: str) -> List[int]:
+    parts = [p.strip() for p in str(raw).split(",") if p.strip()]
+    if not parts:
+        raise ValueError("--txn-ids must contain at least one integer ID (e.g. 1,2,3).")
+    return [int(p) for p in parts]
+
+
+def main(argv: Optional[List[str]] = None) -> None:
     p = argparse.ArgumentParser(
         prog="local-cpa",
-        description="LocalCPA: 100% local deterministic accounting, US GAAP, GASB, Single Audit & Tax workbench.",
+        description="LocalCPA: 100% local deterministic Small Business CPA write-up, US GAAP, GASB, Single Audit & Tax workbench.",
     )
     p.add_argument("--version", action="version", version=f"local-cpa {__version__}")
     sub = p.add_subparsers(dest="group", required=True)
@@ -47,6 +79,7 @@ def main() -> None:
     sp_web.add_argument("--allow-remote-unsafe", action="store_true", help="Explicitly opt into binding a non-loopback host")
     sp_web.add_argument("--ledger", type=Path, default=None)
     sp_web.add_argument("--rag-db", type=Path, default=None)
+    sp_web.add_argument("--data-dir", type=Path, default=None, help="Override LOCAL_CPA_HOME directory for SMB workspaces")
 
     # --- doctor ---
     sp_doc = sub.add_parser("doctor", help="Check LocalCPA health, ledger hash chain, RAG index, and local LLM servers")
@@ -56,12 +89,127 @@ def main() -> None:
     sp_set = sub.add_parser("setup", help="Auto-configure an MCP client (Claude Desktop, Cursor, omp) with LocalCPA")
     sp_set.add_argument("--client", required=True, choices=["claude", "cursor", "omp", "print"])
     sp_set.add_argument("--dry-run", action="store_true", help="Preview changes without writing config file")
+    sp_set.add_argument(
+        "--acknowledge-cloud-egress",
+        action="store_true",
+        help="Acknowledge IRC § 7216 third-party cloud disclosure before writing Claude/Cursor MCP configs",
+    )
 
     # --- mcp ---
-    sub.add_parser("mcp", help="Run the stdio JSON-RPC MCP server")
+    sp_mcp = sub.add_parser("mcp", help="Run the stdio JSON-RPC MCP server (read-only ledger writes by default)")
+    sp_mcp.add_argument(
+        "--allow-direct-post",
+        action="store_true",
+        help="Explicitly allow direct ledger write tools via MCP",
+    )
 
     # --- prompt ---
     sub.add_parser("prompt", help="Print the battle-tested LocalCPA system prompt")
+
+    # --- smb ---
+    p_smb = sub.add_parser("smb", help="Small Business CPA multi-client write-up, reconciliation, Schedule C, 1099-NEC & workpaper packets")
+    p_smb.add_argument("--data-dir", type=Path, default=None, help="Override LOCAL_CPA_HOME workspace directory")
+    smb_sub = p_smb.add_subparsers(dest="smb_cmd", required=True)
+
+    smb_sub.add_parser("firm-overview", help="Show Firm Overview dashboard across all client workspaces")
+
+    sp = smb_sub.add_parser("init-client", help="Create a new isolated client workspace")
+    sp.add_argument("--slug", required=True)
+    sp.add_argument("--name", required=True)
+    sp.add_argument("--tax-year", type=int, default=2026)
+    sp.add_argument("--status", default="single", choices=["single", "mfj", "mfs", "hoh"])
+    sp.add_argument("--industry", default="")
+    sp.add_argument("--ein-last4", default="")
+    sp.add_argument("--template", default="schedule-c-cash", choices=["schedule-c-cash", "commercial", "gasb-municipal"])
+
+    smb_sub.add_parser("list-clients", help="List all registered client workspaces")
+
+    sp = smb_sub.add_parser("add-account", help="Add a bank or credit-card account to a client workspace")
+    sp.add_argument("--slug", required=True)
+    sp.add_argument("--code", required=True, help="GL account code (e.g. 1010, 2110)")
+    sp.add_argument("--name", default=None)
+    sp.add_argument("--institution", default="")
+    sp.add_argument("--last4", default="")
+    sp.add_argument("--kind", default="checking", choices=["checking", "savings", "credit_card"])
+    sp.add_argument("--sign", default="positive_inflow", choices=["positive_inflow", "positive_outflow", "split_dr_cr"])
+    sp.add_argument("--opening", default="0", help="Opening balance in dollars (exact Decimal -> cents)")
+    sp.add_argument("--opening-date", default=None)
+
+    sp = smb_sub.add_parser("import-csv", help="Import a bank or credit-card CSV statement with exact cent tie-out")
+    sp.add_argument("--slug", required=True)
+    sp.add_argument("--account-id", type=int, required=True)
+    sp.add_argument("csv_file", type=Path)
+    sp.add_argument("--opening", default=None, help="Statement opening balance in dollars")
+    sp.add_argument("--closing", default=None, help="Statement closing balance in dollars")
+    sp.add_argument("--start-date", default=None)
+    sp.add_argument("--end-date", default=None)
+
+    sp = smb_sub.add_parser("review-queue", help="Show payee-grouped review queue")
+    sp.add_argument("--slug", required=True)
+    sp.add_argument("--status", default=None, choices=["needs_review", "ready", "ask_client", "posted", "excluded_dup"])
+    sp.add_argument("--account-id", type=int, default=None)
+
+    sp = smb_sub.add_parser("approve", help="Approve bank transactions to a target GL account")
+    sp.add_argument("--slug", required=True)
+    sp.add_argument("--txn-ids", required=True, help="Comma-separated bank_txn IDs (e.g. 1,2,3)")
+    sp.add_argument("--account", required=True, help="Target GL account code")
+    sp.add_argument("--vendor-id", type=int, default=None)
+    sp.add_argument("--create-rule", action="store_true")
+    sp.add_argument("--rule-scope", default="client", choices=["client", "firm"])
+    sp.add_argument("--auto-approve", action="store_true")
+
+    sp = smb_sub.add_parser("owner-draw", help="Mark personal transactions as Owner Draw (3200) or Contribution (3100)")
+    sp.add_argument("--slug", required=True)
+    sp.add_argument("--txn-ids", required=True, help="Comma-separated bank_txn IDs")
+
+    sp = smb_sub.add_parser("post-ready", help="Atomically post all ready transactions to the hash-chained ledger")
+    sp.add_argument("--slug", required=True)
+    sp.add_argument("--batch-id", type=int, default=None)
+
+    sp = smb_sub.add_parser("reconcile", help="Compute or finalize a statement reconciliation (zero plugs)")
+    sp.add_argument("--slug", required=True)
+    sp.add_argument("--account-id", type=int, required=True)
+    sp.add_argument("--start-date", required=True)
+    sp.add_argument("--end-date", required=True)
+    sp.add_argument("--opening", required=True, help="Statement opening balance in dollars")
+    sp.add_argument("--closing", required=True, help="Statement closing balance in dollars")
+    sp.add_argument("--note", default="")
+    sp.add_argument("--finalize", action="store_true", help="Finalize and freeze reconciliation record if variance == $0.00")
+
+    sp = smb_sub.add_parser("schedule-c", help="Generate Schedule C Tax-Line Lead Sheet & M-1 Bridge")
+    sp.add_argument("--slug", required=True)
+    sp.add_argument("--tax-year", type=int, default=2026)
+
+    sp = smb_sub.add_parser("1099-nec", help="Generate Form 1099-NEC Prep Worksheet & W-9 Chase List")
+    sp.add_argument("--slug", required=True)
+    sp.add_argument("--tax-year", type=int, default=2026)
+
+    sp = smb_sub.add_parser("1040-es", help="Generate Form 1040-ES Safe-Harbor Planning Worksheet")
+    sp.add_argument("--slug", required=True)
+    sp.add_argument("--tax-year", type=int, default=2026)
+    sp.add_argument("--annualization", default="1")
+
+    sp = smb_sub.add_parser("ask-client", help="Export open Ask-Client questions as Markdown or CSV")
+    sp.add_argument("--slug", required=True)
+    sp.add_argument("--format", default="markdown", choices=["markdown", "csv"])
+
+    sp = smb_sub.add_parser("classify", help="Run stateless loopback Local LLM classifier on uncovered payee groups")
+    sp.add_argument("--slug", required=True)
+    sp.add_argument("--base-url", default="http://127.0.0.1:11434/v1")
+    sp.add_argument("--model", default="qwen3:8b")
+    sp.add_argument("--max-groups", type=int, default=100)
+    sp.add_argument("--allow-private-lan", action="store_true")
+
+    sp = smb_sub.add_parser("lock-period", help="Record an immutable soft_lock, hard_lock, or reopen event")
+    sp.add_argument("--slug", required=True)
+    sp.add_argument("--type", required=True, dest="lock_type", choices=["soft_lock", "hard_lock", "reopen"])
+    sp.add_argument("--through", required=True, help="ISO YYYY-MM-DD lock-through date")
+    sp.add_argument("--reason", required=True)
+
+    sp = smb_sub.add_parser("packet", help="Build deterministic Year-End CPA Workpaper Packet (.zip)")
+    sp.add_argument("--slug", required=True)
+    sp.add_argument("--tax-year", type=int, default=2026)
+    sp.add_argument("--out", type=Path, default=None)
 
     # --- calc ---
     p_calc = sub.add_parser("calc", help="Run any deterministic Decimal calculator")
@@ -79,7 +227,7 @@ def main() -> None:
     led_sub = p_led.add_subparsers(dest="led_cmd", required=True)
 
     sp = led_sub.add_parser("init", help="Initialize ledger chart of accounts")
-    sp.add_argument("--template", choices=["gasb-municipal", "commercial"], default="gasb-municipal")
+    sp.add_argument("--template", choices=["gasb-municipal", "commercial", "schedule-c-cash"], default="gasb-municipal")
 
     sp = led_sub.add_parser("post", help="Post balanced journal entry")
     sp.add_argument("--date", required=True)
@@ -173,7 +321,7 @@ def main() -> None:
     sp.add_argument("--csv-file", type=Path, default=None)
     sp.add_argument("--round-threshold", default="1000")
 
-    args = p.parse_args()
+    args = p.parse_args(argv)
 
     if args.group == "web":
         serve_web(
@@ -183,6 +331,7 @@ def main() -> None:
             ledger_path=args.ledger,
             rag_path=args.rag_db,
             allow_remote_unsafe=args.allow_remote_unsafe,
+            data_dir=args.data_dir,
         )
         return
 
@@ -191,15 +340,157 @@ def main() -> None:
         return
 
     if args.group == "setup":
-        print(json.dumps(configure_mcp_client(args.client, dry_run=args.dry_run), indent=2))
+        print(
+            json.dumps(
+                configure_mcp_client(
+                    args.client,
+                    dry_run=args.dry_run,
+                    acknowledge_cloud_egress=args.acknowledge_cloud_egress,
+                ),
+                indent=2,
+            )
+        )
         return
 
     if args.group == "mcp":
-        mcp_main()
+        mcp_argv = ["--allow-direct-post"] if args.allow_direct_post else []
+        mcp_main(mcp_argv)
         return
 
     if args.group == "prompt":
         print(load_system_prompt())
+        return
+
+    if args.group == "smb":
+        sc = args.smb_cmd
+        ddir = args.data_dir
+        if sc == "firm-overview":
+            res = firm_overview_dashboard(data_dir=ddir)
+        elif sc == "init-client":
+            res = create_workspace(
+                args.slug,
+                args.name,
+                template=args.template,
+                tax_year=args.tax_year,
+                filing_status=args.status,
+                industry=args.industry,
+                ein_last4=args.ein_last4,
+                data_dir=ddir,
+            )
+        elif sc == "list-clients":
+            res = list_workspaces(data_dir=ddir)
+        elif sc == "add-account":
+            res = add_bank_account(
+                args.slug,
+                account_code=args.code,
+                account_name=args.name,
+                institution=args.institution,
+                last4=args.last4,
+                kind=args.kind,
+                sign_convention=args.sign,
+                opening_balance_cents=to_cents(args.opening),
+                opening_date=args.opening_date,
+                data_dir=ddir,
+            )
+        elif sc == "import-csv":
+            csv_path = args.csv_file.expanduser()
+            raw = csv_path.read_bytes()
+            res = import_bank_csv(
+                args.slug,
+                args.account_id,
+                raw,
+                filename=csv_path.name,
+                opening_balance_cents=to_cents(args.opening) if args.opening is not None else None,
+                closing_balance_cents=to_cents(args.closing) if args.closing is not None else None,
+                period_start=args.start_date,
+                period_end=args.end_date,
+                data_dir=ddir,
+            )
+        elif sc == "review-queue":
+            res = get_review_queue(
+                args.slug,
+                status_filter=args.status,
+                bank_account_id=args.account_id,
+                data_dir=ddir,
+            )
+        elif sc == "approve":
+            res = approve_transactions(
+                args.slug,
+                _parse_id_csv(args.txn_ids),
+                target_account_code=args.account,
+                vendor_id=args.vendor_id,
+                create_rule=args.create_rule,
+                rule_scope=args.rule_scope,
+                auto_approve_rule=args.auto_approve,
+                data_dir=ddir,
+            )
+        elif sc == "owner-draw":
+            res = mark_owner_draw(args.slug, _parse_id_csv(args.txn_ids), data_dir=ddir)
+        elif sc == "post-ready":
+            res = post_ready_transactions(args.slug, batch_id=args.batch_id, data_dir=ddir)
+        elif sc == "reconcile":
+            if args.finalize:
+                res = finalize_reconciliation(
+                    args.slug,
+                    args.account_id,
+                    period_start=args.start_date,
+                    period_end=args.end_date,
+                    opening_cents=to_cents(args.opening),
+                    closing_cents=to_cents(args.closing),
+                    note=args.note,
+                    data_dir=ddir,
+                )
+            else:
+                res = compute_reconciliation(
+                    args.slug,
+                    args.account_id,
+                    period_start=args.start_date,
+                    period_end=args.end_date,
+                    opening_cents=to_cents(args.opening),
+                    closing_cents=to_cents(args.closing),
+                    data_dir=ddir,
+                )
+        elif sc == "schedule-c":
+            res = schedule_c_lead_sheet(args.slug, tax_year=args.tax_year, data_dir=ddir)
+        elif sc == "1099-nec":
+            res = compute_1099_nec_worksheet(args.slug, tax_year=args.tax_year, data_dir=ddir)
+        elif sc == "1040-es":
+            res = estimate_1040_es_safe_harbor(
+                args.slug,
+                tax_year=args.tax_year,
+                annualization_factor=args.annualization,
+                data_dir=ddir,
+            )
+        elif sc == "ask-client":
+            sys.stdout.write(export_ask_client_sheet(args.slug, fmt=args.format, data_dir=ddir))
+            return
+        elif sc == "classify":
+            res = classify_uncovered_payees(
+                args.slug,
+                base_url=args.base_url,
+                model=args.model,
+                max_groups=args.max_groups,
+                allow_private_lan=args.allow_private_lan,
+                data_dir=ddir,
+            )
+        elif sc == "lock-period":
+            paths = resolve_workspace_paths(args.slug, data_dir=ddir)
+            res = set_period_lock(
+                paths.books_db,
+                args.lock_type,
+                args.through,
+                args.reason,
+            )
+        elif sc == "packet":
+            res = build_year_end_packet(
+                args.slug,
+                tax_year=args.tax_year,
+                output_path=args.out,
+                data_dir=ddir,
+            )
+        else:
+            sys.exit(2)
+        print(json.dumps(res, indent=2))
         return
 
     if args.group == "calc":

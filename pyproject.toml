@@ -54,4 +54,4 @@ Issues = "https://github.com/mfzeidan/local-cpa/issues"
 where = ["src"]
 
 [tool.setuptools.package-data]
-local_cpa = ["prompts/*.md"]
+local_cpa = ["prompts/*.md", "merchant_pack.json", "static/*"]
