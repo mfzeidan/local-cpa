@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 from .calc import STD_DED, calc_tax1040
-from .calc_extra import calc_qbi_199a, calc_schedule_se
+from .calc_extra import QBI_THRESHOLDS, calc_qbi_199a, calc_schedule_se
 from .ledger import (
     from_cents,
     open_ledger_ro,
@@ -1138,6 +1138,7 @@ def estimate_1040_es_safe_harbor(
             "is_sstb": 0,
         }
         payments: List[Dict[str, Any]] = []
+        tax_profile_configured = False
         if smb:
             prow = con.execute(
                 "SELECT * FROM tax_profile WHERE tax_year = ?",
@@ -1149,6 +1150,7 @@ def estimate_1040_es_safe_harbor(
                 ).fetchone()
             if prow is not None:
                 profile = dict(prow)
+                tax_profile_configured = True
 
             pay_rows = con.execute(
                 """
@@ -1167,7 +1169,7 @@ def estimate_1040_es_safe_harbor(
     prior_year_tax_cents = int(profile.get("prior_year_tax_cents", 0))
     prior_year_agi_cents = int(profile.get("prior_year_agi_cents", 0))
     w2_wages_cents = int(profile.get("w2_wages_cents", 0))
-    is_sstb = bool(profile.get("is_sstb", 0))
+    is_sstb: Optional[bool] = bool(profile.get("is_sstb", 0)) if tax_profile_configured else None
 
     # Deterministic Schedule SE -> QBI 199A -> Form 1040 Ordinary Tax composition
     se_calc = calc_schedule_se(
@@ -1185,6 +1187,9 @@ def estimate_1040_es_safe_harbor(
     # Treas. Reg. § 1.199A-3(b)(1)(vi): QBI is reduced by deductible half of SE tax
     qbi_base_cents = max(0, projected_profit_cents - deductible_half_se_cents)
 
+    advisories: List[str] = []
+    qbi_thresh_cents = to_cents(QBI_THRESHOLDS[year][filing_status][0])
+
     qbi_calc = calc_qbi_199a(
         qbi=_cents_to_decimal(qbi_base_cents),
         taxable_income_before_qbi=_cents_to_decimal(taxable_income_before_qbi_cents),
@@ -1192,7 +1197,31 @@ def estimate_1040_es_safe_harbor(
         year=year,
         status=filing_status,
     )
-    qbi_deduction_cents = to_cents(qbi_calc["qbi_deduction"])
+    if qbi_calc.get("status") == "NEEDS_FACTS":
+        # Conservatively withhold QBI deduction until tax_profile.is_sstb is explicitly configured
+        qbi_deduction_cents = 0
+        advisories.append(
+            f"NEEDS_FACTS (IRC § 199A(d)(2)): No tax_profile row is configured and projected taxable income "
+            f"before QBI ({_fmt_cents(taxable_income_before_qbi_cents)}) exceeds the {year} {filing_status.upper()} "
+            f"§ 199A threshold ({_fmt_cents(qbi_thresh_cents)}). Configure tax_profile.is_sstb (true/false); "
+            "QBI deduction is conservatively held at $0.00 to avoid underpayment risk."
+        )
+    else:
+        qbi_deduction_cents = to_cents(qbi_calc["qbi_deduction"])
+        if not tax_profile_configured:
+            advisories.append(
+                "No tax_profile row configured; using default filing_status='single', w2_wages=$0.00, "
+                "and prior_year_tax=$0.00. Configure tax_profile for client-specific safe-harbor planning."
+            )
+        elif qbi_base_cents > 0 and taxable_income_before_qbi_cents > qbi_thresh_cents and is_sstb is False:
+            advisories.append(
+                f"Confirm tax_profile.is_sstb (IRC § 199A(d)(2)): projected taxable income before QBI "
+                f"({_fmt_cents(taxable_income_before_qbi_cents)}) exceeds the {year} {filing_status.upper()} "
+                f"§ 199A threshold ({_fmt_cents(qbi_thresh_cents)}) while tax_profile.is_sstb is 0 (non-SSTB). "
+                "Verify whether this Schedule C business is a Specified Service Trade or Business "
+                "(consulting, legal, accounting, medical, actuarial, financial/brokerage, athletics, or performing arts) "
+                "before relying on the § 199A deduction."
+            )
 
     tax1040_calc = calc_tax1040(
         agi=_cents_to_decimal(max(0, projected_agi_cents)),
@@ -1245,6 +1274,8 @@ def estimate_1040_es_safe_harbor(
         "filing_status": filing_status,
         "annualization_factor": str(ann_factor),
         "has_smb_schema": smb,
+        "tax_profile_configured": tax_profile_configured,
+        "advisories": advisories,
         "authority": TAX_AUTHORITIES["safe_harbor_1040es"],
         # Inputs & Schedule C basis
         "ytd_schedule_c_profit_cents": ytd_profit_cents,

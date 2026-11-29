@@ -11,10 +11,15 @@ LocalCPA Extended Institutional Accounting, Tax & Audit Calculators.
 """
 from __future__ import annotations
 
-from decimal import Decimal, ROUND_CEILING
+from decimal import Decimal, ROUND_CEILING, ROUND_HALF_UP
 from typing import Any, Dict, List, Optional
 
-from .primitives import D, check_journal_entry, fmt_money, parse_rate, r2, strict_int, to_bool
+from .primitives import CENT, D, check_journal_entry, fmt_money, parse_rate, r2, strict_int, to_bool
+
+
+def _r0(val: Decimal) -> Decimal:
+    """Round to nearest whole dollar (ROUND_HALF_UP) for IRS form return preparation."""
+    return val.quantize(Decimal("1"), rounding=ROUND_HALF_UP).quantize(CENT)
 
 # ---------------- 2025 & 2026 Verified Statutory Tables ----------------
 
@@ -116,22 +121,27 @@ def calc_schedule_se(
     w2_medicare_wages: Optional[Any] = None,
     year: int = 2026,
     status: str = "single",
+    irs_form_rounding: Any = False,
 ) -> Dict[str, Any]:
     """
     IRS Schedule SE (Self-Employment Tax) + Form 8959 (0.9% Additional Medicare Tax).
     Per IRC § 1402(b)(2), the $400 floor is tested on net earnings from self-employment (92.35% of profit).
     Per IRC § 164(f), the 50% above-the-line SE deduction applies to OASDI + regular 2.9% Medicare only (NOT 0.9% Additional Medicare).
+    When `irs_form_rounding=True`, rounds Schedule SE / Form 8959 line items to whole dollars (ROUND_HALF_UP).
     """
     year = strict_int(year, "year")
     st = status.lower().strip()
     if year not in SS_WAGE_BASE or st not in ADDL_MEDICARE_THRESHOLD:
         raise ValueError(f"Unsupported year={year} / status={status}")
 
-    profit = r2(D(net_schedule_c_profit))
-    w2_ss = max(Decimal("0.00"), r2(D(w2_ss_wages)))
-    w2_med = w2_ss if w2_medicare_wages is None else max(Decimal("0.00"), r2(D(w2_medicare_wages)))
+    use_irs_round = to_bool(irs_form_rounding)
+    rnd = _r0 if use_irs_round else r2
 
-    net_se = r2(max(Decimal("0.00"), profit) * Decimal("0.9235"))
+    profit = rnd(D(net_schedule_c_profit))
+    w2_ss = max(Decimal("0.00"), rnd(D(w2_ss_wages)))
+    w2_med = w2_ss if w2_medicare_wages is None else max(Decimal("0.00"), rnd(D(w2_medicare_wages)))
+
+    net_se = rnd(max(Decimal("0.00"), profit) * Decimal("0.9235"))
     scope_limitations = [
         "Tests IRC § 1402(b)(2) $400 floor on net SE earnings (92.35% of profit); excludes church employee $108.28 rule and optional farm/nonfarm methods.",
         "Form 8959 calculation covers Additional Medicare attributable to net SE earnings on top of supplied W-2 Medicare wages; does not reconcile W-2 Box 6 Additional Medicare withholding or MFJ combined spouse W-2 wages separately.",
@@ -141,6 +151,7 @@ def calc_schedule_se(
         return {
             "standard": f"IRS Schedule SE / IRC § 1401 ({year}, {st.upper()})",
             "ss_wage_base": float(SS_WAGE_BASE[year]),
+            "irs_form_rounding": use_irs_round,
             "net_se_earnings_9235": float(net_se),
             "oasdi_tax_12_4pct": 0.0,
             "medicare_tax_2_9pct": 0.0,
@@ -157,20 +168,21 @@ def calc_schedule_se(
     rem_ss_cap = max(Decimal("0.00"), ss_cap - w2_ss)
     ss_taxable = min(net_se, rem_ss_cap)
 
-    oasdi_tax = r2(ss_taxable * Decimal("0.124"))
-    med_tax = r2(net_se * Decimal("0.029"))
-    tot_se = r2(oasdi_tax + med_tax)
-    ded_half = r2(tot_se * Decimal("0.50"))
+    oasdi_tax = rnd(ss_taxable * Decimal("0.124"))
+    med_tax = rnd(net_se * Decimal("0.029"))
+    tot_se = rnd(oasdi_tax + med_tax)
+    ded_half = rnd(tot_se * Decimal("0.50"))
 
     # Form 8959: 0.9% Additional Medicare applies to combined Medicare wages + net SE earnings over threshold
     addl_thresh = ADDL_MEDICARE_THRESHOLD[st]
-    combined_med_base = r2(w2_med + net_se)
+    combined_med_base = rnd(w2_med + net_se)
     excess_med = max(Decimal("0.00"), combined_med_base - addl_thresh)
-    addl_med_on_se = r2(min(net_se, excess_med) * Decimal("0.009"))
+    addl_med_on_se = rnd(min(net_se, excess_med) * Decimal("0.009"))
 
     return {
         "standard": f"IRS Schedule SE / Form 8959 ({year}, {st.upper()})",
         "ss_wage_base": float(ss_cap),
+        "irs_form_rounding": use_irs_round,
         "net_se_earnings_9235": float(net_se),
         "remaining_ss_wage_base": float(rem_ss_cap),
         "oasdi_tax_12_4pct": float(oasdi_tax),
@@ -179,7 +191,7 @@ def calc_schedule_se(
         "formatted_total_se_tax": fmt_money(tot_se),
         "deductible_half_se_tax": float(ded_half),
         "additional_medicare_tax_8959": float(addl_med_on_se),
-        "total_se_and_addl_medicare": float(r2(tot_se + addl_med_on_se)),
+        "total_se_and_addl_medicare": float(rnd(tot_se + addl_med_on_se)),
         "scope_limitations": scope_limitations,
     }
 
@@ -258,7 +270,7 @@ def calc_qbi_199a(
     net_capital_gain: Any = 0,
     w2_wages: Any = 0,
     ubia: Any = 0,
-    is_sstb: Any = False,
+    is_sstb: Optional[Any] = None,
     year: int = 2026,
     status: str = "single",
     active_material_participation: Any = False,
@@ -267,13 +279,14 @@ def calc_qbi_199a(
     IRC § 199A Qualified Business Income (QBI) Deduction (2025 Rev. Proc. 2024-40 & 2026 Rev. Proc. 2025-32 / OBBBA).
     Handles below-threshold, partial phase-in (both non-SSTB and SSTB), above-ceiling, 20% taxable income cap,
     and the 2026 OBBBA § 199A(i) $400 minimum QBI deduction for taxpayers with >= $1,000 active QBI.
+    Above the § 199A threshold, explicitly requires `is_sstb` (returns `NEEDS_FACTS` if omitted).
     """
     year = strict_int(year, "year")
     st = status.lower().strip()
     if year not in QBI_THRESHOLDS or st not in QBI_THRESHOLDS[year]:
         raise ValueError(f"Unsupported year={year} / status={status}")
 
-    sstb = to_bool(is_sstb)
+    sstb: Optional[bool] = None if is_sstb is None else to_bool(is_sstb)
     is_active = to_bool(active_material_participation)
     qbi_d = r2(D(qbi))
     ti_d = max(Decimal("0.00"), r2(D(taxable_income_before_qbi)))
@@ -299,6 +312,24 @@ def calc_qbi_199a(
             "qbi_deduction": 0.0,
             "formatted_qbi_deduction": "$0.00",
             "obbba_400_minimum_applied": False,
+            "scope_limitations": scope_limitations,
+        }
+
+    # Strict NEEDS_FACTS refusal above threshold: never silently assume non-SSTB
+    if ti_d > thresh and sstb is None:
+        return {
+            "status": "NEEDS_FACTS",
+            "missing_facts": ["is_sstb"],
+            "standard": f"IRC § 199A(d) ({year}, {st.upper()})",
+            "threshold": float(thresh),
+            "phase_in_ceiling": float(ceiling),
+            "taxable_income_before_qbi": float(ti_d),
+            "error": (
+                f"NEEDS_FACTS: Taxable income (${ti_d:,.2f}) exceeds the {year} IRC § 199A threshold "
+                f"(${thresh:,.2f}). Explicitly pass is_sstb=true or is_sstb=false (Specified Service Trade or "
+                "Business under IRC § 199A(d)(2): health, law, accounting, actuarial, performing arts, consulting, "
+                "athletics, financial/brokerage services)."
+            ),
             "scope_limitations": scope_limitations,
         }
 
@@ -758,6 +789,11 @@ EXTRA_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 "w2_medicare_wages": {"type": "number"},
                 "year": {"type": "integer", "default": 2026},
                 "status": {"type": "string", "enum": ["single", "mfj", "hoh", "mfs"], "default": "single"},
+                "irs_form_rounding": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "When true, rounds Schedule SE and Form 8959 lines to whole dollars (ROUND_HALF_UP) matching IRS return preparation.",
+                },
             },
             "required": ["net_schedule_c_profit"],
         },
@@ -780,7 +816,7 @@ EXTRA_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     },
     {
         "name": "calc_qbi_199a",
-        "description": "IRC § 199A QBI Deduction with 2025 & 2026 OBBBA thresholds (including 2026 MFS $201,775 and optional $400 active QBI floor), W-2/UBIA limits, SSTB phaseout, and 20% taxable-income cap.",
+        "description": "IRC § 199A QBI Deduction with 2025 & 2026 OBBBA thresholds (including 2026 MFS $201,775 and optional $400 active QBI floor), W-2/UBIA limits, SSTB phaseout, and 20% taxable-income cap. Explicitly requires is_sstb above the § 199A threshold (returns NEEDS_FACTS if omitted).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -789,7 +825,10 @@ EXTRA_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 "net_capital_gain": {"type": "number", "default": 0},
                 "w2_wages": {"type": "number", "default": 0},
                 "ubia": {"type": "number", "default": 0},
-                "is_sstb": {"type": "boolean", "default": False},
+                "is_sstb": {
+                    "type": "boolean",
+                    "description": "Whether the trade or business is a Specified Service Trade or Business under IRC § 199A(d)(2). Required whenever taxable_income_before_qbi exceeds the § 199A threshold.",
+                },
                 "year": {"type": "integer", "default": 2026},
                 "status": {"type": "string", "enum": ["single", "mfj", "hoh", "mfs"], "default": "single"},
                 "active_material_participation": {"type": "boolean", "default": False},
