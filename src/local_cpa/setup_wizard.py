@@ -1,6 +1,8 @@
 """
 LocalCPA Setup Wizard & Environment Doctor (`local-cpa doctor`, `local-cpa setup`).
-Makes connecting LocalCPA to Claude Desktop, Cursor, omp, Ollama, or llama.cpp a 1-command experience.
+Makes connecting LocalCPA to local-only agents (omp, Ollama, llama.cpp) a 1-command
+experience while enforcing an explicit IRC § 7216 cloud-egress acknowledgement gate
+before wiring cloud-backed MCP clients (Claude Desktop, Cursor).
 """
 from __future__ import annotations
 
@@ -15,6 +17,20 @@ from typing import Any, Dict, List, Optional
 from . import __version__, get_data_dir, get_default_ledger_path, get_default_rag_db_path
 from .ledger import init_ledger, verify_chain
 from .rag import rag_stats
+
+CLOUD_MCP_CLIENTS = frozenset({"claude", "cursor"})
+
+
+def _cloud_egress_warning(client: str) -> str:
+    label = "Claude Desktop" if client == "claude" else ("Cursor" if client == "cursor" else client)
+    return (
+        f"IRC § 7216 / Treas. Reg. § 301.7216-1(b)(5) Cloud Egress Warning: "
+        f"{label} transmits MCP tool inputs and outputs (including client ledger data / Tax Return Information [TRI]) "
+        f"to third-party cloud servers, which constitutes a third-party disclosure under IRC § 7216 and may require "
+        f"standalone written taxpayer consent (Rev. Proc. 2013-14). For zero cloud egress, use `local-cpa web` "
+        f"with local Ollama/llama.cpp on 127.0.0.1 or a local-only client (`omp`). "
+        f"To proceed anyway with {label}, pass `--acknowledge-cloud-egress` (`acknowledge_cloud_egress=True`)."
+    )
 
 
 def _probe_http(url: str, timeout: float = 1.5) -> bool:
@@ -69,11 +85,38 @@ def client_config_path(client: str) -> Path:
     raise ValueError(f"Unsupported client '{client}'. Choose from: claude, cursor, omp")
 
 
-def configure_mcp_client(client: str, dry_run: bool = False) -> Dict[str, Any]:
-    """Safely merge local-cpa into an MCP client's config JSON (creating a .bak backup first)."""
+def configure_mcp_client(
+    client: str,
+    dry_run: bool = False,
+    *,
+    acknowledge_cloud_egress: bool = False,
+) -> Dict[str, Any]:
+    """
+    Safely merge local-cpa into an MCP client's config JSON (creating a .bak backup first).
+
+    Cloud-backed MCP clients (`claude`, `cursor`) transmit MCP tool outputs to third-party
+    cloud servers, triggering IRC § 7216 / Treas. Reg. § 301.7216-1(b)(5) TRI disclosure
+    rules. `dry_run=True` previews the config with an `irc_7216_warning`, while real config
+    writes (`dry_run=False`) require explicit `acknowledge_cloud_egress=True`.
+    """
     entry = resolve_mcp_command()
-    if client.lower() == "print":
-        return {"snippet": {"mcpServers": {"local-cpa": entry}}}
+    c_norm = client.lower().strip()
+    if c_norm == "print":
+        return {
+            "snippet": {"mcpServers": {"local-cpa": entry}},
+            "privacy_notice": (
+                "IRC § 7216 Notice: Pasting this MCP snippet into a cloud-backed client "
+                "(e.g. Claude Desktop or Cursor) sends MCP tool outputs to third-party cloud "
+                "servers (Treas. Reg. § 301.7216-1(b)(5)). For zero cloud egress on live client "
+                "Tax Return Information (TRI), use `local-cpa web` with local Ollama/llama.cpp "
+                "or a local-only client such as `omp`."
+            ),
+        }
+
+    is_cloud = c_norm in CLOUD_MCP_CLIENTS
+    warning = _cloud_egress_warning(c_norm) if is_cloud else None
+    if is_cloud and not dry_run and not acknowledge_cloud_egress:
+        raise ValueError(warning)
 
     cfg_path = client_config_path(client)
     existing: Dict[str, Any] = {}
@@ -90,6 +133,9 @@ def configure_mcp_client(client: str, dry_run: bool = False) -> Dict[str, Any]:
         "entry": entry,
         "dry_run": dry_run,
     }
+    if warning is not None:
+        result["irc_7216_warning"] = warning
+        result["cloud_egress_acknowledged"] = bool(acknowledge_cloud_egress)
     if not dry_run:
         cfg_path.parent.mkdir(parents=True, exist_ok=True)
         if cfg_path.is_file():
@@ -128,9 +174,9 @@ def run_doctor(probe_llms: bool = True) -> Dict[str, Any]:
         "rag": rag_stats(rag_path),
         "local_llms": detect_local_llm_endpoints() if probe_llms else [],
         "quick_tips": [
-            "Launch the offline browser workbench: local-cpa web",
-            "Auto-wire Claude Desktop: local-cpa setup --client claude",
-            "Download public-domain US Gov standards (2 CFR 200, SEC SABs): local-cpa rag fetch-public --html-only",
+            "Launch the offline IRC § 7216-safe browser workbench: local-cpa web",
+            "Connect a local-only MCP agent (omp) or local Ollama/llama.cpp server on 127.0.0.1: local-cpa setup --client omp",
+            "Download public-domain US Gov standards (IRS Schedule C / 1099 / Pub 463, 2 CFR 200, SEC SABs): local-cpa rag fetch-public --html-only",
         ],
     }
 

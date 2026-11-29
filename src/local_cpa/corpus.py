@@ -3,7 +3,10 @@ LocalCPA Public-Domain Standards Corpus Fetcher (17 U.S.C. § 105).
 Downloads ONLY official public-domain US federal government publications:
   - OMB Uniform Guidance 2 CFR Part 200 (Subparts E & F, live dated eCFR API)
   - SEC Staff Accounting Bulletins (SAB Codification & Topic 13)
-  - IRS Publications (17, 334, 501, 505, 526, 527, 535, 590-A, 590-B, 946, 970)
+  - IRS Publications & Instructions (Pub 17, 334, 463, 501, 505, 526, 527, 590-A,
+    590-B, 946, 970; Schedule C Instructions; Forms 1099-MISC/NEC Instructions).
+    Note: IRS Publication 535 (Business Expenses) was retired by the IRS and
+    superseded by the Schedule C Instructions and Publication 463.
 Zero copyrighted third-party standards or exam-prep content.
 """
 from __future__ import annotations
@@ -21,6 +24,9 @@ UA = "LocalCPA/0.1 (local-rag; public-domain-fetcher)"
 STATIC_PUBLIC_DOCS: List[Tuple[str, str, str]] = [
     ("tax", "irs_pub17_individual_tax.pdf", "https://www.irs.gov/pub/irs-pdf/p17.pdf"),
     ("tax", "irs_pub334_small_business.pdf", "https://www.irs.gov/pub/irs-pdf/p334.pdf"),
+    ("tax", "irs_inst_schedule_c.pdf", "https://www.irs.gov/pub/irs-pdf/i1040sc.pdf"),
+    ("tax", "irs_inst_1099_misc_nec.pdf", "https://www.irs.gov/pub/irs-pdf/i1099mec.pdf"),
+    ("tax", "irs_pub463_travel_car_gift.pdf", "https://www.irs.gov/pub/irs-pdf/p463.pdf"),
     ("tax", "irs_pub501_dependents_std_ded.pdf", "https://www.irs.gov/pub/irs-pdf/p501.pdf"),
     ("tax", "irs_pub505_withholding_est_tax.pdf", "https://www.irs.gov/pub/irs-pdf/p505.pdf"),
     ("tax", "irs_pub526_charitable_contrib.pdf", "https://www.irs.gov/pub/irs-pdf/p526.pdf"),
