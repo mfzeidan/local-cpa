@@ -1,0 +1,627 @@
+"""
+Form 1099-NEC Prep Worksheet, W-9 Chase List, and Ask-Client Exporter for LocalCPA v0.3+.
+
+- Exact integer-cent arithmetic (zero float math on money or thresholds)
+- Year-keyed statutory thresholds via `tax_tables.py` ($600 TY2025 vs. $2,000 TY2026 OBBBA)
+- Excludes credit-card & TPSO payments (`IRC § 6050W` Form 1099-K rail) while including
+  checking/savings ACH, Zelle, wire, check, and cash payments
+- Applies entity exemptions (`c_corp`, `s_corp`, `nonprofit_gov`) with statutory
+  legal/medical override (`IRC § 6045(f)` / `§ 6041`)
+- Formula-injection-safe CSV exports (`_csv_safe_cell`) and clean Markdown client tables
+- Strictly read-only ledger access with pre-v0.3 legacy safety (`has_smb_schema`)
+"""
+from __future__ import annotations
+
+import csv
+import io
+from decimal import Decimal
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Set, Union
+
+from .ledger import _csv_safe_cell, from_cents
+from .primitives import fmt_money
+from .reports import _open_ro
+from .schema_smb import has_smb_schema
+from .tax_tables import (
+    TAX_AUTHORITIES,
+    get_1099_k_threshold,
+    get_1099_nec_threshold_cents,
+)
+
+_EXPENSE_TYPES = frozenset({"EXPENSE", "EXPENDITURE", "OFU"})
+_CORPORATE_CLASSES = frozenset({"c_corp", "s_corp"})
+
+
+def _fmt_cents(cents: int) -> str:
+    return fmt_money(Decimal(cents) / Decimal("100"))
+
+
+def _md_escape(val: Any) -> str:
+    s = str(val if val is not None else "")
+    return s.replace("\r\n", " ").replace("\n", " ").replace("\r", " ").replace("|", "\\|").strip()
+
+
+def _is_credit_card_account(
+    account_code: str,
+    bank_kind_by_code: Dict[str, str],
+    account_meta: Dict[str, Dict[str, str]],
+) -> bool:
+    if account_code in bank_kind_by_code:
+        return bank_kind_by_code[account_code] == "credit_card"
+    meta = account_meta.get(account_code)
+    if not meta:
+        return False
+    if meta["acct_type"] != "LIABILITY":
+        return False
+    name_low = meta["name"].lower()
+    if "credit card" in name_low or "credit_card" in name_low:
+        return True
+    if account_code.isdigit() and 2110 <= int(account_code) <= 2190:
+        return True
+    return False
+
+
+def _evaluate_entity_exemption(
+    tax_classification: str,
+    is_legal_or_medical: int,
+) -> tuple[bool, str]:
+    cls = str(tax_classification or "unknown").strip().lower()
+    if cls == "tpso_card":
+        return True, "TPSO / payment card network (Form 1099-K rail per IRC § 6050W)"
+    if cls == "nonprofit_gov":
+        return True, "Tax-exempt nonprofit or government entity"
+    if cls in _CORPORATE_CLASSES:
+        if int(is_legal_or_medical) == 1:
+            return (
+                False,
+                "Corporate exemption overridden: legal/medical payments are reportable (IRC § 6045(f) / § 6041)",
+            )
+        label = "S-Corp" if cls == "s_corp" else "C-Corp"
+        return True, f"{label} exempt (non-legal, non-medical)"
+    return False, ""
+
+
+def compute_1099_nec_worksheet(
+    slug: Union[str, Path],
+    *,
+    tax_year: int = 2026,
+    data_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """
+    Compute the Form 1099-NEC Prep Worksheet & W-9 Chase List for `tax_year`.
+
+    Scans non-reversed posted `journal_entries` in `tax_year` hitting expense accounts
+    where `account_tax_map.track_1099 = 1` (or linked directly to a vendor), splits
+    payments into reportable rails (checking/savings/ACH/Zelle/check/cash) vs.
+    excluded card/TPSO rails (`IRC § 6050W`), applies entity exemptions + legal/medical
+    override, and surfaces unmapped payees + missing W-9 chase items.
+    """
+    threshold_cents = get_1099_nec_threshold_cents(tax_year)
+    approaching_threshold_cents = threshold_cents // 2
+    k_threshold_cents, k_txn_count = get_1099_k_threshold(tax_year)
+    authority = TAX_AUTHORITIES.get(f"1099_nec_{tax_year}", TAX_AUTHORITIES["1099_nec_2026"])
+
+    start_date = f"{tax_year}-01-01"
+    end_date = f"{tax_year}-12-31"
+
+    con, db_path, resolved_slug = _open_ro(slug, data_dir=data_dir)
+    try:
+        smb = has_smb_schema(con)
+        if not smb:
+            return {
+                "notice": "1099-NEC Prep Worksheet & W-9 Chase List — Not an IRS e-Filing",
+                "slug": resolved_slug,
+                "db_path": str(db_path),
+                "tax_year": tax_year,
+                "has_smb_schema": False,
+                "threshold_cents": threshold_cents,
+                "threshold_amount": from_cents(threshold_cents),
+                "threshold_formatted": _fmt_cents(threshold_cents),
+                "approaching_threshold_cents": approaching_threshold_cents,
+                "approaching_threshold_formatted": _fmt_cents(approaching_threshold_cents),
+                "k_1099_threshold_cents": k_threshold_cents,
+                "k_1099_txn_threshold": k_txn_count,
+                "authority": authority,
+                "k_1099_authority": TAX_AUTHORITIES["1099_k"],
+                "vendors": [],
+                "reportable_vendors": [],
+                "w9_chase_list": [],
+                "unmapped_payees": [],
+                "summary": {
+                    "total_vendors_paid": 0,
+                    "requires_1099_nec_count": 0,
+                    "w9_chase_count": 0,
+                    "unmapped_payees_count": 0,
+                    "total_reportable_rail_cents": 0,
+                    "total_reportable_rail_formatted": "$0.00",
+                    "total_excluded_card_or_tpso_cents": 0,
+                    "total_excluded_card_or_tpso_formatted": "$0.00",
+                },
+            }
+
+        account_meta: Dict[str, Dict[str, str]] = {
+            r["code"]: {"name": r["name"], "acct_type": r["acct_type"]}
+            for r in con.execute("SELECT code, name, acct_type FROM accounts").fetchall()
+        }
+        bank_kind_by_code: Dict[str, str] = {
+            r["account_code"]: r["kind"]
+            for r in con.execute("SELECT account_code, kind FROM bank_accounts").fetchall()
+        }
+        track_1099_accounts: Set[str] = {
+            r["account_code"]
+            for r in con.execute(
+                "SELECT account_code FROM account_tax_map WHERE track_1099 = 1"
+            ).fetchall()
+        }
+        vendors_by_id: Dict[int, Dict[str, Any]] = {
+            int(r["id"]): dict(r)
+            for r in con.execute(
+                """
+                SELECT id, name, tax_classification, w9_status, w9_document_id,
+                       tin_last4, is_legal_or_medical, default_account_code, notes
+                FROM vendors
+                """
+            ).fetchall()
+        }
+        alias_to_vendor: Dict[str, int] = {
+            str(r["norm_payee"]).strip().upper(): int(r["vendor_id"])
+            for r in con.execute("SELECT norm_payee, vendor_id FROM payee_aliases").fetchall()
+        }
+
+        # Non-reversed posted JEs within tax_year
+        entries = con.execute(
+            """
+            SELECT je.id, je.entry_date, je.description, je.reference
+            FROM journal_entries je
+            WHERE je.entry_date >= ? AND je.entry_date <= ?
+              AND je.reverses_entry_id IS NULL
+              AND je.id NOT IN (
+                  SELECT reverses_entry_id FROM journal_entries
+                  WHERE reverses_entry_id IS NOT NULL
+              )
+            ORDER BY je.entry_date ASC, je.id ASC
+            """,
+            (start_date, end_date),
+        ).fetchall()
+
+        entry_ids = [int(e["id"]) for e in entries]
+        lines_by_entry: Dict[int, List[Dict[str, Any]]] = {}
+        links_by_entry: Dict[int, List[Dict[str, Any]]] = {}
+
+        for i in range(0, len(entry_ids), 500):
+            chunk = entry_ids[i : i + 500]
+            ph = ",".join("?" for _ in chunk)
+
+            for lr in con.execute(
+                f"""
+                SELECT entry_id, account_code, debit_cents, credit_cents, memo
+                FROM journal_lines
+                WHERE entry_id IN ({ph})
+                ORDER BY id ASC
+                """,
+                chunk,
+            ).fetchall():
+                lines_by_entry.setdefault(int(lr["entry_id"]), []).append(dict(lr))
+
+            for elr in con.execute(
+                f"""
+                SELECT el.entry_id, el.bank_txn_id, el.vendor_id, el.link_type,
+                       bt.norm_payee, bt.raw_description, bt.bank_account_id,
+                       ba.kind AS bank_kind, ba.account_code AS bank_account_code,
+                       tr.vendor_id AS review_vendor_id
+                FROM entry_links el
+                LEFT JOIN bank_txns bt ON bt.id = el.bank_txn_id
+                LEFT JOIN bank_accounts ba ON ba.id = bt.bank_account_id
+                LEFT JOIN txn_review tr ON tr.bank_txn_id = el.bank_txn_id
+                WHERE el.entry_id IN ({ph})
+                ORDER BY el.id ASC
+                """,
+                chunk,
+            ).fetchall():
+                links_by_entry.setdefault(int(elr["entry_id"]), []).append(dict(elr))
+    finally:
+        con.close()
+
+    # Aggregate payments by vendor_id and by unmapped payee
+    vendor_aggs: Dict[int, Dict[str, Any]] = {}
+    unmapped_aggs: Dict[str, Dict[str, Any]] = {}
+
+    for e in entries:
+        eid = int(e["id"])
+        jlines = lines_by_entry.get(eid, [])
+        elinks = links_by_entry.get(eid, [])
+        if not jlines:
+            continue
+
+        # Resolve vendor_id from entry_links -> txn_review -> payee_aliases
+        vendor_id: Optional[int] = None
+        norm_payee = ""
+        raw_desc = ""
+        linked_bank_kinds: Set[str] = set()
+
+        for lk in elinks:
+            if vendor_id is None and lk["vendor_id"] is not None:
+                vendor_id = int(lk["vendor_id"])
+            if vendor_id is None and lk["review_vendor_id"] is not None:
+                vendor_id = int(lk["review_vendor_id"])
+            if not norm_payee and lk["norm_payee"]:
+                norm_payee = str(lk["norm_payee"]).strip()
+            if not raw_desc and lk["raw_description"]:
+                raw_desc = str(lk["raw_description"]).strip()
+            if lk["bank_kind"]:
+                linked_bank_kinds.add(str(lk["bank_kind"]))
+
+        if vendor_id is None and norm_payee:
+            vendor_id = alias_to_vendor.get(norm_payee.upper())
+
+        # Select qualifying expense lines:
+        #   - Any expense line hitting a `track_1099 = 1` account, OR
+        #   - Any expense line when the entry is explicitly linked to a vendor
+        qualifying_expense_cents = 0
+        qualifying_accounts: Set[str] = set()
+        for ln in jlines:
+            acode = ln["account_code"]
+            ameta = account_meta.get(acode)
+            if not ameta or ameta["acct_type"] not in _EXPENSE_TYPES:
+                continue
+            is_tracked = acode in track_1099_accounts
+            if not is_tracked and vendor_id is None:
+                continue
+            net_exp = int(ln["debit_cents"]) - int(ln["credit_cents"])
+            if net_exp != 0:
+                qualifying_expense_cents += net_exp
+                qualifying_accounts.add(acode)
+
+        if qualifying_expense_cents == 0:
+            continue
+
+        # Determine payment rail: credit card / TPSO vs. reportable checking/savings/cash
+        card_credit_cents = 0
+        non_card_credit_cents = 0
+        for ln in jlines:
+            cc = int(ln["credit_cents"])
+            if cc <= 0:
+                continue
+            acode = ln["account_code"]
+            if _is_credit_card_account(acode, bank_kind_by_code, account_meta):
+                card_credit_cents += cc
+            else:
+                non_card_credit_cents += cc
+
+        vendor_is_tpso = (
+            vendor_id is not None
+            and vendor_id in vendors_by_id
+            and str(vendors_by_id[vendor_id]["tax_classification"]).lower() == "tpso_card"
+        )
+
+        if vendor_is_tpso:
+            card_cents = qualifying_expense_cents
+            reportable_cents = 0
+        elif "credit_card" in linked_bank_kinds and not (linked_bank_kinds - {"credit_card"}):
+            card_cents = qualifying_expense_cents
+            reportable_cents = 0
+        elif card_credit_cents > 0 and non_card_credit_cents == 0:
+            card_cents = qualifying_expense_cents
+            reportable_cents = 0
+        elif card_credit_cents > 0 and non_card_credit_cents > 0:
+            # Split funding rail within the same entry (exact integer cents)
+            sign = 1 if qualifying_expense_cents >= 0 else -1
+            abs_exp = abs(qualifying_expense_cents)
+            card_share = min(abs_exp, card_credit_cents)
+            card_cents = sign * card_share
+            reportable_cents = sign * (abs_exp - card_share)
+        else:
+            card_cents = 0
+            reportable_cents = qualifying_expense_cents
+
+        if vendor_id is not None and vendor_id in vendors_by_id:
+            agg = vendor_aggs.setdefault(
+                vendor_id,
+                {
+                    "reportable_rail_cents": 0,
+                    "excluded_card_or_tpso_cents": 0,
+                    "entry_ids": set(),
+                    "accounts": set(),
+                },
+            )
+            agg["reportable_rail_cents"] += reportable_cents
+            agg["excluded_card_or_tpso_cents"] += card_cents
+            agg["entry_ids"].add(eid)
+            agg["accounts"].update(qualifying_accounts)
+        else:
+            # Unmapped payee on track_1099=1 account
+            payee_label = norm_payee or raw_desc or str(e["description"]).strip() or f"Entry #{eid}"
+            payee_key = payee_label.upper()
+            uagg = unmapped_aggs.setdefault(
+                payee_key,
+                {
+                    "payee": payee_label,
+                    "reportable_rail_cents": 0,
+                    "excluded_card_or_tpso_cents": 0,
+                    "entry_ids": set(),
+                    "accounts": set(),
+                },
+            )
+            uagg["reportable_rail_cents"] += reportable_cents
+            uagg["excluded_card_or_tpso_cents"] += card_cents
+            uagg["entry_ids"].add(eid)
+            uagg["accounts"].update(qualifying_accounts)
+
+    vendor_rows: List[Dict[str, Any]] = []
+    w9_chase_list: List[Dict[str, Any]] = []
+
+    for vid, agg in vendor_aggs.items():
+        v = vendors_by_id[vid]
+        rep_cents = int(agg["reportable_rail_cents"])
+        excl_cents = int(agg["excluded_card_or_tpso_cents"])
+        tot_cents = rep_cents + excl_cents
+        is_exempt, exempt_reason = _evaluate_entity_exemption(
+            v["tax_classification"], int(v["is_legal_or_medical"])
+        )
+
+        requires_1099 = (not is_exempt) and (rep_cents >= threshold_cents)
+        approaching = (not is_exempt) and (not requires_1099) and (rep_cents >= approaching_threshold_cents)
+        w9_status = str(v["w9_status"]).strip().lower()
+        w9_action_needed = (
+            (not is_exempt)
+            and (w9_status != "received")
+            and (rep_cents >= approaching_threshold_cents)
+        )
+
+        row_dict = {
+            "vendor_id": vid,
+            "vendor_name": v["name"],
+            "tax_classification": v["tax_classification"],
+            "is_legal_or_medical": bool(int(v["is_legal_or_medical"])),
+            "w9_status": w9_status,
+            "tin_last4": v["tin_last4"],
+            "is_exempt": is_exempt,
+            "exempt_reason": exempt_reason,
+            "reportable_rail_cents": rep_cents,
+            "reportable_rail_amount": from_cents(rep_cents),
+            "reportable_rail_formatted": _fmt_cents(rep_cents),
+            "excluded_card_or_tpso_cents": excl_cents,
+            "excluded_card_or_tpso_amount": from_cents(excl_cents),
+            "excluded_card_or_tpso_formatted": _fmt_cents(excl_cents),
+            "total_paid_cents": tot_cents,
+            "total_paid_amount": from_cents(tot_cents),
+            "total_paid_formatted": _fmt_cents(tot_cents),
+            "requires_1099_nec": requires_1099,
+            "approaching_threshold": approaching,
+            "w9_action_needed": w9_action_needed,
+            "entry_count": len(agg["entry_ids"]),
+            "accounts": sorted(agg["accounts"]),
+        }
+        vendor_rows.append(row_dict)
+
+        if w9_action_needed:
+            w9_chase_list.append(
+                {
+                    "vendor_id": vid,
+                    "vendor_name": v["name"],
+                    "tax_classification": v["tax_classification"],
+                    "is_legal_or_medical": bool(int(v["is_legal_or_medical"])),
+                    "w9_status": w9_status,
+                    "tin_last4": v["tin_last4"],
+                    "reportable_rail_cents": rep_cents,
+                    "reportable_rail_amount": from_cents(rep_cents),
+                    "reportable_rail_formatted": _fmt_cents(rep_cents),
+                    "exceeds_threshold": requires_1099,
+                    "priority": "HIGH" if requires_1099 else "MEDIUM",
+                    "reason": (
+                        f"Reportable payments ({_fmt_cents(rep_cents)}) meet/exceed TY{tax_year} "
+                        f"1099-NEC threshold ({_fmt_cents(threshold_cents)}); W-9 status is '{w9_status}'."
+                        if requires_1099
+                        else f"Reportable payments ({_fmt_cents(rep_cents)}) are >= 50% of TY{tax_year} "
+                        f"1099-NEC threshold ({_fmt_cents(threshold_cents)}); collect W-9 proactively (status: '{w9_status}')."
+                    ),
+                }
+            )
+
+    vendor_rows.sort(
+        key=lambda r: (
+            not r["requires_1099_nec"],
+            -r["reportable_rail_cents"],
+            r["vendor_name"].lower(),
+        )
+    )
+    w9_chase_list.sort(
+        key=lambda r: (
+            0 if r["priority"] == "HIGH" else 1,
+            -r["reportable_rail_cents"],
+            r["vendor_name"].lower(),
+        )
+    )
+
+    unmapped_rows: List[Dict[str, Any]] = []
+    for uagg in unmapped_aggs.values():
+        rep_cents = int(uagg["reportable_rail_cents"])
+        excl_cents = int(uagg["excluded_card_or_tpso_cents"])
+        tot_cents = rep_cents + excl_cents
+        unmapped_rows.append(
+            {
+                "payee": uagg["payee"],
+                "reportable_rail_cents": rep_cents,
+                "reportable_rail_amount": from_cents(rep_cents),
+                "reportable_rail_formatted": _fmt_cents(rep_cents),
+                "excluded_card_or_tpso_cents": excl_cents,
+                "excluded_card_or_tpso_amount": from_cents(excl_cents),
+                "excluded_card_or_tpso_formatted": _fmt_cents(excl_cents),
+                "total_paid_cents": tot_cents,
+                "total_paid_amount": from_cents(tot_cents),
+                "total_paid_formatted": _fmt_cents(tot_cents),
+                "exceeds_threshold": rep_cents >= threshold_cents,
+                "approaching_threshold": approaching_threshold_cents <= rep_cents < threshold_cents,
+                "entry_count": len(uagg["entry_ids"]),
+                "accounts": sorted(uagg["accounts"]),
+                "note": "Unmapped payee on 1099-tracked expense account; link to a vendor and collect Form W-9.",
+            }
+        )
+    unmapped_rows.sort(key=lambda r: (-r["reportable_rail_cents"], r["payee"].lower()))
+
+    reportable_vendors = [r for r in vendor_rows if r["requires_1099_nec"]]
+    tot_rep = sum(r["reportable_rail_cents"] for r in vendor_rows) + sum(
+        r["reportable_rail_cents"] for r in unmapped_rows
+    )
+    tot_excl = sum(r["excluded_card_or_tpso_cents"] for r in vendor_rows) + sum(
+        r["excluded_card_or_tpso_cents"] for r in unmapped_rows
+    )
+
+    return {
+        "notice": "1099-NEC Prep Worksheet & W-9 Chase List — Not an IRS e-Filing",
+        "slug": resolved_slug,
+        "db_path": str(db_path),
+        "tax_year": tax_year,
+        "has_smb_schema": True,
+        "threshold_cents": threshold_cents,
+        "threshold_amount": from_cents(threshold_cents),
+        "threshold_formatted": _fmt_cents(threshold_cents),
+        "approaching_threshold_cents": approaching_threshold_cents,
+        "approaching_threshold_formatted": _fmt_cents(approaching_threshold_cents),
+        "k_1099_threshold_cents": k_threshold_cents,
+        "k_1099_txn_threshold": k_txn_count,
+        "authority": authority,
+        "k_1099_authority": TAX_AUTHORITIES["1099_k"],
+        "vendors": vendor_rows,
+        "reportable_vendors": reportable_vendors,
+        "w9_chase_list": w9_chase_list,
+        "unmapped_payees": unmapped_rows,
+        "summary": {
+            "total_vendors_paid": len(vendor_rows),
+            "requires_1099_nec_count": len(reportable_vendors),
+            "w9_chase_count": len(w9_chase_list),
+            "unmapped_payees_count": len(unmapped_rows),
+            "total_reportable_rail_cents": tot_rep,
+            "total_reportable_rail_amount": from_cents(tot_rep),
+            "total_reportable_rail_formatted": _fmt_cents(tot_rep),
+            "total_excluded_card_or_tpso_cents": tot_excl,
+            "total_excluded_card_or_tpso_amount": from_cents(tot_excl),
+            "total_excluded_card_or_tpso_formatted": _fmt_cents(tot_excl),
+        },
+    }
+
+
+def export_ask_client_sheet(
+    slug: Union[str, Path],
+    *,
+    fmt: str = "markdown",
+    data_dir: Optional[Path] = None,
+) -> str:
+    """
+    Export all `txn_review.status == 'ask_client'` items as either:
+      - `fmt="markdown"` (or `"md"`): clean client-facing Markdown table
+      - `fmt="csv"`: formula-injection-safe CSV using `_csv_safe_cell`
+    """
+    fmt_clean = str(fmt).strip().lower()
+    if fmt_clean not in {"markdown", "md", "csv"}:
+        raise ValueError(f"Unsupported format {fmt!r}. Choose 'markdown' or 'csv'.")
+
+    con, _db_path, resolved_slug = _open_ro(slug, data_dir=data_dir)
+    try:
+        smb = has_smb_schema(con)
+        rows = []
+        display_name = resolved_slug or "Client"
+        if smb:
+            meta_row = con.execute(
+                "SELECT value FROM ext_meta WHERE key = 'display_name'"
+            ).fetchone()
+            if meta_row and meta_row["value"]:
+                display_name = str(meta_row["value"])
+
+            rows = con.execute(
+                """
+                SELECT bt.id AS bank_txn_id,
+                       bt.txn_date,
+                       ba.account_code,
+                       ba.institution,
+                       ba.last4,
+                       a.name AS account_name,
+                       bt.raw_description,
+                       bt.norm_payee,
+                       bt.signed_cents,
+                       tr.client_question,
+                       tr.client_answer
+                FROM txn_review tr
+                JOIN bank_txns bt ON bt.id = tr.bank_txn_id
+                JOIN bank_accounts ba ON ba.id = bt.bank_account_id
+                JOIN accounts a ON a.code = ba.account_code
+                WHERE tr.status = 'ask_client'
+                ORDER BY bt.txn_date ASC, bt.id ASC
+                """
+            ).fetchall()
+    finally:
+        con.close()
+
+    def _acct_label(r: Any) -> str:
+        inst = str(r["institution"] or "").strip()
+        last4 = str(r["last4"] or "").strip()
+        if inst and last4:
+            return f"{r['account_code']} {inst} (..{last4})"
+        if inst:
+            return f"{r['account_code']} {inst}"
+        return f"{r['account_code']} {r['account_name']}"
+
+    def _payee_label(r: Any) -> str:
+        np = str(r["norm_payee"] or "").strip()
+        rd = str(r["raw_description"] or "").strip()
+        if np and rd and np.lower() != rd.lower():
+            return f"{np} ({rd})"
+        return rd or np
+
+    if fmt_clean == "csv":
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(
+            [
+                "bank_txn_id",
+                "date",
+                "account",
+                "payee_or_description",
+                "raw_description",
+                "amount",
+                "cpa_question",
+                "your_answer",
+            ]
+        )
+        for r in rows:
+            writer.writerow(
+                [
+                    int(r["bank_txn_id"]),
+                    r["txn_date"],
+                    _csv_safe_cell(_acct_label(r)),
+                    _csv_safe_cell(_payee_label(r)),
+                    _csv_safe_cell(r["raw_description"]),
+                    f"{from_cents(int(r['signed_cents'])):.2f}",
+                    _csv_safe_cell(r["client_question"]),
+                    _csv_safe_cell(r["client_answer"]),
+                ]
+            )
+        return buf.getvalue()
+
+    # Markdown client-facing table
+    md_lines = [
+        f"# Open Client Questions — {_md_escape(display_name)}",
+        "",
+    ]
+    if not rows:
+        md_lines.append("No open client questions (`ask_client` items = 0).")
+        return "\n".join(md_lines) + "\n"
+
+    md_lines.extend(
+        [
+            f"Please review the **{len(rows)}** item(s) below and fill in the **Your Answer** column so we can finalize your books and tax return.",
+            "",
+            "| Date | Account | Payee / Bank Description | Amount | CPA Question | Your Answer |",
+            "|---|---|---|---:|---|---|",
+        ]
+    )
+    for r in rows:
+        md_lines.append(
+            f"| {_md_escape(r['txn_date'])} "
+            f"| {_md_escape(_acct_label(r))} "
+            f"| {_md_escape(_payee_label(r))} "
+            f"| {_fmt_cents(int(r['signed_cents']))} "
+            f"| {_md_escape(r['client_question'])} "
+            f"| {_md_escape(r['client_answer'])} |"
+        )
+    return "\n".join(md_lines) + "\n"

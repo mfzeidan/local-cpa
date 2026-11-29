@@ -1,0 +1,1484 @@
+"""
+CPA Workpapers & Financial Reports for LocalCPA v0.3+.
+
+All monetary calculations use exact integer cents (`int`) and `Decimal` with
+`ROUND_HALF_UP` (zero floating-point arithmetic on money). Both `_cents` integers
+and UI-friendly formatted strings / `from_cents` numbers are returned.
+
+All database reads open ledgers strictly read-only (`open_workspace_ledger_ro` or
+`open_ledger_ro`) and verify `has_smb_schema(con)` before querying sidecar tables
+so pre-v0.3 ledgers open cleanly in `mode=ro`.
+"""
+from __future__ import annotations
+
+import os
+import sqlite3
+from decimal import Decimal, ROUND_HALF_UP
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple, Union
+
+from .calc import STD_DED, calc_tax1040
+from .calc_extra import calc_qbi_199a, calc_schedule_se
+from .ledger import (
+    from_cents,
+    open_ledger_ro,
+    to_cents,
+    validate_iso_date,
+    verify_chain,
+)
+from .primitives import D, fmt_money
+from .schema_smb import get_active_period_lock, has_smb_schema
+from .tax_tables import (
+    DEFAULT_SCHEDULE_C_TAX_MAP,
+    SCHEDULE_C_LINES,
+    SUPPORTED_TAX_YEARS,
+    TAX_AUTHORITIES,
+    get_safe_harbor_prior_tax_bps,
+)
+from .workspaces import (
+    list_workspaces,
+    open_workspace_ledger_ro,
+    resolve_workspace_paths,
+)
+
+_INCOME_TYPES = frozenset({"REVENUE", "CONTRA_REVENUE", "OFS"})
+_EXPENSE_TYPES = frozenset({"EXPENSE", "EXPENDITURE", "OFU"})
+_ASSET_TYPES = frozenset({"ASSET", "CONTRA_ASSET", "DEFERRED_OUTFLOW"})
+_LIABILITY_TYPES = frozenset({"LIABILITY", "DEFERRED_INFLOW"})
+_EQUITY_TYPES = frozenset({"EQUITY", "FUND_BALANCE"})
+_BUDGET_TYPES = frozenset({"BUDGET_DR", "BUDGET_CR"})
+
+
+def _apply_bps(cents: int, bps: int) -> int:
+    """Scale signed integer cents by basis points (10000 = 100%) using exact Decimal ROUND_HALF_UP."""
+    val = (Decimal(cents) * Decimal(bps)) / Decimal("10000")
+    return int(val.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+
+
+def _fmt_cents(cents: int) -> str:
+    """Format exact integer cents as a US dollar string (e.g. '$1,234.56' or '-$50.00')."""
+    return fmt_money(Decimal(cents) / Decimal("100"))
+
+
+def _cents_to_decimal(cents: int) -> Decimal:
+    return Decimal(cents) / Decimal("100")
+
+
+def _validate_tax_year(tax_year: int, *, require_supported: bool = False) -> int:
+    if isinstance(tax_year, bool) or not isinstance(tax_year, int):
+        raise ValueError(f"tax_year must be an integer, got {tax_year!r}")
+    if require_supported and tax_year not in SUPPORTED_TAX_YEARS:
+        raise ValueError(
+            f"Unsupported tax_year {tax_year}. Supported tax years: {SUPPORTED_TAX_YEARS}"
+        )
+    if not (2000 <= tax_year <= 2100):
+        raise ValueError(f"tax_year out of valid range (2000..2100): {tax_year}")
+    return tax_year
+
+
+def _is_path_arg(slug_or_db: Union[str, Path]) -> bool:
+    if isinstance(slug_or_db, Path):
+        return True
+    s = str(slug_or_db)
+    return (
+        os.sep in s
+        or "/" in s
+        or "\\" in s
+        or s.endswith((".sqlite", ".db"))
+    )
+
+
+def _open_ro(
+    slug_or_db: Union[str, Path],
+    data_dir: Optional[Path] = None,
+) -> Tuple[sqlite3.Connection, Path, Optional[str]]:
+    """
+    Open a ledger strictly read-only from either a workspace slug or a filesystem Path.
+    Returns (connection, db_path, resolved_slug_or_None).
+    """
+    if _is_path_arg(slug_or_db):
+        db_path = Path(slug_or_db)
+        return open_ledger_ro(db_path), db_path, None
+    slug = str(slug_or_db)
+    paths = resolve_workspace_paths(slug, data_dir=data_dir)
+    con = open_workspace_ledger_ro(paths.slug, data_dir=data_dir)
+    return con, paths.books_db, paths.slug
+
+
+def _load_tax_map(con: sqlite3.Connection, smb: bool) -> Dict[str, Dict[str, Any]]:
+    if not smb:
+        return {}
+    rows = con.execute(
+        """
+        SELECT account_code, tax_form, tax_line, report_section,
+               cash_flow_section, deductibility_bps, track_1099
+        FROM account_tax_map
+        """
+    ).fetchall()
+    return {r["account_code"]: dict(r) for r in rows}
+
+
+def _is_cogs_account(code: str, acct_type: str, tax_map_row: Optional[Dict[str, Any]]) -> bool:
+    if tax_map_row is not None:
+        return str(tax_map_row.get("report_section", "")).lower() == "cogs"
+    return acct_type == "EXPENSE" and code.isdigit() and 5000 <= int(code) <= 5099
+
+
+# ---------------- 1. Date-Range Profit & Loss (Book vs. Tax) ----------------
+
+
+def profit_and_loss(
+    slug_or_db: Union[str, Path],
+    *,
+    start_date: str,
+    end_date: str,
+    fund_code: Optional[str] = None,
+    data_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """
+    Date-range Profit & Loss statement (`start_date <= entry_date <= end_date`)
+    excluding budgetary accounts, with side-by-side Book and Tax-Deductible columns.
+    """
+    sdate = validate_iso_date(start_date, "start_date")
+    edate = validate_iso_date(end_date, "end_date")
+    if sdate > edate:
+        raise ValueError(f"start_date ({sdate}) must be <= end_date ({edate}).")
+
+    con, db_path, resolved_slug = _open_ro(slug_or_db, data_dir=data_dir)
+    try:
+        smb = has_smb_schema(con)
+        tax_map = _load_tax_map(con, smb)
+
+        sql = """
+            SELECT a.code, a.name, a.acct_type, a.normal_side,
+                   COALESCE(SUM(jl.debit_cents), 0) AS dr_cents,
+                   COALESCE(SUM(jl.credit_cents), 0) AS cr_cents,
+                   COUNT(DISTINCT je.id) AS entry_count
+            FROM journal_lines jl
+            JOIN journal_entries je ON je.id = jl.entry_id
+            JOIN accounts a ON a.code = jl.account_code
+            WHERE je.entry_date >= ? AND je.entry_date <= ?
+              AND a.acct_type NOT IN ('BUDGET_DR', 'BUDGET_CR')
+              AND a.acct_type IN ('REVENUE', 'CONTRA_REVENUE', 'OFS', 'EXPENSE', 'EXPENDITURE', 'OFU')
+        """
+        params: List[Any] = [sdate, edate]
+        if fund_code:
+            sql += " AND je.fund_code = ?"
+            params.append(fund_code)
+        sql += " GROUP BY a.code, a.name, a.acct_type, a.normal_side ORDER BY a.code ASC"
+        rows = con.execute(sql, params).fetchall()
+    finally:
+        con.close()
+
+    income_lines: List[Dict[str, Any]] = []
+    cogs_lines: List[Dict[str, Any]] = []
+    operating_expense_lines: List[Dict[str, Any]] = []
+    nondeductible_expense_lines: List[Dict[str, Any]] = []
+
+    for r in rows:
+        code = r["code"]
+        acct_type = r["acct_type"]
+        dr_cents = int(r["dr_cents"])
+        cr_cents = int(r["cr_cents"])
+        entry_count = int(r["entry_count"])
+        tmap = tax_map.get(code)
+        bps = int(tmap["deductibility_bps"]) if tmap is not None else 10000
+        tax_line = str(tmap["tax_line"]) if tmap is not None else None
+
+        if acct_type in _INCOME_TYPES:
+            # REVENUE / OFS: cr - dr is positive; CONTRA_REVENUE normal DR yields negative cr - dr
+            book_cents = cr_cents - dr_cents
+            if book_cents == 0:
+                continue
+            tax_cents = _apply_bps(book_cents, bps)
+            disallowed_cents = book_cents - tax_cents
+            income_lines.append(
+                {
+                    "account_code": code,
+                    "account_name": r["name"],
+                    "acct_type": acct_type,
+                    "tax_line": tax_line,
+                    "deductibility_bps": bps,
+                    "book_cents": book_cents,
+                    "book_amount": from_cents(book_cents),
+                    "book_formatted": _fmt_cents(book_cents),
+                    "tax_deductible_cents": tax_cents,
+                    "tax_deductible_amount": from_cents(tax_cents),
+                    "tax_deductible_formatted": _fmt_cents(tax_cents),
+                    "disallowed_cents": disallowed_cents,
+                    "disallowed_amount": from_cents(disallowed_cents),
+                    "disallowed_formatted": _fmt_cents(disallowed_cents),
+                    "entry_count": entry_count,
+                }
+            )
+        elif acct_type in _EXPENSE_TYPES:
+            book_cents = dr_cents - cr_cents
+            if book_cents == 0:
+                continue
+            tax_cents = _apply_bps(book_cents, bps)
+            disallowed_cents = book_cents - tax_cents
+            item = {
+                "account_code": code,
+                "account_name": r["name"],
+                "acct_type": acct_type,
+                "tax_line": tax_line,
+                "deductibility_bps": bps,
+                "book_cents": book_cents,
+                "book_amount": from_cents(book_cents),
+                "book_formatted": _fmt_cents(book_cents),
+                "tax_deductible_cents": tax_cents,
+                "tax_deductible_amount": from_cents(tax_cents),
+                "tax_deductible_formatted": _fmt_cents(tax_cents),
+                "disallowed_cents": disallowed_cents,
+                "disallowed_amount": from_cents(disallowed_cents),
+                "disallowed_formatted": _fmt_cents(disallowed_cents),
+                "entry_count": entry_count,
+            }
+            if _is_cogs_account(code, acct_type, tmap) and bps > 0:
+                cogs_lines.append(item)
+            elif bps == 0 or (tmap is not None and tmap.get("report_section") == "nondeductible"):
+                nondeductible_expense_lines.append(item)
+            else:
+                operating_expense_lines.append(item)
+
+    total_income_cents = sum(x["book_cents"] for x in income_lines)
+    tax_total_income_cents = sum(x["tax_deductible_cents"] for x in income_lines)
+
+    total_cogs_cents = sum(x["book_cents"] for x in cogs_lines)
+    tax_total_cogs_cents = sum(x["tax_deductible_cents"] for x in cogs_lines)
+
+    gross_profit_cents = total_income_cents - total_cogs_cents
+    tax_gross_profit_cents = tax_total_income_cents - tax_total_cogs_cents
+
+    total_operating_expenses_cents = sum(x["book_cents"] for x in operating_expense_lines)
+    tax_total_operating_expenses_cents = sum(x["tax_deductible_cents"] for x in operating_expense_lines)
+
+    total_nondeductible_expenses_cents = sum(x["book_cents"] for x in nondeductible_expense_lines)
+    tax_total_nondeductible_expenses_cents = sum(x["tax_deductible_cents"] for x in nondeductible_expense_lines)
+
+    total_expenses_cents = total_operating_expenses_cents + total_nondeductible_expenses_cents
+    tax_total_expenses_cents = tax_total_operating_expenses_cents + tax_total_nondeductible_expenses_cents
+
+    book_net_income_cents = gross_profit_cents - total_expenses_cents
+    tax_net_profit_cents = tax_gross_profit_cents - tax_total_expenses_cents
+    non_deductible_addback_cents = (
+        (total_cogs_cents - tax_total_cogs_cents)
+        + (total_operating_expenses_cents - tax_total_operating_expenses_cents)
+        + (total_nondeductible_expenses_cents - tax_total_nondeductible_expenses_cents)
+    )
+
+    return {
+        "slug": resolved_slug,
+        "db_path": str(db_path),
+        "fund_code": fund_code or "ALL",
+        "start_date": sdate,
+        "end_date": edate,
+        "has_smb_schema": smb,
+        "income": income_lines,
+        "cogs": cogs_lines,
+        "operating_expenses": operating_expense_lines,
+        "nondeductible_expenses": nondeductible_expense_lines,
+        "total_income_cents": total_income_cents,
+        "total_income": from_cents(total_income_cents),
+        "total_income_formatted": _fmt_cents(total_income_cents),
+        "tax_total_income_cents": tax_total_income_cents,
+        "tax_total_income": from_cents(tax_total_income_cents),
+        "tax_total_income_formatted": _fmt_cents(tax_total_income_cents),
+        "total_cogs_cents": total_cogs_cents,
+        "total_cogs": from_cents(total_cogs_cents),
+        "total_cogs_formatted": _fmt_cents(total_cogs_cents),
+        "tax_total_cogs_cents": tax_total_cogs_cents,
+        "tax_total_cogs": from_cents(tax_total_cogs_cents),
+        "tax_total_cogs_formatted": _fmt_cents(tax_total_cogs_cents),
+        "gross_profit_cents": gross_profit_cents,
+        "gross_profit": from_cents(gross_profit_cents),
+        "gross_profit_formatted": _fmt_cents(gross_profit_cents),
+        "tax_gross_profit_cents": tax_gross_profit_cents,
+        "tax_gross_profit": from_cents(tax_gross_profit_cents),
+        "tax_gross_profit_formatted": _fmt_cents(tax_gross_profit_cents),
+        "total_operating_expenses_cents": total_operating_expenses_cents,
+        "total_operating_expenses": from_cents(total_operating_expenses_cents),
+        "total_operating_expenses_formatted": _fmt_cents(total_operating_expenses_cents),
+        "tax_total_operating_expenses_cents": tax_total_operating_expenses_cents,
+        "tax_total_operating_expenses": from_cents(tax_total_operating_expenses_cents),
+        "tax_total_operating_expenses_formatted": _fmt_cents(tax_total_operating_expenses_cents),
+        "total_nondeductible_expenses_cents": total_nondeductible_expenses_cents,
+        "total_nondeductible_expenses": from_cents(total_nondeductible_expenses_cents),
+        "total_nondeductible_expenses_formatted": _fmt_cents(total_nondeductible_expenses_cents),
+        "total_expenses_cents": total_expenses_cents,
+        "total_expenses": from_cents(total_expenses_cents),
+        "total_expenses_formatted": _fmt_cents(total_expenses_cents),
+        "tax_total_expenses_cents": tax_total_expenses_cents,
+        "tax_total_expenses": from_cents(tax_total_expenses_cents),
+        "tax_total_expenses_formatted": _fmt_cents(tax_total_expenses_cents),
+        "book_net_income_cents": book_net_income_cents,
+        "book_net_income": from_cents(book_net_income_cents),
+        "book_net_income_formatted": _fmt_cents(book_net_income_cents),
+        "non_deductible_addback_cents": non_deductible_addback_cents,
+        "non_deductible_addback": from_cents(non_deductible_addback_cents),
+        "non_deductible_addback_formatted": _fmt_cents(non_deductible_addback_cents),
+        "tax_net_profit_cents": tax_net_profit_cents,
+        "tax_net_profit": from_cents(tax_net_profit_cents),
+        "tax_net_profit_formatted": _fmt_cents(tax_net_profit_cents),
+    }
+
+
+# ---------------- 2. Cumulative Balance Sheet (Virtual Year-End Close) ----------------
+
+
+def balance_sheet(
+    slug_or_db: Union[str, Path],
+    *,
+    as_of: str,
+    fiscal_year_start: Optional[str] = None,
+    fund_code: Optional[str] = None,
+    data_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """
+    Cumulative Balance Sheet as of `as_of` with virtual year-end close:
+      - `prior_years_retained_earnings_cents`: net P&L strictly `< fiscal_year_start`
+      - `current_year_net_income_cents`: net P&L in `[fiscal_year_start, as_of]`
+      - Verifies `total_assets_cents == total_liabilities_and_equity_cents`.
+    """
+    as_of_date = validate_iso_date(as_of, "as_of")
+    fy_start = (
+        validate_iso_date(fiscal_year_start, "fiscal_year_start")
+        if fiscal_year_start is not None
+        else f"{as_of_date[:4]}-01-01"
+    )
+    if fy_start > as_of_date:
+        raise ValueError(f"fiscal_year_start ({fy_start}) must be <= as_of ({as_of_date}).")
+
+    con, db_path, resolved_slug = _open_ro(slug_or_db, data_dir=data_dir)
+    try:
+        smb = has_smb_schema(con)
+
+        # Balance-sheet accounts cumulative through as_of
+        bs_sql = """
+            SELECT a.code, a.name, a.acct_type, a.normal_side,
+                   COALESCE(SUM(jl.debit_cents), 0) AS dr_cents,
+                   COALESCE(SUM(jl.credit_cents), 0) AS cr_cents
+            FROM journal_lines jl
+            JOIN journal_entries je ON je.id = jl.entry_id
+            JOIN accounts a ON a.code = jl.account_code
+            WHERE je.entry_date <= ?
+              AND a.acct_type IN (
+                  'ASSET', 'CONTRA_ASSET', 'DEFERRED_OUTFLOW',
+                  'LIABILITY', 'DEFERRED_INFLOW',
+                  'EQUITY', 'FUND_BALANCE'
+              )
+        """
+        bs_params: List[Any] = [as_of_date]
+        if fund_code:
+            bs_sql += " AND je.fund_code = ?"
+            bs_params.append(fund_code)
+        bs_sql += " GROUP BY a.code, a.name, a.acct_type, a.normal_side ORDER BY a.code ASC"
+        bs_rows = con.execute(bs_sql, bs_params).fetchall()
+
+        # Virtual close: P&L accounts strictly before fiscal_year_start
+        prior_sql = """
+            SELECT COALESCE(SUM(jl.credit_cents - jl.debit_cents), 0) AS net_cents
+            FROM journal_lines jl
+            JOIN journal_entries je ON je.id = jl.entry_id
+            JOIN accounts a ON a.code = jl.account_code
+            WHERE je.entry_date < ?
+              AND a.acct_type IN ('REVENUE', 'CONTRA_REVENUE', 'OFS', 'EXPENSE', 'EXPENDITURE', 'OFU')
+        """
+        prior_params: List[Any] = [fy_start]
+        if fund_code:
+            prior_sql += " AND je.fund_code = ?"
+            prior_params.append(fund_code)
+        prior_years_retained_earnings_cents = int(
+            con.execute(prior_sql, prior_params).fetchone()["net_cents"]
+        )
+
+        # Virtual close: P&L accounts in [fiscal_year_start, as_of]
+        curr_sql = """
+            SELECT COALESCE(SUM(jl.credit_cents - jl.debit_cents), 0) AS net_cents
+            FROM journal_lines jl
+            JOIN journal_entries je ON je.id = jl.entry_id
+            JOIN accounts a ON a.code = jl.account_code
+            WHERE je.entry_date >= ? AND je.entry_date <= ?
+              AND a.acct_type IN ('REVENUE', 'CONTRA_REVENUE', 'OFS', 'EXPENSE', 'EXPENDITURE', 'OFU')
+        """
+        curr_params: List[Any] = [fy_start, as_of_date]
+        if fund_code:
+            curr_sql += " AND je.fund_code = ?"
+            curr_params.append(fund_code)
+        current_year_net_income_cents = int(
+            con.execute(curr_sql, curr_params).fetchone()["net_cents"]
+        )
+    finally:
+        con.close()
+
+    assets: List[Dict[str, Any]] = []
+    liabilities: List[Dict[str, Any]] = []
+    posted_equity: List[Dict[str, Any]] = []
+
+    for r in bs_rows:
+        acct_type = r["acct_type"]
+        dr_cents = int(r["dr_cents"])
+        cr_cents = int(r["cr_cents"])
+
+        if acct_type in _ASSET_TYPES:
+            # ASSET / DEFERRED_OUTFLOW: DR - CR positive; CONTRA_ASSET normal CR yields negative DR - CR
+            bal_cents = dr_cents - cr_cents
+            if bal_cents == 0:
+                continue
+            assets.append(
+                {
+                    "account_code": r["code"],
+                    "account_name": r["name"],
+                    "acct_type": acct_type,
+                    "is_contra": acct_type == "CONTRA_ASSET",
+                    "balance_cents": bal_cents,
+                    "balance": from_cents(bal_cents),
+                    "balance_formatted": _fmt_cents(bal_cents),
+                }
+            )
+        elif acct_type in _LIABILITY_TYPES:
+            bal_cents = cr_cents - dr_cents
+            if bal_cents == 0:
+                continue
+            liabilities.append(
+                {
+                    "account_code": r["code"],
+                    "account_name": r["name"],
+                    "acct_type": acct_type,
+                    "balance_cents": bal_cents,
+                    "balance": from_cents(bal_cents),
+                    "balance_formatted": _fmt_cents(bal_cents),
+                }
+            )
+        elif acct_type in _EQUITY_TYPES:
+            # EQUITY / FUND_BALANCE: CR - DR positive; Owner Draws (3200 DR) yields negative equity reduction
+            bal_cents = cr_cents - dr_cents
+            if bal_cents == 0:
+                continue
+            posted_equity.append(
+                {
+                    "account_code": r["code"],
+                    "account_name": r["name"],
+                    "acct_type": acct_type,
+                    "balance_cents": bal_cents,
+                    "balance": from_cents(bal_cents),
+                    "balance_formatted": _fmt_cents(bal_cents),
+                }
+            )
+
+    total_assets_cents = sum(x["balance_cents"] for x in assets)
+    total_liabilities_cents = sum(x["balance_cents"] for x in liabilities)
+    total_posted_equity_cents = sum(x["balance_cents"] for x in posted_equity)
+    total_equity_cents = (
+        total_posted_equity_cents
+        + prior_years_retained_earnings_cents
+        + current_year_net_income_cents
+    )
+    total_liabilities_and_equity_cents = total_liabilities_cents + total_equity_cents
+    difference_cents = total_assets_cents - total_liabilities_and_equity_cents
+    balanced = total_assets_cents == total_liabilities_and_equity_cents
+
+    return {
+        "slug": resolved_slug,
+        "db_path": str(db_path),
+        "fund_code": fund_code or "ALL",
+        "as_of": as_of_date,
+        "fiscal_year_start": fy_start,
+        "has_smb_schema": smb,
+        "assets": assets,
+        "liabilities": liabilities,
+        "posted_equity": posted_equity,
+        "prior_years_retained_earnings_cents": prior_years_retained_earnings_cents,
+        "prior_years_retained_earnings": from_cents(prior_years_retained_earnings_cents),
+        "prior_years_retained_earnings_formatted": _fmt_cents(prior_years_retained_earnings_cents),
+        "current_year_net_income_cents": current_year_net_income_cents,
+        "current_year_net_income": from_cents(current_year_net_income_cents),
+        "current_year_net_income_formatted": _fmt_cents(current_year_net_income_cents),
+        "total_assets_cents": total_assets_cents,
+        "total_assets": from_cents(total_assets_cents),
+        "total_assets_formatted": _fmt_cents(total_assets_cents),
+        "total_liabilities_cents": total_liabilities_cents,
+        "total_liabilities": from_cents(total_liabilities_cents),
+        "total_liabilities_formatted": _fmt_cents(total_liabilities_cents),
+        "total_posted_equity_cents": total_posted_equity_cents,
+        "total_posted_equity": from_cents(total_posted_equity_cents),
+        "total_posted_equity_formatted": _fmt_cents(total_posted_equity_cents),
+        "total_equity_cents": total_equity_cents,
+        "total_equity": from_cents(total_equity_cents),
+        "total_equity_formatted": _fmt_cents(total_equity_cents),
+        "total_liabilities_and_equity_cents": total_liabilities_and_equity_cents,
+        "total_liabilities_and_equity": from_cents(total_liabilities_and_equity_cents),
+        "total_liabilities_and_equity_formatted": _fmt_cents(total_liabilities_and_equity_cents),
+        "difference_cents": difference_cents,
+        "difference": from_cents(difference_cents),
+        "difference_formatted": _fmt_cents(difference_cents),
+        "balanced": balanced,
+    }
+
+
+# ---------------- 3. Schedule C Tax-Line Lead Sheet ----------------
+
+
+def schedule_c_lead_sheet(
+    slug: str,
+    *,
+    tax_year: int = 2026,
+    fund_code: Optional[str] = None,
+    data_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """
+    IRS Form 1040 Schedule C CPA Lead Sheet for `tax_year` (`YYYY-01-01` .. `YYYY-12-31`).
+
+    Groups mapped accounts by `SCHEDULE_C_LINES` (Part I Income, Part III COGS,
+    Part II Expenses Lines 8-26, Part V Line 27a itemized per account), computes exact
+    Book vs. Disallowed vs. Tax columns, provides an explicit M-1 Book-to-Tax Bridge
+    to Line 31 tentative profit, and reports Owner Equity activity in a separate memo
+    section so equity never pollutes Schedule C.
+    """
+    year = _validate_tax_year(tax_year, require_supported=False)
+    start_date = f"{year}-01-01"
+    end_date = f"{year}-12-31"
+
+    con, db_path, resolved_slug = _open_ro(slug, data_dir=data_dir)
+    try:
+        smb = has_smb_schema(con)
+        tax_map = _load_tax_map(con, smb)
+
+        ext_meta: Dict[str, str] = {}
+        if smb:
+            ext_meta = {
+                r["key"]: r["value"]
+                for r in con.execute("SELECT key, value FROM ext_meta").fetchall()
+            }
+
+        sql = """
+            SELECT a.code, a.name, a.acct_type, a.normal_side,
+                   COALESCE(SUM(jl.debit_cents), 0) AS dr_cents,
+                   COALESCE(SUM(jl.credit_cents), 0) AS cr_cents,
+                   COUNT(DISTINCT je.id) AS entry_count
+            FROM journal_lines jl
+            JOIN journal_entries je ON je.id = jl.entry_id
+            JOIN accounts a ON a.code = jl.account_code
+            WHERE je.entry_date >= ? AND je.entry_date <= ?
+              AND a.acct_type NOT IN ('BUDGET_DR', 'BUDGET_CR')
+        """
+        params: List[Any] = [start_date, end_date]
+        if fund_code:
+            sql += " AND je.fund_code = ?"
+            params.append(fund_code)
+        sql += " GROUP BY a.code, a.name, a.acct_type, a.normal_side ORDER BY a.code ASC"
+        rows = con.execute(sql, params).fetchall()
+    finally:
+        con.close()
+
+    # Buckets keyed by tax_line
+    grouped: Dict[str, List[Dict[str, Any]]] = {}
+    part_v_accounts: List[Dict[str, Any]] = []
+    nondeductible_accounts: List[Dict[str, Any]] = []
+    unmapped_pnl_accounts: List[Dict[str, Any]] = []
+
+    owner_contributions_cents = 0
+    owner_draws_cents = 0
+    owner_est_taxes_paid_cents = 0
+    equity_activity: List[Dict[str, Any]] = []
+
+    for r in rows:
+        code = r["code"]
+        name = r["name"]
+        acct_type = r["acct_type"]
+        dr_cents = int(r["dr_cents"])
+        cr_cents = int(r["cr_cents"])
+        entry_count = int(r["entry_count"])
+
+        # Track Owner Equity memo separately (never enters Schedule C!)
+        if acct_type in _EQUITY_TYPES:
+            net_cr_cents = cr_cents - dr_cents
+            net_dr_cents = dr_cents - cr_cents
+            if net_cr_cents == 0:
+                continue
+            if code == "3100":
+                owner_contributions_cents += net_cr_cents
+            elif code == "3200":
+                owner_draws_cents += net_dr_cents
+            elif code == "3300":
+                owner_est_taxes_paid_cents += net_dr_cents
+            equity_activity.append(
+                {
+                    "account_code": code,
+                    "account_name": name,
+                    "debit_cents": dr_cents,
+                    "credit_cents": cr_cents,
+                    "net_credit_cents": net_cr_cents,
+                    "net_credit_amount": from_cents(net_cr_cents),
+                    "net_credit_formatted": _fmt_cents(net_cr_cents),
+                    "entry_count": entry_count,
+                }
+            )
+            continue
+
+        # Ignore other balance-sheet accounts (Assets, Liabilities)
+        if acct_type not in _INCOME_TYPES and acct_type not in _EXPENSE_TYPES:
+            continue
+
+        # Resolve tax mapping (DB account_tax_map first, then default fallback if non-SMB)
+        tmap = tax_map.get(code)
+        if tmap is None and not smb and code in DEFAULT_SCHEDULE_C_TAX_MAP:
+            tmap = dict(DEFAULT_SCHEDULE_C_TAX_MAP[code])
+
+        tax_line = str(tmap["tax_line"]) if tmap is not None else None
+        bps = int(tmap["deductibility_bps"]) if tmap is not None else 10000
+
+        if acct_type in _INCOME_TYPES:
+            if tax_line == "L2_returns_allowances" or acct_type == "CONTRA_REVENUE":
+                # On Schedule C Line 2, Returns & Allowances is a positive number subtracted on Line 3
+                book_cents = dr_cents - cr_cents
+            else:
+                book_cents = cr_cents - dr_cents
+        else:
+            book_cents = dr_cents - cr_cents
+
+        if book_cents == 0:
+            continue
+
+        tax_cents = _apply_bps(book_cents, bps)
+        disallowed_cents = book_cents - tax_cents
+
+        acct_entry = {
+            "account_code": code,
+            "account_name": name,
+            "acct_type": acct_type,
+            "tax_line": tax_line,
+            "deductibility_bps": bps,
+            "book_cents": book_cents,
+            "book_amount": from_cents(book_cents),
+            "book_formatted": _fmt_cents(book_cents),
+            "disallowed_cents": disallowed_cents,
+            "disallowed_amount": from_cents(disallowed_cents),
+            "disallowed_formatted": _fmt_cents(disallowed_cents),
+            "tax_cents": tax_cents,
+            "tax_amount": from_cents(tax_cents),
+            "tax_formatted": _fmt_cents(tax_cents),
+            "entry_count": entry_count,
+        }
+
+        if tax_line == "NONE_nondeductible" or (acct_type in _EXPENSE_TYPES and bps == 0):
+            nondeductible_accounts.append(acct_entry)
+            grouped.setdefault("NONE_nondeductible", []).append(acct_entry)
+        elif tax_line in SCHEDULE_C_LINES and tax_line != "NONE_balance_sheet":
+            grouped.setdefault(tax_line, []).append(acct_entry)
+            if tax_line == "L27a_other_expenses":
+                part_v_accounts.append(acct_entry)
+        else:
+            unmapped_pnl_accounts.append(acct_entry)
+
+    def _build_line(line_key: str) -> Dict[str, Any]:
+        meta = SCHEDULE_C_LINES[line_key]
+        accts = grouped.get(line_key, [])
+        b_cents = sum(a["book_cents"] for a in accts)
+        d_cents = sum(a["disallowed_cents"] for a in accts)
+        t_cents = sum(a["tax_cents"] for a in accts)
+        e_count = sum(a["entry_count"] for a in accts)
+        return {
+            "tax_line": line_key,
+            "form_line": str(meta["form_line"]),
+            "part": str(meta["part"]),
+            "label": str(meta["label"]),
+            "order": int(meta["order"]),
+            "book_cents": b_cents,
+            "book_amount": from_cents(b_cents),
+            "book_formatted": _fmt_cents(b_cents),
+            "disallowed_cents": d_cents,
+            "disallowed_amount": from_cents(d_cents),
+            "disallowed_formatted": _fmt_cents(d_cents),
+            "tax_cents": t_cents,
+            "tax_amount": from_cents(t_cents),
+            "tax_formatted": _fmt_cents(t_cents),
+            "entry_count": e_count,
+            "accounts": accts,
+        }
+
+    ordered_keys = sorted(
+        (k for k in SCHEDULE_C_LINES if k != "NONE_balance_sheet"),
+        key=lambda k: int(SCHEDULE_C_LINES[k]["order"]),
+    )
+    all_lines_by_key = {k: _build_line(k) for k in ordered_keys}
+
+    part_i_keys = [k for k in ordered_keys if SCHEDULE_C_LINES[k]["part"] == "Part I"]
+    part_iii_keys = [k for k in ordered_keys if SCHEDULE_C_LINES[k]["part"] == "Part III"]
+    part_ii_keys = [k for k in ordered_keys if SCHEDULE_C_LINES[k]["part"] == "Part II"]
+
+    part_i_lines = [all_lines_by_key[k] for k in part_i_keys]
+    part_iii_lines = [all_lines_by_key[k] for k in part_iii_keys]
+    part_ii_lines = [all_lines_by_key[k] for k in part_ii_keys]
+    line_27a = all_lines_by_key["L27a_other_expenses"]
+    nonded_line = all_lines_by_key["NONE_nondeductible"]
+
+    # Unmapped P&L adjustments (keep book & tax consistent so nothing silently drops)
+    unmapped_income_book = sum(
+        a["book_cents"] for a in unmapped_pnl_accounts if a["acct_type"] in _INCOME_TYPES and a["acct_type"] != "CONTRA_REVENUE"
+    )
+    unmapped_contra_rev_book = sum(
+        a["book_cents"] for a in unmapped_pnl_accounts if a["acct_type"] == "CONTRA_REVENUE"
+    )
+    unmapped_income_tax = sum(
+        a["tax_cents"] for a in unmapped_pnl_accounts if a["acct_type"] in _INCOME_TYPES and a["acct_type"] != "CONTRA_REVENUE"
+    )
+    unmapped_contra_rev_tax = sum(
+        a["tax_cents"] for a in unmapped_pnl_accounts if a["acct_type"] == "CONTRA_REVENUE"
+    )
+    unmapped_exp_book = sum(
+        a["book_cents"] for a in unmapped_pnl_accounts if a["acct_type"] in _EXPENSE_TYPES
+    )
+    unmapped_exp_tax = sum(
+        a["tax_cents"] for a in unmapped_pnl_accounts if a["acct_type"] in _EXPENSE_TYPES
+    )
+
+    # Part I & Part III totals (Tax basis for Schedule C lines)
+    line_1_gross_receipts_cents = all_lines_by_key["L1_gross_receipts"]["tax_cents"]
+    line_2_returns_allowances_cents = all_lines_by_key["L2_returns_allowances"]["tax_cents"]
+    line_3_net_receipts_cents = line_1_gross_receipts_cents - line_2_returns_allowances_cents
+    line_42_cogs_cents = sum(x["tax_cents"] for x in part_iii_lines)
+    line_4_cogs_cents = line_42_cogs_cents
+    line_5_gross_profit_cents = line_3_net_receipts_cents - line_4_cogs_cents
+    line_6_other_income_cents = all_lines_by_key["L6_other_income"]["tax_cents"] + unmapped_income_tax - unmapped_contra_rev_tax
+    line_7_gross_income_cents = line_5_gross_profit_cents + line_6_other_income_cents
+
+    # Part II + Part V expenses (Tax basis)
+    part_ii_total_tax_cents = sum(x["tax_cents"] for x in part_ii_lines)
+    line_27a_other_expenses_cents = line_27a["tax_cents"]
+    line_28_total_expenses_cents = part_ii_total_tax_cents + line_27a_other_expenses_cents + unmapped_exp_tax
+    line_31_tentative_profit_cents = line_7_gross_income_cents - line_28_total_expenses_cents
+
+    # Book totals for M-1 / Book-to-Tax Bridge
+    book_gross_receipts_cents = all_lines_by_key["L1_gross_receipts"]["book_cents"]
+    book_returns_cents = all_lines_by_key["L2_returns_allowances"]["book_cents"]
+    book_other_income_cents = all_lines_by_key["L6_other_income"]["book_cents"] + unmapped_income_book - unmapped_contra_rev_book
+    book_total_income_cents = book_gross_receipts_cents - book_returns_cents + book_other_income_cents
+    book_cogs_cents = sum(x["book_cents"] for x in part_iii_lines)
+    book_part_ii_cents = sum(x["book_cents"] for x in part_ii_lines)
+    book_part_v_cents = line_27a["book_cents"]
+    book_nondeductible_cents = nonded_line["book_cents"]
+    book_net_income_cents = (
+        book_total_income_cents
+        - book_cogs_cents
+        - book_part_ii_cents
+        - book_part_v_cents
+        - book_nondeductible_cents
+        - unmapped_exp_book
+    )
+
+    meals_50pct_disallowed_cents = all_lines_by_key["L24b_meals"]["disallowed_cents"]
+    nondeductible_penalties_cents = nonded_line["disallowed_cents"]
+    all_expense_disallowed_cents = (
+        sum(x["disallowed_cents"] for x in part_iii_lines)
+        + sum(x["disallowed_cents"] for x in part_ii_lines)
+        + line_27a["disallowed_cents"]
+        + nonded_line["disallowed_cents"]
+        + (unmapped_exp_book - unmapped_exp_tax)
+    )
+    other_disallowed_cents = (
+        all_expense_disallowed_cents
+        - meals_50pct_disallowed_cents
+        - nondeductible_penalties_cents
+    )
+    income_book_tax_diff_cents = (
+        (all_lines_by_key["L1_gross_receipts"]["tax_cents"] - all_lines_by_key["L1_gross_receipts"]["book_cents"])
+        - (all_lines_by_key["L2_returns_allowances"]["tax_cents"] - all_lines_by_key["L2_returns_allowances"]["book_cents"])
+        + (all_lines_by_key["L6_other_income"]["tax_cents"] - all_lines_by_key["L6_other_income"]["book_cents"])
+        + ((unmapped_income_tax - unmapped_contra_rev_tax) - (unmapped_income_book - unmapped_contra_rev_book))
+    )
+    total_addbacks_cents = all_expense_disallowed_cents + income_book_tax_diff_cents
+    bridge_reconciles = (book_net_income_cents + total_addbacks_cents) == line_31_tentative_profit_cents
+
+    # Active lines list (Schedule C lines with activity, plus full structured parts)
+    active_lines = [
+        all_lines_by_key[k]
+        for k in ordered_keys
+        if k != "NONE_nondeductible" and (all_lines_by_key[k]["book_cents"] != 0 or all_lines_by_key[k]["entry_count"] > 0)
+    ]
+
+    return {
+        "slug": resolved_slug,
+        "display_name": ext_meta.get("display_name", resolved_slug or db_path.stem),
+        "tax_year": year,
+        "start_date": start_date,
+        "end_date": end_date,
+        "fund_code": fund_code or "ALL",
+        "has_smb_schema": smb,
+        "form": "Form 1040 Schedule C (Profit or Loss From Business)",
+        "part_i_income": part_i_lines,
+        "part_iii_cogs": part_iii_lines,
+        "part_ii_expenses": part_ii_lines,
+        "part_v_line_27a": line_27a,
+        "part_v_other_expenses": part_v_accounts,
+        "nondeductible_items": nondeductible_accounts,
+        "unmapped_accounts": unmapped_pnl_accounts,
+        "lines": active_lines,
+        "all_lines": [all_lines_by_key[k] for k in ordered_keys if k != "NONE_nondeductible"],
+        # Key Schedule C form lines
+        "line_1_gross_receipts_cents": line_1_gross_receipts_cents,
+        "line_1_gross_receipts": from_cents(line_1_gross_receipts_cents),
+        "line_1_gross_receipts_formatted": _fmt_cents(line_1_gross_receipts_cents),
+        "line_2_returns_allowances_cents": line_2_returns_allowances_cents,
+        "line_2_returns_allowances": from_cents(line_2_returns_allowances_cents),
+        "line_2_returns_allowances_formatted": _fmt_cents(line_2_returns_allowances_cents),
+        "line_3_net_receipts_cents": line_3_net_receipts_cents,
+        "line_3_net_receipts": from_cents(line_3_net_receipts_cents),
+        "line_3_net_receipts_formatted": _fmt_cents(line_3_net_receipts_cents),
+        "line_4_cogs_cents": line_4_cogs_cents,
+        "line_4_cogs": from_cents(line_4_cogs_cents),
+        "line_4_cogs_formatted": _fmt_cents(line_4_cogs_cents),
+        "line_42_cogs_cents": line_42_cogs_cents,
+        "line_5_gross_profit_cents": line_5_gross_profit_cents,
+        "line_5_gross_profit": from_cents(line_5_gross_profit_cents),
+        "line_5_gross_profit_formatted": _fmt_cents(line_5_gross_profit_cents),
+        "line_6_other_income_cents": line_6_other_income_cents,
+        "line_6_other_income": from_cents(line_6_other_income_cents),
+        "line_6_other_income_formatted": _fmt_cents(line_6_other_income_cents),
+        "line_7_gross_income_cents": line_7_gross_income_cents,
+        "line_7_gross_income": from_cents(line_7_gross_income_cents),
+        "line_7_gross_income_formatted": _fmt_cents(line_7_gross_income_cents),
+        "line_27a_other_expenses_cents": line_27a_other_expenses_cents,
+        "line_27a_other_expenses": from_cents(line_27a_other_expenses_cents),
+        "line_27a_other_expenses_formatted": _fmt_cents(line_27a_other_expenses_cents),
+        "line_28_total_expenses_cents": line_28_total_expenses_cents,
+        "line_28_total_expenses": from_cents(line_28_total_expenses_cents),
+        "line_28_total_expenses_formatted": _fmt_cents(line_28_total_expenses_cents),
+        "line_29_tentative_profit_cents": line_31_tentative_profit_cents,
+        "line_31_tentative_profit_cents": line_31_tentative_profit_cents,
+        "line_31_tentative_profit": from_cents(line_31_tentative_profit_cents),
+        "line_31_tentative_profit_formatted": _fmt_cents(line_31_tentative_profit_cents),
+        "line_31_net_profit_cents": line_31_tentative_profit_cents,
+        # M-1 / Book-to-Tax Bridge
+        "book_to_tax_bridge": {
+            "book_net_income_cents": book_net_income_cents,
+            "book_net_income": from_cents(book_net_income_cents),
+            "book_net_income_formatted": _fmt_cents(book_net_income_cents),
+            "meals_50pct_disallowed_cents": meals_50pct_disallowed_cents,
+            "meals_50pct_disallowed": from_cents(meals_50pct_disallowed_cents),
+            "meals_50pct_disallowed_formatted": _fmt_cents(meals_50pct_disallowed_cents),
+            "nondeductible_penalties_cents": nondeductible_penalties_cents,
+            "nondeductible_penalties": from_cents(nondeductible_penalties_cents),
+            "nondeductible_penalties_formatted": _fmt_cents(nondeductible_penalties_cents),
+            "other_disallowed_cents": other_disallowed_cents,
+            "other_disallowed": from_cents(other_disallowed_cents),
+            "other_disallowed_formatted": _fmt_cents(other_disallowed_cents),
+            "total_addbacks_cents": total_addbacks_cents,
+            "total_addbacks": from_cents(total_addbacks_cents),
+            "total_addbacks_formatted": _fmt_cents(total_addbacks_cents),
+            "line_31_tentative_profit_cents": line_31_tentative_profit_cents,
+            "line_31_tentative_profit": from_cents(line_31_tentative_profit_cents),
+            "line_31_tentative_profit_formatted": _fmt_cents(line_31_tentative_profit_cents),
+            "reconciles": bridge_reconciles,
+            "authorities": {
+                "meals": TAX_AUTHORITIES["meals_limit"],
+                "penalties": TAX_AUTHORITIES["nondeductible_penalties"],
+            },
+        },
+        # Owner Equity Memo (Balance Sheet only — never included in Schedule C profit)
+        "owner_equity_memo": {
+            "owner_contributions_cents": owner_contributions_cents,
+            "owner_contributions": from_cents(owner_contributions_cents),
+            "owner_contributions_formatted": _fmt_cents(owner_contributions_cents),
+            "owner_draws_cents": owner_draws_cents,
+            "owner_draws": from_cents(owner_draws_cents),
+            "owner_draws_formatted": _fmt_cents(owner_draws_cents),
+            "owner_est_taxes_paid_cents": owner_est_taxes_paid_cents,
+            "owner_est_taxes_paid": from_cents(owner_est_taxes_paid_cents),
+            "owner_est_taxes_paid_formatted": _fmt_cents(owner_est_taxes_paid_cents),
+            "accounts": equity_activity,
+            "note": (
+                "Owner equity accounts (3100 Contributions, 3200 Draws & Personal, 3300 Estimated Taxes Paid) "
+                "are Balance Sheet items and are excluded from Schedule C net profit."
+            ),
+        },
+    }
+
+
+# ---------------- 4. General Ledger Drill-Down Detail ----------------
+
+
+def general_ledger_detail(
+    slug: str,
+    *,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+    account_code: Optional[str] = None,
+    tax_line: Optional[str] = None,
+    data_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """
+    Drill-down General Ledger report returning posted journal lines with
+    linked `bank_txn_id`, `raw_description`, `vendor_name`, and `source_document_id`
+    from `entry_links` (without duplicating journal lines on multi-link entries).
+    """
+    sdate = validate_iso_date(start_date, "start_date") if start_date else None
+    edate = validate_iso_date(end_date, "end_date") if end_date else None
+    if sdate and edate and sdate > edate:
+        raise ValueError(f"start_date ({sdate}) must be <= end_date ({edate}).")
+
+    con, db_path, resolved_slug = _open_ro(slug, data_dir=data_dir)
+    try:
+        smb = has_smb_schema(con)
+        tax_map = _load_tax_map(con, smb)
+
+        sql = """
+            SELECT je.id AS entry_id, je.entry_date, je.fund_code, je.description,
+                   je.reference, je.reverses_entry_id, je.entry_hash,
+                   jl.id AS line_id, jl.account_code, a.name AS account_name,
+                   a.acct_type, jl.debit_cents, jl.credit_cents, jl.memo
+            FROM journal_lines jl
+            JOIN journal_entries je ON je.id = jl.entry_id
+            JOIN accounts a ON a.code = jl.account_code
+            WHERE 1=1
+        """
+        params: List[Any] = []
+        if sdate:
+            sql += " AND je.entry_date >= ?"
+            params.append(sdate)
+        if edate:
+            sql += " AND je.entry_date <= ?"
+            params.append(edate)
+        if account_code:
+            sql += " AND jl.account_code = ?"
+            params.append(str(account_code).strip())
+        if tax_line:
+            tl = str(tax_line).strip()
+            if smb:
+                matching_codes = [
+                    code for code, cfg in tax_map.items() if cfg.get("tax_line") == tl
+                ]
+            else:
+                matching_codes = [
+                    code for code, cfg in DEFAULT_SCHEDULE_C_TAX_MAP.items() if cfg.get("tax_line") == tl
+                ]
+            if not matching_codes:
+                return {
+                    "slug": resolved_slug,
+                    "db_path": str(db_path),
+                    "start_date": sdate,
+                    "end_date": edate,
+                    "account_code": account_code,
+                    "tax_line": tl,
+                    "has_smb_schema": smb,
+                    "line_count": 0,
+                    "entry_count": 0,
+                    "total_debit_cents": 0,
+                    "total_debit": 0.0,
+                    "total_debit_formatted": "$0.00",
+                    "total_credit_cents": 0,
+                    "total_credit": 0.0,
+                    "total_credit_formatted": "$0.00",
+                    "net_cents": 0,
+                    "net_amount": 0.0,
+                    "net_formatted": "$0.00",
+                    "lines": [],
+                }
+            placeholders = ",".join("?" for _ in matching_codes)
+            sql += f" AND jl.account_code IN ({placeholders})"
+            params.extend(matching_codes)
+
+        sql += " ORDER BY je.entry_date ASC, je.id ASC, jl.id ASC"
+        rows = con.execute(sql, params).fetchall()
+
+        links_by_entry: Dict[int, List[Dict[str, Any]]] = {}
+        if smb and rows:
+            entry_ids = sorted({int(r["entry_id"]) for r in rows})
+            # Fetch in chunks of 500 to stay well within SQLite variable limits
+            for i in range(0, len(entry_ids), 500):
+                chunk = entry_ids[i : i + 500]
+                ph = ",".join("?" for _ in chunk)
+                link_rows = con.execute(
+                    f"""
+                    SELECT el.entry_id, el.bank_txn_id, el.source_document_id, el.vendor_id, el.link_type,
+                           bt.raw_description, bt.norm_payee, bt.signed_cents, bt.txn_date AS bank_txn_date,
+                           v.name AS vendor_name,
+                           sd.filename AS source_filename
+                    FROM entry_links el
+                    LEFT JOIN bank_txns bt ON bt.id = el.bank_txn_id
+                    LEFT JOIN vendors v ON v.id = el.vendor_id
+                    LEFT JOIN source_documents sd ON sd.id = el.source_document_id
+                    WHERE el.entry_id IN ({ph})
+                    ORDER BY el.id ASC
+                    """,
+                    chunk,
+                ).fetchall()
+                for lr in link_rows:
+                    links_by_entry.setdefault(int(lr["entry_id"]), []).append(dict(lr))
+    finally:
+        con.close()
+
+    out_lines: List[Dict[str, Any]] = []
+    tot_dr = 0
+    tot_cr = 0
+    seen_entries: set[int] = set()
+
+    for r in rows:
+        eid = int(r["entry_id"])
+        seen_entries.add(eid)
+        dr_cents = int(r["debit_cents"])
+        cr_cents = int(r["credit_cents"])
+        tot_dr += dr_cents
+        tot_cr += cr_cents
+        elinks = links_by_entry.get(eid, [])
+        primary = elinks[0] if elinks else {}
+
+        # Prefer first non-null across links for vendor_name / bank_txn_id / source_document_id
+        bank_txn_id = next((lk["bank_txn_id"] for lk in elinks if lk.get("bank_txn_id") is not None), None)
+        raw_description = next((lk["raw_description"] for lk in elinks if lk.get("raw_description")), None)
+        norm_payee = next((lk["norm_payee"] for lk in elinks if lk.get("norm_payee")), None)
+        vendor_id = next((lk["vendor_id"] for lk in elinks if lk.get("vendor_id") is not None), None)
+        vendor_name = next((lk["vendor_name"] for lk in elinks if lk.get("vendor_name")), None)
+        source_document_id = next(
+            (lk["source_document_id"] for lk in elinks if lk.get("source_document_id") is not None),
+            None,
+        )
+        source_filename = next((lk["source_filename"] for lk in elinks if lk.get("source_filename")), None)
+
+        acct_tmap = tax_map.get(r["account_code"])
+        line_tax_line = str(acct_tmap["tax_line"]) if acct_tmap else None
+
+        out_lines.append(
+            {
+                "entry_id": eid,
+                "line_id": int(r["line_id"]),
+                "entry_date": r["entry_date"],
+                "fund_code": r["fund_code"],
+                "description": r["description"],
+                "reference": r["reference"],
+                "reverses_entry_id": r["reverses_entry_id"],
+                "entry_hash": str(r["entry_hash"])[:16],
+                "account_code": r["account_code"],
+                "account_name": r["account_name"],
+                "acct_type": r["acct_type"],
+                "tax_line": line_tax_line,
+                "debit_cents": dr_cents,
+                "debit": from_cents(dr_cents),
+                "debit_formatted": _fmt_cents(dr_cents),
+                "credit_cents": cr_cents,
+                "credit": from_cents(cr_cents),
+                "credit_formatted": _fmt_cents(cr_cents),
+                "memo": r["memo"],
+                "bank_txn_id": bank_txn_id,
+                "raw_description": raw_description,
+                "norm_payee": norm_payee,
+                "vendor_id": vendor_id,
+                "vendor_name": vendor_name,
+                "source_document_id": source_document_id,
+                "source_filename": source_filename,
+                "link_type": primary.get("link_type"),
+                "links": elinks,
+            }
+        )
+
+    net_cents = tot_dr - tot_cr
+    return {
+        "slug": resolved_slug,
+        "db_path": str(db_path),
+        "start_date": sdate,
+        "end_date": edate,
+        "account_code": account_code,
+        "tax_line": tax_line,
+        "has_smb_schema": smb,
+        "line_count": len(out_lines),
+        "entry_count": len(seen_entries),
+        "total_debit_cents": tot_dr,
+        "total_debit": from_cents(tot_dr),
+        "total_debit_formatted": _fmt_cents(tot_dr),
+        "total_credit_cents": tot_cr,
+        "total_credit": from_cents(tot_cr),
+        "total_credit_formatted": _fmt_cents(tot_cr),
+        "net_cents": net_cents,
+        "net_amount": from_cents(net_cents),
+        "net_formatted": _fmt_cents(net_cents),
+        "lines": out_lines,
+    }
+
+
+# ---------------- 5. Form 1040-ES Safe-Harbor Planner ----------------
+
+
+def estimate_1040_es_safe_harbor(
+    slug: str,
+    *,
+    tax_year: int = 2026,
+    annualization_factor: Union[str, Decimal] = "1",
+    data_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """
+    Form 1040-ES Safe-Harbor & Federal Estimated Tax Planning Worksheet.
+
+    Composes Schedule C Line 31 tax profit + `tax_profile` + `est_tax_payments`
+    with deterministic `calc_schedule_se`, `calc_qbi_199a`, and `calc_tax1040`
+    calculations, comparing the 90% current-year target against the 100% / 110%
+    prior-year safe harbor (`IRC § 6654(d)(1)(C)`).
+    """
+    year = _validate_tax_year(tax_year, require_supported=True)
+    ann_factor = D(annualization_factor)
+    if ann_factor <= Decimal("0"):
+        raise ValueError(f"annualization_factor must be > 0, got {annualization_factor!r}")
+
+    lead = schedule_c_lead_sheet(slug, tax_year=year, data_dir=data_dir)
+    ytd_profit_cents = int(lead["line_31_tentative_profit_cents"])
+    projected_profit_cents = int(
+        (Decimal(ytd_profit_cents) * ann_factor).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+    )
+
+    con, db_path, resolved_slug = _open_ro(slug, data_dir=data_dir)
+    try:
+        smb = has_smb_schema(con)
+        profile: Dict[str, Any] = {
+            "tax_year": year,
+            "entity_type": "schedule_c",
+            "filing_status": "single",
+            "accounting_basis": "cash",
+            "prior_year_tax_cents": 0,
+            "prior_year_agi_cents": 0,
+            "w2_wages_cents": 0,
+            "is_sstb": 0,
+        }
+        payments: List[Dict[str, Any]] = []
+        if smb:
+            prow = con.execute(
+                "SELECT * FROM tax_profile WHERE tax_year = ?",
+                (year,),
+            ).fetchone()
+            if prow is None:
+                prow = con.execute(
+                    "SELECT * FROM tax_profile ORDER BY tax_year DESC LIMIT 1"
+                ).fetchone()
+            if prow is not None:
+                profile = dict(prow)
+
+            pay_rows = con.execute(
+                """
+                SELECT id, tax_year, quarter, paid_date, amount_cents, jurisdiction, reference
+                FROM est_tax_payments
+                WHERE tax_year = ? AND LOWER(jurisdiction) = 'federal'
+                ORDER BY quarter ASC, paid_date ASC, id ASC
+                """,
+                (year,),
+            ).fetchall()
+            payments = [dict(r) for r in pay_rows]
+    finally:
+        con.close()
+
+    filing_status = str(profile.get("filing_status", "single")).strip().lower()
+    prior_year_tax_cents = int(profile.get("prior_year_tax_cents", 0))
+    prior_year_agi_cents = int(profile.get("prior_year_agi_cents", 0))
+    w2_wages_cents = int(profile.get("w2_wages_cents", 0))
+    is_sstb = bool(profile.get("is_sstb", 0))
+
+    # Deterministic Schedule SE -> QBI 199A -> Form 1040 Ordinary Tax composition
+    se_calc = calc_schedule_se(
+        net_schedule_c_profit=_cents_to_decimal(projected_profit_cents),
+        w2_ss_wages=_cents_to_decimal(w2_wages_cents),
+        year=year,
+        status=filing_status,
+    )
+    se_tax_cents = to_cents(se_calc["total_se_and_addl_medicare"])
+    deductible_half_se_cents = to_cents(se_calc["deductible_half_se_tax"])
+
+    projected_agi_cents = w2_wages_cents + projected_profit_cents - deductible_half_se_cents
+    std_ded_cents = to_cents(STD_DED[year][filing_status])
+    taxable_income_before_qbi_cents = max(0, projected_agi_cents - std_ded_cents)
+    # Treas. Reg. § 1.199A-3(b)(1)(vi): QBI is reduced by deductible half of SE tax
+    qbi_base_cents = max(0, projected_profit_cents - deductible_half_se_cents)
+
+    qbi_calc = calc_qbi_199a(
+        qbi=_cents_to_decimal(qbi_base_cents),
+        taxable_income_before_qbi=_cents_to_decimal(taxable_income_before_qbi_cents),
+        is_sstb=is_sstb,
+        year=year,
+        status=filing_status,
+    )
+    qbi_deduction_cents = to_cents(qbi_calc["qbi_deduction"])
+
+    tax1040_calc = calc_tax1040(
+        agi=_cents_to_decimal(max(0, projected_agi_cents)),
+        year=year,
+        status=filing_status,
+        qbi_deduction=_cents_to_decimal(qbi_deduction_cents),
+    )
+    ordinary_income_tax_cents = to_cents(tax1040_calc["ordinary_income_tax"])
+    projected_total_federal_tax_cents = ordinary_income_tax_cents + se_tax_cents
+    current_year_90pct_target_cents = _apply_bps(projected_total_federal_tax_cents, 9000)
+
+    # Prior-year safe harbor (100% or 110% per IRC § 6654(d)(1)(C))
+    prior_safe_harbor_bps = get_safe_harbor_prior_tax_bps(prior_year_agi_cents, filing_status)
+    prior_year_known = prior_year_tax_cents > 0
+    prior_year_safe_harbor_cents: Optional[int] = (
+        _apply_bps(prior_year_tax_cents, prior_safe_harbor_bps) if prior_year_known else None
+    )
+
+    if prior_year_safe_harbor_cents is not None:
+        required_annual_payment_cents = min(
+            prior_year_safe_harbor_cents, current_year_90pct_target_cents
+        )
+        binding_safe_harbor = (
+            "prior_year_safe_harbor"
+            if prior_year_safe_harbor_cents <= current_year_90pct_target_cents
+            else "current_year_90pct"
+        )
+    else:
+        required_annual_payment_cents = current_year_90pct_target_cents
+        binding_safe_harbor = "current_year_90pct"
+
+    payments_made_cents = sum(int(p["amount_cents"]) for p in payments)
+    remaining_due_cents = max(0, required_annual_payment_cents - payments_made_cents)
+    overpayment_cents = max(0, payments_made_cents - required_annual_payment_cents)
+    quarterly_installment_cents = int(
+        (Decimal(required_annual_payment_cents) / Decimal("4")).quantize(
+            Decimal("1"), rounding=ROUND_HALF_UP
+        )
+    )
+
+    return {
+        "banner": "Planning Worksheet — Not a Tax Return",
+        "disclaimer": (
+            "Planning Worksheet — Not a Tax Return. Estimates federal Form 1040-ES safe-harbor "
+            "payments from Schedule C books and profile inputs only; not tax filing advice."
+        ),
+        "slug": resolved_slug,
+        "db_path": str(db_path),
+        "tax_year": year,
+        "filing_status": filing_status,
+        "annualization_factor": str(ann_factor),
+        "has_smb_schema": smb,
+        "authority": TAX_AUTHORITIES["safe_harbor_1040es"],
+        # Inputs & Schedule C basis
+        "ytd_schedule_c_profit_cents": ytd_profit_cents,
+        "ytd_schedule_c_profit": from_cents(ytd_profit_cents),
+        "ytd_schedule_c_profit_formatted": _fmt_cents(ytd_profit_cents),
+        "projected_schedule_c_profit_cents": projected_profit_cents,
+        "projected_schedule_c_profit": from_cents(projected_profit_cents),
+        "projected_schedule_c_profit_formatted": _fmt_cents(projected_profit_cents),
+        "w2_wages_cents": w2_wages_cents,
+        "w2_wages": from_cents(w2_wages_cents),
+        "w2_wages_formatted": _fmt_cents(w2_wages_cents),
+        "is_sstb": is_sstb,
+        # Deterministic component breakdown
+        "deductible_half_se_cents": deductible_half_se_cents,
+        "deductible_half_se": from_cents(deductible_half_se_cents),
+        "deductible_half_se_formatted": _fmt_cents(deductible_half_se_cents),
+        "projected_agi_cents": projected_agi_cents,
+        "projected_agi": from_cents(projected_agi_cents),
+        "projected_agi_formatted": _fmt_cents(projected_agi_cents),
+        "standard_deduction_cents": std_ded_cents,
+        "standard_deduction": from_cents(std_ded_cents),
+        "standard_deduction_formatted": _fmt_cents(std_ded_cents),
+        "qbi_deduction_cents": qbi_deduction_cents,
+        "qbi_deduction": from_cents(qbi_deduction_cents),
+        "qbi_deduction_formatted": _fmt_cents(qbi_deduction_cents),
+        "ordinary_income_tax_cents": ordinary_income_tax_cents,
+        "ordinary_income_tax": from_cents(ordinary_income_tax_cents),
+        "ordinary_income_tax_formatted": _fmt_cents(ordinary_income_tax_cents),
+        "se_tax_cents": se_tax_cents,
+        "se_tax": from_cents(se_tax_cents),
+        "se_tax_formatted": _fmt_cents(se_tax_cents),
+        "projected_total_federal_tax_cents": projected_total_federal_tax_cents,
+        "projected_total_federal_tax": from_cents(projected_total_federal_tax_cents),
+        "projected_total_federal_tax_formatted": _fmt_cents(projected_total_federal_tax_cents),
+        # Safe Harbor comparison
+        "current_year_90pct_target_cents": current_year_90pct_target_cents,
+        "current_year_90pct_target": from_cents(current_year_90pct_target_cents),
+        "current_year_90pct_target_formatted": _fmt_cents(current_year_90pct_target_cents),
+        "prior_year_agi_cents": prior_year_agi_cents,
+        "prior_year_agi": from_cents(prior_year_agi_cents),
+        "prior_year_agi_formatted": _fmt_cents(prior_year_agi_cents),
+        "prior_year_tax_cents": prior_year_tax_cents,
+        "prior_year_tax": from_cents(prior_year_tax_cents),
+        "prior_year_tax_formatted": _fmt_cents(prior_year_tax_cents),
+        "prior_year_safe_harbor_bps": prior_safe_harbor_bps,
+        "prior_year_safe_harbor_pct": f"{prior_safe_harbor_bps // 100}%",
+        "prior_year_safe_harbor_known": prior_year_known,
+        "prior_year_safe_harbor_cents": prior_year_safe_harbor_cents,
+        "prior_year_safe_harbor": (
+            from_cents(prior_year_safe_harbor_cents) if prior_year_safe_harbor_cents is not None else None
+        ),
+        "prior_year_safe_harbor_formatted": (
+            _fmt_cents(prior_year_safe_harbor_cents) if prior_year_safe_harbor_cents is not None else "N/A"
+        ),
+        "binding_safe_harbor": binding_safe_harbor,
+        "required_annual_payment_cents": required_annual_payment_cents,
+        "required_annual_payment": from_cents(required_annual_payment_cents),
+        "required_annual_payment_formatted": _fmt_cents(required_annual_payment_cents),
+        "quarterly_installment_cents": quarterly_installment_cents,
+        "quarterly_installment": from_cents(quarterly_installment_cents),
+        "quarterly_installment_formatted": _fmt_cents(quarterly_installment_cents),
+        # Payments & remaining due
+        "payments_made_cents": payments_made_cents,
+        "payments_made": from_cents(payments_made_cents),
+        "payments_made_formatted": _fmt_cents(payments_made_cents),
+        "remaining_due_cents": remaining_due_cents,
+        "remaining_due": from_cents(remaining_due_cents),
+        "remaining_due_formatted": _fmt_cents(remaining_due_cents),
+        "overpayment_cents": overpayment_cents,
+        "overpayment": from_cents(overpayment_cents),
+        "overpayment_formatted": _fmt_cents(overpayment_cents),
+        "payments": [
+            {
+                **p,
+                "amount": from_cents(int(p["amount_cents"])),
+                "amount_formatted": _fmt_cents(int(p["amount_cents"])),
+            }
+            for p in payments
+        ],
+        "components": {
+            "schedule_se": se_calc,
+            "qbi_199a": qbi_calc,
+            "tax_1040": tax1040_calc,
+        },
+        "scope_limitations": [
+            "Planning Worksheet — Not a Tax Return.",
+            "Excludes Alternative Minimum Tax (AMT), tax credits (CTC, EITC, AOTC, PTC), preferential LTCG/qualified dividend rates, and Form 8960 3.8% NIIT.",
+            "Excludes W-2 federal income tax withholding, itemized deductions/SALT cap overrides, SEP-IRA/Solo 401(k)/self-employed health insurance adjustments, and state/local income taxes.",
+            "Assumes equal quarterly installments; does not model Form 2210 Schedule AI annualized income installment exceptions or seasonal income timing.",
+        ],
+    }
+
+
+# ---------------- 6. Multi-Client Firm Overview Dashboard ----------------
+
+
+def firm_overview_dashboard(data_dir: Optional[Path] = None) -> Dict[str, Any]:
+    """
+    Iterate all registered workspaces strictly read-only and summarize per-client
+    health metrics for the CPA Firm Overview dashboard.
+    """
+    from .tax_1099 import compute_1099_nec_worksheet
+
+    workspaces = list_workspaces(data_dir=data_dir)
+    clients: List[Dict[str, Any]] = []
+
+    for ws in workspaces:
+        slug = ws["slug"]
+        db_path = Path(ws["books_db"])
+        tax_year = ws.get("tax_year") or 2026
+        effective_1099_year = tax_year if tax_year in SUPPORTED_TAX_YEARS else 2026
+
+        if not db_path.is_file():
+            clients.append(
+                {
+                    "slug": slug,
+                    "display_name": ws["display_name"],
+                    "template": ws["template"],
+                    "tax_year": tax_year,
+                    "exists": False,
+                    "has_smb_schema": False,
+                    "needs_review_count": 0,
+                    "ready_unposted_count": 0,
+                    "ask_client_count": 0,
+                    "unreconciled_batches_count": 0,
+                    "reconciled_statements_count": 0,
+                    "missing_w9_1099_count": 0,
+                    "active_period_lock": None,
+                    "chain_valid": False,
+                    "head_hash": "",
+                    "entries_verified": 0,
+                    "error": f"Ledger file missing: {db_path}",
+                }
+            )
+            continue
+
+        chain = verify_chain(db_path)
+        chain_valid = bool(chain.get("valid"))
+        head_hash = str(chain.get("head_hash", ""))
+        entries_verified = int(chain.get("entries_verified", 0))
+
+        con = open_workspace_ledger_ro(slug, data_dir=data_dir)
+        try:
+            smb = has_smb_schema(con)
+            if smb:
+                needs_review_count = int(
+                    con.execute(
+                        "SELECT COUNT(*) FROM txn_review WHERE status = 'needs_review'"
+                    ).fetchone()[0]
+                )
+                ready_unposted_count = int(
+                    con.execute(
+                        "SELECT COUNT(*) FROM txn_review WHERE status = 'ready'"
+                    ).fetchone()[0]
+                )
+                ask_client_count = int(
+                    con.execute(
+                        "SELECT COUNT(*) FROM txn_review WHERE status = 'ask_client'"
+                    ).fetchone()[0]
+                )
+                unreconciled_batches_count = int(
+                    con.execute(
+                        """
+                        SELECT COUNT(*)
+                        FROM import_batches ib
+                        WHERE NOT EXISTS (
+                            SELECT 1 FROM recon_statements rs
+                            WHERE rs.status = 'reconciled'
+                              AND (
+                                  rs.batch_id = ib.id
+                                  OR (
+                                      rs.bank_account_id = ib.bank_account_id
+                                      AND rs.period_start = ib.period_start
+                                      AND rs.period_end = ib.period_end
+                                  )
+                              )
+                        )
+                        """
+                    ).fetchone()[0]
+                )
+                reconciled_statements_count = int(
+                    con.execute(
+                        "SELECT COUNT(*) FROM recon_statements WHERE status = 'reconciled'"
+                    ).fetchone()[0]
+                )
+                active_period_lock = get_active_period_lock(con)
+            else:
+                needs_review_count = 0
+                ready_unposted_count = 0
+                ask_client_count = 0
+                unreconciled_batches_count = 0
+                reconciled_statements_count = 0
+                active_period_lock = None
+        finally:
+            con.close()
+
+        missing_w9_1099_count = 0
+        if smb:
+            ws_1099 = compute_1099_nec_worksheet(
+                slug, tax_year=effective_1099_year, data_dir=data_dir
+            )
+            missing_w9_1099_count = len(ws_1099["w9_chase_list"])
+
+        clients.append(
+            {
+                "slug": slug,
+                "display_name": ws["display_name"],
+                "template": ws["template"],
+                "tax_year": tax_year,
+                "exists": True,
+                "has_smb_schema": smb,
+                "needs_review_count": needs_review_count,
+                "ready_unposted_count": ready_unposted_count,
+                "ask_client_count": ask_client_count,
+                "unreconciled_batches_count": unreconciled_batches_count,
+                "reconciled_statements_count": reconciled_statements_count,
+                "missing_w9_1099_count": missing_w9_1099_count,
+                "active_period_lock": active_period_lock,
+                "chain_valid": chain_valid,
+                "head_hash": head_hash,
+                "entries_verified": entries_verified,
+            }
+        )
+
+    return {
+        "client_count": len(clients),
+        "all_chains_valid": all(c["chain_valid"] for c in clients) if clients else True,
+        "totals": {
+            "needs_review_count": sum(c["needs_review_count"] for c in clients),
+            "ready_unposted_count": sum(c["ready_unposted_count"] for c in clients),
+            "ask_client_count": sum(c["ask_client_count"] for c in clients),
+            "unreconciled_batches_count": sum(c["unreconciled_batches_count"] for c in clients),
+            "reconciled_statements_count": sum(c["reconciled_statements_count"] for c in clients),
+            "missing_w9_1099_count": sum(c["missing_w9_1099_count"] for c in clients),
+        },
+        "clients": clients,
+    }

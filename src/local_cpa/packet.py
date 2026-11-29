@@ -1,0 +1,736 @@
+"""
+Deterministic Year-End CPA Workpaper Packet Builder (`.zip`) for LocalCPA v0.3+.
+
+Assembles a complete, audit-ready CPA binder under
+`books/<slug>/exports/<slug>_ty<tax_year>_cpa_packet.zip` (0600 permissions)
+containing all Schedule C, financial statement, general ledger, reconciliation,
+1099-NEC, open-question, and Beancount artifacts plus a SHA-256 `MANIFEST.json`
+bound to the verified ledger `head_hash`.
+"""
+from __future__ import annotations
+
+import csv
+import hashlib
+import io
+import json
+import os
+import tempfile
+import zipfile
+from decimal import Decimal
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+from .ledger import (
+    _csv_safe_cell,
+    export_beancount,
+    export_csv,
+    export_trial_balance_md,
+    from_cents,
+    verify_chain,
+)
+from .primitives import fmt_money
+from .reports import (
+    balance_sheet,
+    profit_and_loss,
+    schedule_c_lead_sheet,
+)
+from .schema_smb import get_active_period_lock, has_smb_schema
+from .tax_1099 import compute_1099_nec_worksheet, export_ask_client_sheet
+from .workspaces import (
+    get_workspace,
+    open_workspace_ledger_ro,
+    resolve_workspace_paths,
+)
+
+
+def _chmod_0600(path: Path) -> None:
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def _fmt_cents(cents: int) -> str:
+    return fmt_money(Decimal(cents) / Decimal("100"))
+
+
+def _md_escape(val: Any) -> str:
+    s = str(val if val is not None else "")
+    return s.replace("\r\n", " ").replace("\n", " ").replace("\r", " ").replace("|", "\\|").strip()
+
+
+def _render_cover_md(
+    ws: Dict[str, Any],
+    tax_year: int,
+    chain: Dict[str, Any],
+    active_lock: Optional[Dict[str, Any]],
+    blockers: Dict[str, Any],
+    lead: Dict[str, Any],
+    bs: Dict[str, Any],
+    ws_1099: Dict[str, Any],
+) -> str:
+    display_name = ws.get("display_name") or ws.get("slug") or "Client"
+    ein_last4 = ws.get("ein_last4") or "N/A"
+    industry = ws.get("industry") or "N/A"
+    filing_status = ws.get("filing_status") or "single"
+    template = ws.get("template") or "schedule-c-cash"
+
+    lock_summary = "NONE"
+    if active_lock:
+        lock_summary = (
+            f"`{active_lock['event_type']}` through `{active_lock['lock_through_date']}` "
+            f"(by `{active_lock['actor']}`, reason: {_md_escape(active_lock['reason'])}, "
+            f"tb_digest: `{active_lock['tb_digest'][:16]}`)"
+        )
+
+    bridge = lead["book_to_tax_bridge"]
+    equity_memo = lead["owner_equity_memo"]
+
+    open_blocker_total = (
+        blockers["needs_review_count"]
+        + blockers["ready_unposted_count"]
+        + blockers["ask_client_count"]
+        + blockers["unreconciled_batches_count"]
+        + blockers["missing_w9_1099_count"]
+    )
+    readiness = "READY FOR TAX PREP" if (
+        chain.get("valid") and bs["balanced"] and bridge["reconciles"] and open_blocker_total == 0
+    ) else "OPEN ITEMS REQUIRE CPA REVIEW"
+
+    lines = [
+        f"# Year-End CPA Workpaper Packet — {_md_escape(display_name)} (TY{tax_year})",
+        "",
+        f"- **Packet Status:** `{readiness}`",
+        f"- **Workspace Slug:** `{ws.get('slug', '')}`",
+        f"- **Tax Year:** `{tax_year}` (`{tax_year}-01-01` to `{tax_year}-12-31`)",
+        f"- **Template / Filing Status:** `{template}` / `{filing_status}`",
+        f"- **Industry:** {_md_escape(industry)}",
+        f"- **EIN (Last 4):** `{ein_last4}`",
+        "",
+        "## 1. Ledger Cryptographic Integrity & Period Lock",
+        "",
+        f"- **Hash Chain Status:** `{'VERIFIED' if chain.get('valid') else 'INVALID'}`",
+        f"- **Head Hash:** `{chain.get('head_hash', 'GENESIS')}`",
+        f"- **Entries Verified:** `{chain.get('entries_verified', 0)}`",
+        f"- **Core Schema Version:** `{chain.get('schema_version', 2)}` (`{chain.get('mode', 'sha256')}`)",
+        f"- **Active Period Lock:** {lock_summary}",
+        f"- **Balance Sheet Tie-Out:** `{'BALANCED' if bs['balanced'] else 'OUT OF BALANCE'}` "
+        f"(Assets {bs['total_assets_formatted']} == L+E {bs['total_liabilities_and_equity_formatted']})",
+        f"- **Schedule C M-1 Bridge:** `{'RECONCILED' if bridge['reconciles'] else 'DISCREPANCY'}`",
+        "",
+        "## 2. Open Review & Compliance Blockers",
+        "",
+        "| Check | Count / Status |",
+        "|---|---:|",
+        f"| Transactions Needs Review (`needs_review`) | {blockers['needs_review_count']} |",
+        f"| Transactions Ready but Unposted (`ready`) | {blockers['ready_unposted_count']} |",
+        f"| Open Client Questions (`ask_client`) | {blockers['ask_client_count']} |",
+        f"| Unreconciled Statement Batches | {blockers['unreconciled_batches_count']} |",
+        f"| Reconciled Statements Signed Off | {blockers['reconciled_statements_count']} |",
+        f"| 1099-NEC Vendors Missing W-9 (`w9_chase_list`) | {blockers['missing_w9_1099_count']} |",
+        f"| Unmapped Payees on 1099-Tracked Accounts | {blockers['unmapped_1099_payees_count']} |",
+        "",
+        "## 3. Schedule C & 1099-NEC Executive Summary",
+        "",
+        "| Metric | Amount |",
+        "|---|---:|",
+        f"| Schedule C Line 1 — Gross Receipts | {lead['line_1_gross_receipts_formatted']} |",
+        f"| Schedule C Line 2 — Returns & Allowances | {lead['line_2_returns_allowances_formatted']} |",
+        f"| Schedule C Line 4 — Cost of Goods Sold | {lead['line_4_cogs_formatted']} |",
+        f"| Schedule C Line 7 — Gross Income | {lead['line_7_gross_income_formatted']} |",
+        f"| Schedule C Line 28 — Total Deductible Expenses | {lead['line_28_total_expenses_formatted']} |",
+        f"| **Schedule C Line 31 — Tentative Net Profit (Loss)** | **{lead['line_31_tentative_profit_formatted']}** |",
+        f"| Book Net Income (Pre-Tax Adjustments) | {bridge['book_net_income_formatted']} |",
+        f"| Add-Back: 50% Meals Disallowed (`IRC § 274(n)`) | {bridge['meals_50pct_disallowed_formatted']} |",
+        f"| Add-Back: Nondeductible Penalties (`IRC § 162(f)`) | {bridge['nondeductible_penalties_formatted']} |",
+        f"| Memo: Owner Contributions (`3100`, Balance Sheet) | {equity_memo['owner_contributions_formatted']} |",
+        f"| Memo: Owner Draws & Personal (`3200`, Balance Sheet) | {equity_memo['owner_draws_formatted']} |",
+        f"| Memo: Owner Est. Taxes Paid (`3300`, Balance Sheet) | {equity_memo['owner_est_taxes_paid_formatted']} |",
+        f"| 1099-NEC Reportable Vendors (>= {ws_1099['threshold_formatted']}) | {ws_1099['summary']['requires_1099_nec_count']} |",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def _render_schedule_c_md(lead: Dict[str, Any]) -> str:
+    bridge = lead["book_to_tax_bridge"]
+    eq = lead["owner_equity_memo"]
+
+    lines = [
+        f"# Schedule C Tax-Line Lead Sheet — {_md_escape(lead['display_name'])} (TY{lead['tax_year']})",
+        "",
+        f"- **Period:** `{lead['start_date']}` through `{lead['end_date']}`",
+        f"- **Fund:** `{lead['fund_code']}`",
+        "",
+        "## Part I — Income & Part III — Cost of Goods Sold",
+        "",
+        "| Line | Description | Book | Disallowed | Tax Return | Entries |",
+        "|---|---|---:|---:|---:|---:|",
+    ]
+    for ln in lead["part_i_income"] + lead["part_iii_cogs"]:
+        if ln["book_cents"] == 0 and ln["entry_count"] == 0:
+            continue
+        lines.append(
+            f"| Line {ln['form_line']} | {_md_escape(ln['label'])} | {ln['book_formatted']} "
+            f"| {ln['disallowed_formatted']} | {ln['tax_formatted']} | {ln['entry_count']} |"
+        )
+    lines.extend(
+        [
+            f"| **Line 3** | **Net receipts (Line 1 - Line 2)** | | | **{lead['line_3_net_receipts_formatted']}** | |",
+            f"| **Line 4** | **Cost of goods sold (Part III Line 42)** | | | **{lead['line_4_cogs_formatted']}** | |",
+            f"| **Line 5** | **Gross profit (Line 3 - Line 4)** | | | **{lead['line_5_gross_profit_formatted']}** | |",
+            f"| **Line 7** | **Gross income (Line 5 + Line 6)** | | | **{lead['line_7_gross_income_formatted']}** | |",
+            "",
+            "## Part II — Expenses (Lines 8–26 & Line 27a)",
+            "",
+            "| Line | Description | Book | Disallowed | Tax Return | Entries |",
+            "|---|---|---:|---:|---:|---:|",
+        ]
+    )
+    for ln in lead["part_ii_expenses"]:
+        if ln["book_cents"] == 0 and ln["entry_count"] == 0:
+            continue
+        lines.append(
+            f"| Line {ln['form_line']} | {_md_escape(ln['label'])} | {ln['book_formatted']} "
+            f"| {ln['disallowed_formatted']} | {ln['tax_formatted']} | {ln['entry_count']} |"
+        )
+    l27 = lead["part_v_line_27a"]
+    if l27["book_cents"] != 0 or l27["entry_count"] > 0:
+        lines.append(
+            f"| Line 27a | {_md_escape(l27['label'])} | {l27['book_formatted']} "
+            f"| {l27['disallowed_formatted']} | {l27['tax_formatted']} | {l27['entry_count']} |"
+        )
+    lines.extend(
+        [
+            f"| **Line 28** | **Total expenses** | | | **{lead['line_28_total_expenses_formatted']}** | |",
+            f"| **Line 31** | **Tentative net profit or (loss)** | | | **{lead['line_31_tentative_profit_formatted']}** | |",
+            "",
+            "## Part V — Other Expenses (Line 27a Itemized)",
+            "",
+        ]
+    )
+    if lead["part_v_other_expenses"]:
+        lines.extend(
+            [
+                "| Account | Description | Book | Disallowed | Tax Return | Entries |",
+                "|---|---|---:|---:|---:|---:|",
+            ]
+        )
+        for a in lead["part_v_other_expenses"]:
+            lines.append(
+                f"| {a['account_code']} | {_md_escape(a['account_name'])} | {a['book_formatted']} "
+                f"| {a['disallowed_formatted']} | {a['tax_formatted']} | {a['entry_count']} |"
+            )
+    else:
+        lines.append("No Part V Other Expenses activity.")
+
+    lines.extend(
+        [
+            "",
+            "## Book-to-Tax Bridge (Schedule M-1 Equivalent)",
+            "",
+            "| Bridge Item | Amount |",
+            "|---|---:|",
+            f"| Book Net Income | {bridge['book_net_income_formatted']} |",
+            f"| + 50% Meals Disallowed (`IRC § 274(n)`) | {bridge['meals_50pct_disallowed_formatted']} |",
+            f"| + Nondeductible Penalties & Fines (`IRC § 162(f)`) | {bridge['nondeductible_penalties_formatted']} |",
+            f"| + Other Disallowed Book-to-Tax Differences | {bridge['other_disallowed_formatted']} |",
+            f"| **= Schedule C Line 31 Tentative Profit** | **{bridge['line_31_tentative_profit_formatted']}** |",
+            f"| Bridge Reconciliation Check | `{'RECONCILED' if bridge['reconciles'] else 'DISCREPANCY'}` |",
+            "",
+            "## Owner Equity Activity Memo (Balance Sheet — Excluded from Schedule C)",
+            "",
+            "| Equity Item | Amount |",
+            "|---|---:|",
+            f"| Owner Contributions (`3100`) | {eq['owner_contributions_formatted']} |",
+            f"| Owner Draws & Personal (`3200`) | {eq['owner_draws_formatted']} |",
+            f"| Owner Estimated Taxes Paid (`3300`) | {eq['owner_est_taxes_paid_formatted']} |",
+            "",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def _render_schedule_c_csv(lead: Dict[str, Any]) -> str:
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(
+        [
+            "part",
+            "form_line",
+            "tax_line",
+            "label",
+            "account_code",
+            "account_name",
+            "deductibility_bps",
+            "book_amount",
+            "disallowed_amount",
+            "tax_amount",
+            "entry_count",
+        ]
+    )
+    for ln in lead["part_i_income"] + lead["part_iii_cogs"] + lead["part_ii_expenses"] + [lead["part_v_line_27a"]]:
+        for a in ln["accounts"]:
+            writer.writerow(
+                [
+                    _csv_safe_cell(ln["part"]),
+                    _csv_safe_cell(ln["form_line"]),
+                    _csv_safe_cell(ln["tax_line"]),
+                    _csv_safe_cell(ln["label"]),
+                    _csv_safe_cell(a["account_code"]),
+                    _csv_safe_cell(a["account_name"]),
+                    int(a["deductibility_bps"]),
+                    f"{from_cents(int(a['book_cents'])):.2f}",
+                    f"{from_cents(int(a['disallowed_cents'])):.2f}",
+                    f"{from_cents(int(a['tax_cents'])):.2f}",
+                    int(a["entry_count"]),
+                ]
+            )
+    for a in lead["nondeductible_items"]:
+        writer.writerow(
+            [
+                _csv_safe_cell("Reconciliation"),
+                _csv_safe_cell("N/A"),
+                _csv_safe_cell("NONE_nondeductible"),
+                _csv_safe_cell("Nondeductible items (Book only)"),
+                _csv_safe_cell(a["account_code"]),
+                _csv_safe_cell(a["account_name"]),
+                int(a["deductibility_bps"]),
+                f"{from_cents(int(a['book_cents'])):.2f}",
+                f"{from_cents(int(a['disallowed_cents'])):.2f}",
+                f"{from_cents(int(a['tax_cents'])):.2f}",
+                int(a["entry_count"]),
+            ]
+        )
+    # Summary rows
+    bridge = lead["book_to_tax_bridge"]
+    writer.writerow(
+        [
+            _csv_safe_cell("Summary"),
+            _csv_safe_cell("7"),
+            _csv_safe_cell("LINE_7_GROSS_INCOME"),
+            _csv_safe_cell("Gross income"),
+            "",
+            "",
+            10000,
+            f"{from_cents(int(lead['line_7_gross_income_cents'])):.2f}",
+            "0.00",
+            f"{from_cents(int(lead['line_7_gross_income_cents'])):.2f}",
+            0,
+        ]
+    )
+    writer.writerow(
+        [
+            _csv_safe_cell("Summary"),
+            _csv_safe_cell("28"),
+            _csv_safe_cell("LINE_28_TOTAL_EXPENSES"),
+            _csv_safe_cell("Total expenses"),
+            "",
+            "",
+            10000,
+            f"{from_cents(int(lead['line_28_total_expenses_cents']) + int(bridge['total_addbacks_cents'])):.2f}",
+            f"{from_cents(int(bridge['total_addbacks_cents'])):.2f}",
+            f"{from_cents(int(lead['line_28_total_expenses_cents'])):.2f}",
+            0,
+        ]
+    )
+    writer.writerow(
+        [
+            _csv_safe_cell("Summary"),
+            _csv_safe_cell("31"),
+            _csv_safe_cell("LINE_31_TENTATIVE_PROFIT"),
+            _csv_safe_cell("Tentative net profit or (loss)"),
+            "",
+            "",
+            10000,
+            f"{from_cents(int(bridge['book_net_income_cents'])):.2f}",
+            f"{from_cents(int(bridge['total_addbacks_cents'])):.2f}",
+            f"{from_cents(int(lead['line_31_tentative_profit_cents'])):.2f}",
+            0,
+        ]
+    )
+    return buf.getvalue()
+
+
+def _render_pnl_md(pnl: Dict[str, Any]) -> str:
+    lines = [
+        f"# Profit & Loss Statement ({pnl['start_date']} to {pnl['end_date']})",
+        "",
+        f"- **Fund:** `{pnl['fund_code']}`",
+        "",
+        "| Section | Code | Account | Book | Disallowed | Tax-Deductible |",
+        "|---|---|---|---:|---:|---:|",
+    ]
+    for sec, rows in (
+        ("Income", pnl["income"]),
+        ("COGS", pnl["cogs"]),
+        ("Operating Expense", pnl["operating_expenses"]),
+        ("Nondeductible", pnl["nondeductible_expenses"]),
+    ):
+        for r in rows:
+            lines.append(
+                f"| {sec} | {r['account_code']} | {_md_escape(r['account_name'])} "
+                f"| {r['book_formatted']} | {r['disallowed_formatted']} | {r['tax_deductible_formatted']} |"
+            )
+
+    lines.extend(
+        [
+            "",
+            "## Summary",
+            "",
+            "| Line | Book | Tax |",
+            "|---|---:|---:|",
+            f"| Total Income | {pnl['total_income_formatted']} | {pnl['tax_total_income_formatted']} |",
+            f"| Total COGS | {pnl['total_cogs_formatted']} | {pnl['tax_total_cogs_formatted']} |",
+            f"| **Gross Profit** | **{pnl['gross_profit_formatted']}** | **{pnl['tax_gross_profit_formatted']}** |",
+            f"| Operating Expenses | {pnl['total_operating_expenses_formatted']} | {pnl['tax_total_operating_expenses_formatted']} |",
+            f"| Nondeductible Expenses | {pnl['total_nondeductible_expenses_formatted']} | $0.00 |",
+            f"| Non-Deductible Add-Back | {pnl['non_deductible_addback_formatted']} | |",
+            f"| **Net Income / Tax Net Profit** | **{pnl['book_net_income_formatted']}** | **{pnl['tax_net_profit_formatted']}** |",
+            "",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def _render_balance_sheet_md(bs: Dict[str, Any]) -> str:
+    lines = [
+        f"# Balance Sheet (As of {bs['as_of']})",
+        "",
+        f"- **Fund:** `{bs['fund_code']}`",
+        f"- **Fiscal Year Start:** `{bs['fiscal_year_start']}`",
+        f"- **Status:** `{'BALANCED' if bs['balanced'] else 'OUT OF BALANCE'}` (Diff: {bs['difference_formatted']})",
+        "",
+        "## Assets",
+        "",
+        "| Code | Account | Type | Balance |",
+        "|---|---|---|---:|",
+    ]
+    for a in bs["assets"]:
+        lines.append(f"| {a['account_code']} | {_md_escape(a['account_name'])} | {a['acct_type']} | {a['balance_formatted']} |")
+    lines.append(f"| **TOTAL ASSETS** | | | **{bs['total_assets_formatted']}** |")
+
+    lines.extend(
+        [
+            "",
+            "## Liabilities",
+            "",
+            "| Code | Account | Type | Balance |",
+            "|---|---|---|---:|",
+        ]
+    )
+    for l in bs["liabilities"]:
+        lines.append(f"| {l['account_code']} | {_md_escape(l['account_name'])} | {l['acct_type']} | {l['balance_formatted']} |")
+    lines.append(f"| **TOTAL LIABILITIES** | | | **{bs['total_liabilities_formatted']}** |")
+
+    lines.extend(
+        [
+            "",
+            "## Equity & Virtual Retained Earnings",
+            "",
+            "| Code | Account | Balance |",
+            "|---|---|---:|",
+        ]
+    )
+    for eq in bs["posted_equity"]:
+        lines.append(f"| {eq['account_code']} | {_md_escape(eq['account_name'])} | {eq['balance_formatted']} |")
+    lines.append(
+        f"| *Virtual* | Prior-Years Retained Earnings (< {bs['fiscal_year_start']}) | {bs['prior_years_retained_earnings_formatted']} |"
+    )
+    lines.append(
+        f"| *Virtual* | Current-Year Net Income ({bs['fiscal_year_start']}..{bs['as_of']}) | {bs['current_year_net_income_formatted']} |"
+    )
+    lines.append(f"| **TOTAL EQUITY** | | **{bs['total_equity_formatted']}** |")
+    lines.append(
+        f"| **TOTAL LIABILITIES & EQUITY** | | **{bs['total_liabilities_and_equity_formatted']}** |"
+    )
+    lines.append("")
+    return "\n".join(lines)
+
+
+def _render_1099_csv(ws_1099: Dict[str, Any]) -> str:
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(
+        [
+            "vendor_name",
+            "tax_classification",
+            "is_legal_or_medical",
+            "w9_status",
+            "tin_last4",
+            "is_exempt",
+            "exempt_reason",
+            "reportable_rail_amount",
+            "excluded_card_or_tpso_amount",
+            "total_paid_amount",
+            "requires_1099_nec",
+            "w9_action_needed",
+            "entry_count",
+            "accounts",
+        ]
+    )
+    for v in ws_1099["vendors"]:
+        writer.writerow(
+            [
+                _csv_safe_cell(v["vendor_name"]),
+                _csv_safe_cell(v["tax_classification"]),
+                "yes" if v["is_legal_or_medical"] else "no",
+                _csv_safe_cell(v["w9_status"]),
+                _csv_safe_cell(v["tin_last4"]),
+                "yes" if v["is_exempt"] else "no",
+                _csv_safe_cell(v["exempt_reason"]),
+                f"{from_cents(int(v['reportable_rail_cents'])):.2f}",
+                f"{from_cents(int(v['excluded_card_or_tpso_cents'])):.2f}",
+                f"{from_cents(int(v['total_paid_cents'])):.2f}",
+                "yes" if v["requires_1099_nec"] else "no",
+                "yes" if v["w9_action_needed"] else "no",
+                int(v["entry_count"]),
+                _csv_safe_cell(";".join(v["accounts"])),
+            ]
+        )
+    for u in ws_1099["unmapped_payees"]:
+        writer.writerow(
+            [
+                _csv_safe_cell(u["payee"]),
+                _csv_safe_cell("UNMAPPED_PAYEE"),
+                "no",
+                _csv_safe_cell("missing"),
+                "",
+                "no",
+                _csv_safe_cell(u["note"]),
+                f"{from_cents(int(u['reportable_rail_cents'])):.2f}",
+                f"{from_cents(int(u['excluded_card_or_tpso_cents'])):.2f}",
+                f"{from_cents(int(u['total_paid_cents'])):.2f}",
+                "yes" if u["exceeds_threshold"] else "no",
+                "yes" if (u["exceeds_threshold"] or u["approaching_threshold"]) else "no",
+                int(u["entry_count"]),
+                _csv_safe_cell(";".join(u["accounts"])),
+            ]
+        )
+    return buf.getvalue()
+
+
+def build_year_end_packet(
+    slug: str,
+    *,
+    tax_year: int = 2026,
+    output_path: Optional[Path] = None,
+    data_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """
+    Build a deterministic, audit-ready Year-End CPA Workpaper Packet (`.zip`)
+    with `0600` permissions and a SHA-256 `MANIFEST.json`.
+    """
+    paths = resolve_workspace_paths(slug, data_dir=data_dir)
+    if not paths.books_db.is_file():
+        raise FileNotFoundError(f"Workspace '{paths.slug}' ledger not found: {paths.books_db}")
+
+    ws = get_workspace(paths.slug, data_dir=data_dir)
+    ws_1099 = compute_1099_nec_worksheet(paths.slug, tax_year=tax_year, data_dir=data_dir)
+    start_date = f"{tax_year}-01-01"
+    end_date = f"{tax_year}-12-31"
+
+    chain = verify_chain(paths.books_db)
+    lead = schedule_c_lead_sheet(paths.slug, tax_year=tax_year, data_dir=data_dir)
+    pnl = profit_and_loss(paths.slug, start_date=start_date, end_date=end_date, data_dir=data_dir)
+    bs = balance_sheet(
+        paths.slug,
+        as_of=end_date,
+        fiscal_year_start=start_date,
+        data_dir=data_dir,
+    )
+    tb_md = export_trial_balance_md(paths.books_db, as_of=end_date)
+    gl_csv = export_csv(paths.books_db)
+    ask_client_md = export_ask_client_sheet(paths.slug, fmt="markdown", data_dir=data_dir)
+    beancount_txt = export_beancount(paths.books_db)
+
+    con = open_workspace_ledger_ro(paths.slug, data_dir=data_dir)
+    try:
+        smb = has_smb_schema(con)
+        active_lock = get_active_period_lock(con) if smb else None
+        smb_schema_version = None
+        recon_payload: Dict[str, Any] = {
+            "slug": paths.slug,
+            "tax_year": tax_year,
+            "has_smb_schema": smb,
+            "reconciliations": [],
+            "import_batches": [],
+        }
+
+        needs_review_count = 0
+        ready_unposted_count = 0
+        ask_client_count = 0
+        unreconciled_batches_count = 0
+        reconciled_statements_count = 0
+
+        if smb:
+            ver_row = con.execute(
+                "SELECT value FROM ext_meta WHERE key = 'smb_schema_version'"
+            ).fetchone()
+            if ver_row:
+                smb_schema_version = ver_row["value"]
+
+            needs_review_count = int(
+                con.execute(
+                    "SELECT COUNT(*) FROM txn_review WHERE status = 'needs_review'"
+                ).fetchone()[0]
+            )
+            ready_unposted_count = int(
+                con.execute(
+                    "SELECT COUNT(*) FROM txn_review WHERE status = 'ready'"
+                ).fetchone()[0]
+            )
+            ask_client_count = int(
+                con.execute(
+                    "SELECT COUNT(*) FROM txn_review WHERE status = 'ask_client'"
+                ).fetchone()[0]
+            )
+            unreconciled_batches_count = int(
+                con.execute(
+                    """
+                    SELECT COUNT(*)
+                    FROM import_batches ib
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM recon_statements rs
+                        WHERE rs.status = 'reconciled'
+                          AND (
+                              rs.batch_id = ib.id
+                              OR (
+                                  rs.bank_account_id = ib.bank_account_id
+                                  AND rs.period_start = ib.period_start
+                                  AND rs.period_end = ib.period_end
+                              )
+                          )
+                    )
+                    """
+                ).fetchone()[0]
+            )
+            reconciled_statements_count = int(
+                con.execute(
+                    "SELECT COUNT(*) FROM recon_statements WHERE status = 'reconciled'"
+                ).fetchone()[0]
+            )
+
+            recon_rows = con.execute(
+                """
+                SELECT rs.id, rs.bank_account_id, ba.account_code, ba.institution, ba.last4, ba.kind,
+                       rs.batch_id, rs.period_start, rs.period_end,
+                       rs.opening_cents, rs.closing_cents, rs.gl_closing_cents, rs.variance_cents,
+                       rs.status, rs.head_hash, rs.reconciled_by, rs.note, rs.reconciled_at
+                FROM recon_statements rs
+                JOIN bank_accounts ba ON ba.id = rs.bank_account_id
+                ORDER BY ba.account_code ASC, rs.period_start ASC, rs.id ASC
+                """
+            ).fetchall()
+            recon_payload["reconciliations"] = [dict(r) for r in recon_rows]
+
+            batch_rows = con.execute(
+                """
+                SELECT ib.id, ib.bank_account_id, ba.account_code, ib.source_document_id,
+                       ib.period_start, ib.period_end, ib.opening_cents, ib.closing_cents,
+                       ib.computed_closing_cents, ib.variance_cents, ib.reconciled_tie_out,
+                       ib.continuity_status, ib.continuity_note, ib.row_count, ib.created_at
+                FROM import_batches ib
+                JOIN bank_accounts ba ON ba.id = ib.bank_account_id
+                ORDER BY ba.account_code ASC, ib.period_start ASC, ib.id ASC
+                """
+            ).fetchall()
+            recon_payload["import_batches"] = [dict(r) for r in batch_rows]
+    finally:
+        con.close()
+
+    blockers = {
+        "needs_review_count": needs_review_count,
+        "ready_unposted_count": ready_unposted_count,
+        "ask_client_count": ask_client_count,
+        "unreconciled_batches_count": unreconciled_batches_count,
+        "reconciled_statements_count": reconciled_statements_count,
+        "missing_w9_1099_count": len(ws_1099["w9_chase_list"]),
+        "unmapped_1099_payees_count": len(ws_1099["unmapped_payees"]),
+    }
+
+    workpaper_files: List[Tuple[str, bytes]] = [
+        (
+            "00_COVER_AND_INTEGRITY.md",
+            _render_cover_md(ws, tax_year, chain, active_lock, blockers, lead, bs, ws_1099).encode("utf-8"),
+        ),
+        ("01_SCHEDULE_C_LEAD_SHEET.md", _render_schedule_c_md(lead).encode("utf-8")),
+        ("01_SCHEDULE_C_LEAD_SHEET.csv", _render_schedule_c_csv(lead).encode("utf-8")),
+        ("02_PROFIT_AND_LOSS.md", _render_pnl_md(pnl).encode("utf-8")),
+        ("03_BALANCE_SHEET.md", _render_balance_sheet_md(bs).encode("utf-8")),
+        ("04_TRIAL_BALANCE.md", tb_md.encode("utf-8")),
+        ("05_GENERAL_LEDGER.csv", gl_csv.encode("utf-8")),
+        (
+            "06_RECONCILIATIONS.json",
+            (json.dumps(recon_payload, indent=2, sort_keys=True) + "\n").encode("utf-8"),
+        ),
+        ("07_1099_NEC_WORKSHEET.csv", _render_1099_csv(ws_1099).encode("utf-8")),
+        ("08_OPEN_CLIENT_QUESTIONS.md", ask_client_md.encode("utf-8")),
+        ("09_LEDGER.beancount", beancount_txt.encode("utf-8")),
+    ]
+    workpaper_files.sort(key=lambda item: item[0])
+
+    manifest_files = [
+        {
+            "filename": fname,
+            "sha256": hashlib.sha256(raw).hexdigest(),
+            "byte_size": len(raw),
+        }
+        for fname, raw in workpaper_files
+    ]
+
+    manifest: Dict[str, Any] = {
+        "slug": paths.slug,
+        "tax_year": tax_year,
+        "schema_version": chain.get("schema_version", 2),
+        "smb_schema_version": smb_schema_version,
+        "chain_mode": chain.get("mode", "sha256"),
+        "chain_valid": bool(chain.get("valid")),
+        "entries_verified": int(chain.get("entries_verified", 0)),
+        "ledger_head_hash": str(chain.get("head_hash", "GENESIS")),
+        "files": manifest_files,
+    }
+    manifest_bytes = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8")
+
+    dest_path = (
+        Path(output_path)
+        if output_path is not None
+        else paths.exports_dir / f"{paths.slug}_ty{tax_year}_cpa_packet.zip"
+    )
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+
+    fixed_dt = (tax_year, 12, 31, 0, 0, 0)
+    tmp_path: Optional[Path] = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=dest_path.parent, suffix=".tmp", delete=False) as tf:
+            tmp_path = Path(tf.name)
+        with zipfile.ZipFile(tmp_path, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for fname, raw in workpaper_files + [("MANIFEST.json", manifest_bytes)]:
+                zi = zipfile.ZipInfo(filename=fname, date_time=fixed_dt)
+                zi.compress_type = zipfile.ZIP_DEFLATED
+                zi.external_attr = 0o600 << 16
+                zf.writestr(zi, raw)
+        _chmod_0600(tmp_path)
+        os.replace(tmp_path, dest_path)
+        _chmod_0600(dest_path)
+    except Exception:
+        if tmp_path is not None and tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+        raise
+
+    zip_bytes = dest_path.read_bytes()
+    return {
+        "slug": paths.slug,
+        "tax_year": tax_year,
+        "output_path": str(dest_path),
+        "packet_sha256": hashlib.sha256(zip_bytes).hexdigest(),
+        "byte_size": len(zip_bytes),
+        "file_count": len(workpaper_files) + 1,
+        "chain_valid": bool(chain.get("valid")),
+        "ledger_head_hash": str(chain.get("head_hash", "GENESIS")),
+        "blockers": blockers,
+        "manifest": manifest,
+    }
