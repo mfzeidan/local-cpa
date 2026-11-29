@@ -1,6 +1,6 @@
 # LocalCPA Small Business CPA Product & Architecture Design (v0.3 → v0.5)
 
-- **Status:** locked specification for `v0.3` implementation. Nothing here is implemented yet.
+- **Status:** `v0.3` (`M1 → M6`) implemented and verified on `main`; `v0.4`–`v0.5` roadmap open.
 - **Date:** 2026-11-29
 - **Baseline:** `v0.2.0`, commit `e293810`
 - **Basis:** full review of `README.md`, `pyproject.toml`, `src/local_cpa/` (`ledger.py`, `intake.py`, `web.py`, `mcp_server.py`, `calc.py`, `calc_extra.py`, `corpus.py`, `setup_wizard.py`, `cli.py`), `benchmarks/`, `tests/`, and the ecosystem/UX research notes.

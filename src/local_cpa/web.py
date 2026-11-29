@@ -31,7 +31,7 @@ from typing import Any, Dict, List, Optional
 
 from . import __version__, get_default_ledger_path, get_default_rag_db_path
 from .calc import TOOL_DEFINITIONS as CALC_TOOLS, dispatch_calc, to_bool
-from .classifier import classify_uncovered_payees
+from .classifier import calibration_report, classify_uncovered_payees
 from .ledger import (
     _safe_rollback,
     _utc_now_iso,
@@ -875,6 +875,10 @@ def create_server(
                     fmt = (_qs_first(qs, "format", "markdown") or "markdown").lower()
                     content = export_ask_client_sheet(slug, fmt=fmt, data_dir=ddir)
                     self._send_json({"slug": slug, "format": fmt, "content": content})
+                elif p == "/api/smb/calibration":
+                    slug = _require_slug_from_qs(qs)
+                    min_dec = _parse_int_strict(_qs_first(qs, "min_decisions", "1"), "min_decisions")
+                    self._send_json(calibration_report(slug, min_decisions=min_dec, data_dir=ddir))
                 elif p == "/api/smb/packet/download":
                     slug = _require_slug_from_qs(qs)
                     ty = _parse_int_strict(_qs_first(qs, "tax_year", "2026"), "tax_year")
