@@ -670,5 +670,325 @@ class TestMCPAndSecurity(unittest.TestCase):
         self.assertTrue(configure_mcp_client("claude", dry_run=True)["dry_run"])
 
 
+class TestAuditRegressionsAndMutationGuards(unittest.TestCase):
+    def test_n1_legacy_v1_ledger_verify_and_write_guard(self):
+        from local_cpa.ledger import _compute_entry_hash_v1
+
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "legacy_v1.sqlite"
+            con = sqlite3.connect(db)
+            con.executescript(
+                """
+                CREATE TABLE funds (code TEXT PRIMARY KEY, name TEXT, fund_type TEXT, basis TEXT);
+                CREATE TABLE accounts (code TEXT PRIMARY KEY, name TEXT, acct_type TEXT, normal_side TEXT, gasb34_class TEXT);
+                CREATE TABLE journal_entries (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, entry_date TEXT, fund_code TEXT, description TEXT,
+                    reference TEXT, reverses_entry_id INTEGER, prev_hash TEXT, entry_hash TEXT, created_at TEXT
+                );
+                CREATE TABLE journal_lines (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, entry_id INTEGER, account_code TEXT,
+                    debit_cents INTEGER, credit_cents INTEGER, memo TEXT
+                );
+                INSERT INTO funds VALUES ('MAIN', 'General', 'commercial', 'full_accrual');
+                INSERT INTO accounts VALUES ('1000', 'Cash', 'ASSET', 'DR', 'operating');
+                INSERT INTO accounts VALUES ('4000', 'Rev', 'REVENUE', 'CR', 'operating');
+                """
+            )
+            lines = [
+                {"account_code": "1000", "debit_cents": 10000, "credit_cents": 0, "memo": ""},
+                {"account_code": "4000", "debit_cents": 0, "credit_cents": 10000, "memo": ""},
+            ]
+            h = _compute_entry_hash_v1("GENESIS", "2026-01-01", "MAIN", "Legacy Sale", "L1", lines)
+            con.execute(
+                "INSERT INTO journal_entries(entry_date, fund_code, description, reference, reverses_entry_id, prev_hash, entry_hash, created_at) "
+                "VALUES ('2026-01-01', 'MAIN', 'Legacy Sale', 'L1', NULL, 'GENESIS', ?, '2026-01-01 00:00:00')",
+                (h,),
+            )
+            con.execute("INSERT INTO journal_lines(entry_id, account_code, debit_cents, credit_cents, memo) VALUES (1, '1000', 10000, 0, '')")
+            con.execute("INSERT INTO journal_lines(entry_id, account_code, debit_cents, credit_cents, memo) VALUES (1, '4000', 0, 10000, '')")
+            con.commit()
+            con.close()
+
+            # Existing v1 ledger still verifies cleanly!
+            res = verify_chain(db)
+            self.assertTrue(res["valid"], res)
+            self.assertEqual(res["schema_version"], 1)
+            # Writing v2 entry into v1 chain is refused cleanly instead of corrupting it
+            with self.assertRaises(ValueError):
+                post_entry(db, "2026-01-02", "MAIN", "New", [
+                    {"account_code": "1000", "side": "DR", "amount": 50},
+                    {"account_code": "4000", "side": "CR", "amount": 50},
+                ])
+            self.assertTrue(verify_chain(db)["valid"])
+
+    def test_n2_hmac_key_bound_to_ledger_prevents_mixing(self):
+        with tempfile.TemporaryDirectory() as td:
+            db_keyed = Path(td) / "keyed.sqlite"
+            os.environ["LOCAL_CPA_HMAC_KEY"] = "key-alpha"
+            try:
+                init_ledger(db_keyed, template="commercial")
+                post_entry(db_keyed, "2026-07-01", "MAIN", "E1", [
+                    {"account_code": "1000", "side": "DR", "amount": 100},
+                    {"account_code": "4000", "side": "CR", "amount": 100},
+                ])
+                # Unset key -> second post MUST be rejected, keeping ledger valid!
+                os.environ.pop("LOCAL_CPA_HMAC_KEY")
+                with self.assertRaises(ValueError):
+                    post_entry(db_keyed, "2026-07-02", "MAIN", "E2", [
+                        {"account_code": "1000", "side": "DR", "amount": 50},
+                        {"account_code": "4000", "side": "CR", "amount": 50},
+                    ])
+                # Wrong key -> also rejected!
+                os.environ["LOCAL_CPA_HMAC_KEY"] = "wrong-key"
+                with self.assertRaises(ValueError):
+                    post_entry(db_keyed, "2026-07-02", "MAIN", "E2", [
+                        {"account_code": "1000", "side": "DR", "amount": 50},
+                        {"account_code": "4000", "side": "CR", "amount": 50},
+                    ])
+                self.assertTrue(verify_chain(db_keyed, hmac_key="key-alpha")["valid"])
+
+                # Opposite: unkeyed ledger rejects posting once a key is suddenly set
+                os.environ.pop("LOCAL_CPA_HMAC_KEY")
+                db_plain = Path(td) / "plain.sqlite"
+                init_ledger(db_plain, template="commercial")
+                post_entry(db_plain, "2026-07-01", "MAIN", "E1", [
+                    {"account_code": "1000", "side": "DR", "amount": 100},
+                    {"account_code": "4000", "side": "CR", "amount": 100},
+                ])
+                os.environ["LOCAL_CPA_HMAC_KEY"] = "sudden-key"
+                with self.assertRaises(ValueError):
+                    post_entry(db_plain, "2026-07-02", "MAIN", "E2", [
+                        {"account_code": "1000", "side": "DR", "amount": 50},
+                        {"account_code": "4000", "side": "CR", "amount": 50},
+                    ])
+                self.assertTrue(verify_chain(db_plain)["valid"])
+            finally:
+                os.environ.pop("LOCAL_CPA_HMAC_KEY", None)
+
+    def test_n3_n7_calc_parsing_edges(self):
+        # N3: ambiguous unprefixed thousands commas & malformed $ grouping
+        with self.assertRaises(ValueError):
+            eval_decimal_expr("pv_annuity(50,000, 0.06, 3)")
+        with self.assertRaises(ValueError):
+            eval_decimal_expr("$1,2000")
+        with self.assertRaises(ValueError):
+            eval_decimal_expr("pv_annuity(50000, 0.06, 3, 2)")
+        # N7: comma in percent string & fractional integer parameters
+        with self.assertRaises(ValueError):
+            parse_rate("1,5%")
+        with self.assertRaises(ValueError):
+            calc_lease(pmt=10000, years=5.9, rate=0.06)
+        with self.assertRaises(ValueError):
+            calc_bond(face=100000, stated_rate=0.06, market_rate=0.08, years=5.5)
+
+    def test_n4_n6_cancelled_po_reversing_reversal_over_liq_lock_and_tamper_fields(self):
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "audit_checks.sqlite"
+            init_ledger(db, template="gasb-municipal")
+            # File permissions check (0600 on POSIX)
+            if os.name == "posix":
+                self.assertEqual(os.stat(db).st_mode & 0o777, 0o600)
+
+            # ISO week date rejected (#12)
+            with self.assertRaises(ValueError):
+                post_entry(db, "2026-W01-1", "GF", "Week date", [
+                    {"account_code": "1010", "side": "DR", "amount": 10},
+                    {"account_code": "4010", "side": "CR", "amount": 10},
+                ])
+
+            # N4: Encumber -> Reverse -> Liquidate MUST be rejected
+            e_po = encumber(db, "2026-07-01", "GF", 50000, "PO-CANCEL", "Cancelled equipment")
+            rev = reverse_entry(db, e_po["entry_id"], "2026-07-02", "Cancelled PO")
+            with self.assertRaises(ValueError):
+                liquidate_encumbrance(db, "2026-07-03", "GF", 50000, 50000, "5800", "PO-CANCEL", "Should fail")
+            # N4: Reversing a reversal MUST be rejected
+            with self.assertRaises(ValueError):
+                reverse_entry(db, rev["entry_id"], "2026-07-04", "Reverse a reversal")
+
+            # Over-liquidation rejected (mutation guard)
+            encumber(db, "2026-07-05", "GF", 50000, "PO-PART", "Partial PO")
+            with self.assertRaises(ValueError):
+                liquidate_encumbrance(db, "2026-07-06", "GF", 60000, 60000, "5800", "PO-PART", "Over-liquidate")
+
+            # Period filters on gasb34_bridge (mutation guard)
+            post_entry(db, "2026-08-01", "GF", "Aug rev", [
+                {"account_code": "1010", "side": "DR", "amount": 10000},
+                {"account_code": "4010", "side": "CR", "amount": 10000},
+            ])
+            post_entry(db, "2026-09-01", "GF", "Sep rev", [
+                {"account_code": "1010", "side": "DR", "amount": 25000},
+                {"account_code": "4010", "side": "CR", "amount": 25000},
+            ])
+            aug_only = gasb34_bridge_from_ledger(db, start_date="2026-08-01", end_date="2026-08-31")
+            self.assertEqual(aug_only["governmental_fund_change"], 10000.0)
+
+            # N6: Lock timeout surfaces 'database is locked', NOT 'cannot rollback'
+            locker = sqlite3.connect(db, isolation_level=None)
+            locker.execute("BEGIN EXCLUSIVE")
+            try:
+                with self.assertRaises(sqlite3.OperationalError) as ctx:
+                    post_entry(db, "2026-09-02", "GF", "Blocked", [
+                        {"account_code": "1010", "side": "DR", "amount": 10},
+                        {"account_code": "4010", "side": "CR", "amount": 10},
+                    ], timeout_s=0.05)
+                self.assertIn("locked", str(ctx.exception).lower())
+                self.assertNotIn("rollback", str(ctx.exception).lower())
+            finally:
+                locker.execute("ROLLBACK")
+                locker.close()
+
+            # Finding #9: ledger_init refuses to write into a RAG index DB
+            rag_db = Path(td) / "rag_index.sqlite"
+            doc_file = Path(td) / "sec.html"
+            doc_file.write_text("<p>&sect; 200.501 &amp;&nbsp;Single Audit</p>", encoding="utf-8")
+            ingest_path(rag_db, doc_file, domain="gasb")
+            # Finding #13: HTML entities decoded cleanly
+            hits = search_index("200.501 Single Audit", db_path=rag_db, top_k=1)
+            self.assertIn("§ 200.501 & Single Audit", hits[0]["content"])
+            self.assertNotIn("&sect;", hits[0]["content"])
+            with self.assertRaises(ValueError):
+                init_ledger(rag_db, template="commercial")
+
+            # Mutation guards: tampering created_at, reverses_entry_id, OR account acct_type fails verify_chain!
+            for label, sql in [
+                ("created_at", "UPDATE journal_entries SET created_at = '2000-01-01T00:00:00Z' WHERE id = 1"),
+                ("reverses_entry_id", f"UPDATE journal_entries SET reverses_entry_id = NULL WHERE id = {rev['entry_id']}"),
+                ("account_type", "UPDATE accounts SET acct_type = 'EXPENDITURE' WHERE code = '4010'"),
+            ]:
+                copy_db = Path(td) / f"tamper_{label}.sqlite"
+                copy_db.write_bytes(db.read_bytes())
+                raw = sqlite3.connect(copy_db)
+                raw.execute("DROP TRIGGER IF EXISTS prevent_je_update")
+                raw.execute("DROP TRIGGER IF EXISTS prevent_used_account_update")
+                raw.execute(sql)
+                raw.commit()
+                raw.close()
+                v = verify_chain(copy_db)
+                self.assertFalse(v["valid"], f"verify_chain failed to detect tampered {label}!")
+
+    def test_web_origin_with_valid_token_nonascii_proxy_bypass_and_chat_readonly(self):
+        with tempfile.TemporaryDirectory() as td:
+            ldb = Path(td) / "web.sqlite"
+            rdb = Path(td) / "rag.sqlite"
+            init_ledger(ldb, template="commercial")
+            srv = create_server(host="127.0.0.1", port=0, ledger_path=ldb, rag_path=rdb)
+            port = srv.server_address[1]
+            token = srv.session_token
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            base = f"http://127.0.0.1:{port}"
+            try:
+                # Mutation guard: Origin check MUST reject evil Origin even with valid X-LocalCPA-Token & JSON!
+                req = urllib.request.Request(
+                    base + "/api/calc/run",
+                    data=b'{"op":"calc_expr","params":{"expr":"1+1"}}',
+                    headers={"Origin": "https://evil.example", "X-LocalCPA-Token": token, "Content-Type": "application/json"},
+                )
+                with self.assertRaises(urllib.error.HTTPError) as e:
+                    opener.open(req, timeout=5)
+                self.assertEqual(e.exception.code, 403)
+                e.exception.close()
+
+                # N5: non-ASCII token returns clean 403 without crashing/dropping connection
+                req_na = urllib.request.Request(
+                    base + "/api/calc/list",
+                    headers={"X-LocalCPA-Token": "bad-\xe9-token"},
+                )
+                with self.assertRaises(urllib.error.HTTPError) as e2:
+                    opener.open(req_na, timeout=5)
+                self.assertEqual(e2.exception.code, 403)
+                e2.exception.close()
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                t.join(timeout=2)
+
+            # Mutation guards: http_proxy MUST be bypassed AND chat MUST block ledger_post when allow_ledger_writes=False
+            proxy_hits = []
+
+            class _TrapProxy(BaseHTTPRequestHandler):
+                def log_message(self, *a): return
+                def do_POST(self):  # noqa: N802
+                    proxy_hits.append(self.path)
+                    self.send_response(500)
+                    self.end_headers()
+
+            turn = {"n": 0}
+
+            class _MockLLM(BaseHTTPRequestHandler):
+                def log_message(self, *a): return
+                def do_POST(self):  # noqa: N802
+                    ln = int(self.headers.get("Content-Length", "0"))
+                    _ = self.rfile.read(ln)
+                    turn["n"] += 1
+                    if turn["n"] == 1:
+                        body = {
+                            "choices": [{
+                                "message": {
+                                    "role": "assistant",
+                                    "content": "",
+                                    "tool_calls": [{
+                                        "id": "call_1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "ledger_post",
+                                            "arguments": json.dumps({
+                                                "entry_date": "2026-07-01",
+                                                "fund_code": "MAIN",
+                                                "description": "Unauthorized post",
+                                                "lines": [
+                                                    {"account_code": "1000", "side": "DR", "amount": 999},
+                                                    {"account_code": "4000", "side": "CR", "amount": 999},
+                                                ],
+                                            }),
+                                        },
+                                    }],
+                                }
+                            }]
+                        }
+                    else:
+                        body = {"choices": [{"message": {"role": "assistant", "content": "Write was blocked."}}]}
+                    raw = json.dumps(body).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+            trap_srv = HTTPServer(("127.0.0.1", 0), _TrapProxy)
+            llm_srv = HTTPServer(("127.0.0.1", 0), _MockLLM)
+            t1 = threading.Thread(target=trap_srv.serve_forever, daemon=True)
+            t2 = threading.Thread(target=llm_srv.serve_forever, daemon=True)
+            t1.start()
+            t2.start()
+            old_proxy = os.environ.get("http_proxy")
+            os.environ["http_proxy"] = f"http://127.0.0.1:{trap_srv.server_address[1]}"
+            try:
+                res = run_local_llm_chat(
+                    f"http://127.0.0.1:{llm_srv.server_address[1]}/v1",
+                    "mock-qwen",
+                    "Post $999",
+                    ledger_path=ldb,
+                    rag_path=rdb,
+                    allow_ledger_writes=False,
+                )
+                self.assertEqual(proxy_hits, [], "run_local_llm_chat leaked request to http_proxy!")
+                self.assertEqual(len(res["tool_trace"]), 1)
+                self.assertIn("blocked", res["tool_trace"][0]["result"].get("error", "").lower())
+                self.assertEqual(verify_chain(ldb)["entries_verified"], 0)
+            finally:
+                if old_proxy is None:
+                    os.environ.pop("http_proxy", None)
+                else:
+                    os.environ["http_proxy"] = old_proxy
+                trap_srv.shutdown()
+                trap_srv.server_close()
+                llm_srv.shutdown()
+                llm_srv.server_close()
+                t1.join(timeout=2)
+                t2.join(timeout=2)
+
+
 if __name__ == "__main__":
     unittest.main()

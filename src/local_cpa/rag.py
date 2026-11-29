@@ -8,6 +8,7 @@ LocalCPA Local Hybrid Accounting Standards RAG Engine.
 from __future__ import annotations
 
 import hashlib
+import html
 import math
 import os
 import re
@@ -328,7 +329,8 @@ def read_file_pages(path: Path) -> List[Tuple[int, str]]:
         raw = path.read_text(encoding="utf-8", errors="replace")
         raw = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", raw, flags=re.S | re.I)
         raw = re.sub(r"</(p|div|tr|li|h[1-6]|br)\s*>", "\n", raw, flags=re.I)
-        txt = re.sub(r"<[^>]+>", " ", raw)
+        txt = html.unescape(re.sub(r"<[^>]+>", " ", raw))
+        txt = txt.replace("\u00a0", " ")
         txt = re.sub(r"[ \t]+", " ", txt)
         txt = re.sub(r"\n{3,}", "\n\n", txt).strip()
         return [(1, txt)] if txt else []

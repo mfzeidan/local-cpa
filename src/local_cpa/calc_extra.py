@@ -15,7 +15,7 @@ import math
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Any, Dict, List, Optional
 
-from .calc import D, check_journal_entry, fmt_money, parse_rate, r2, to_bool
+from .calc import D, check_journal_entry, fmt_money, parse_rate, r2, strict_int, to_bool
 
 # ---------------- 2025 & 2026 Verified Statutory Tables ----------------
 
@@ -98,7 +98,7 @@ def calc_schedule_se(
     IRS Schedule SE (Self-Employment Tax) + Form 8959 (0.9% Additional Medicare Tax).
     Per IRC § 164(f), the 50% above-the-line SE deduction applies to OASDI + regular 2.9% Medicare only (NOT 0.9% Additional Medicare).
     """
-    year = int(year)
+    year = strict_int(year, "year")
     st = status.lower().strip()
     if year not in SS_WAGE_BASE or st not in ADDL_MEDICARE_THRESHOLD:
         raise ValueError(f"Unsupported year={year} / status={status}")
@@ -164,7 +164,7 @@ def calc_cap_gains(
     IRS Qualified Dividends & Capital Gain Tax Worksheet (0%/15%/20% stacking on top of ordinary taxable income)
     plus Form 8960 3.8% Net Investment Income Tax (NIIT) when `magi` is supplied.
     """
-    year = int(year)
+    year = strict_int(year, "year")
     st = status.lower().strip()
     if year not in LTCG_THRESHOLDS or st not in LTCG_THRESHOLDS[year]:
         raise ValueError(f"Unsupported year={year} / status={status}")
@@ -228,7 +228,7 @@ def calc_qbi_199a(
     IRC § 199A Qualified Business Income (QBI) Deduction (2025 Rev. Proc. 2024-40 & 2026 Rev. Proc. 2025-32 / OBBBA).
     Handles below-threshold, partial phase-in (both non-SSTB and SSTB), above-ceiling, and 20% taxable income cap.
     """
-    year = int(year)
+    year = strict_int(year, "year")
     st = status.lower().strip()
     if year not in QBI_THRESHOLDS or st not in QBI_THRESHOLDS[year]:
         raise ValueError(f"Unsupported year={year} / status={status}")
@@ -313,7 +313,7 @@ def calc_audit_sample(
     bv = r2(D(book_value))
     tm = r2(D(tolerable_misstatement))
     em = r2(D(expected_misstatement))
-    conf = int(confidence_level)
+    conf = strict_int(confidence_level, "confidence_level")
     if bv <= 0 or tm <= 0:
         raise ValueError("book_value and tolerable_misstatement must be > 0")
     if conf not in MUS_RELIABILITY_FACTORS:
@@ -492,7 +492,7 @@ def calc_payroll_je(
     Gross-to-Net Employee Payroll & Employer Payroll Tax Accrual Calculator (FICA, FUTA 0.6% up to $7,000, SUTA).
     Emits two balanced journal entries: employee payroll JE and employer payroll tax expense JE.
     """
-    year = int(year)
+    year = strict_int(year, "year")
     if year not in SS_WAGE_BASE:
         raise ValueError(f"Unsupported year={year}")
     gross = r2(D(gross_wages))

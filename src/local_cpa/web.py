@@ -655,7 +655,7 @@ def create_server(
         def _check_token(self) -> bool:
             srv: LocalCPAServer = self.server  # type: ignore[assignment]
             got = (self.headers.get("X-LocalCPA-Token") or "").strip()
-            if not hmac.compare_digest(got, srv.session_token):
+            if not hmac.compare_digest(got.encode("utf-8", errors="surrogateescape"), srv.session_token.encode("utf-8")):
                 self._send_json({"error": "Forbidden: missing or invalid X-LocalCPA-Token"}, HTTPStatus.FORBIDDEN)
                 return False
             return True

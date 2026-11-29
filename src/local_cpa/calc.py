@@ -41,17 +41,35 @@ def to_bool(val: Any) -> bool:
     raise ValueError(f"Invalid boolean value: {val!r}. Pass true/false.")
 
 
+def strict_int(val: Any, name: str = "value") -> int:
+    """Parse an exact integer, rejecting booleans and fractional floats like 5.9."""
+    if isinstance(val, bool):
+        raise ValueError(f"{name} must be an integer, not bool")
+    if isinstance(val, int):
+        return val
+    d = D(val)
+    if d != d.to_integral_value():
+        raise ValueError(f"{name} must be a whole integer, got {val!r}")
+    return int(d)
+
+
 def parse_rate(val: Any, name: str = "rate", max_rate: Decimal = Decimal("1")) -> Decimal:
     """
     Parse an unambiguous rate or ratio:
       - Decimal fraction in [0, max_rate], e.g. 0.06 for 6%, 0.01 for 1%, 1.0 for 100%
       - Explicit percent string ending with '%', e.g. '6%' -> 0.06, '1%' -> 0.01, '25%' -> 0.25
-    Rejects bare numbers > max_rate so `1` (100%) vs `1` (1%) is NEVER silently guessed.
+    Rejects bare numbers > max_rate and rejects commas inside percent strings (e.g. '1,5%').
     """
     if isinstance(val, bool):
         raise ValueError(f"{name} must be a decimal fraction or percent string, not bool")
-    if isinstance(val, str) and val.strip().endswith("%"):
-        raw = Decimal(val.strip()[:-1].replace(",", "").strip()) / Decimal("100")
+    if isinstance(val, str):
+        s = val.strip()
+        if "," in s:
+            raise ValueError(f"Commas are not allowed in {name}={val!r}. Use '.' for decimals (e.g. '1.5%' or 0.015).")
+        if s.endswith("%"):
+            raw = Decimal(s[:-1].strip()) / Decimal("100")
+        else:
+            raw = Decimal(s)
     else:
         raw = D(val)
     if raw < Decimal("0") or raw > max_rate:
@@ -160,21 +178,38 @@ _UNARY_OPS = {
 def eval_decimal_expr(expr: str) -> Dict[str, Any]:
     """
     Evaluate a pure mathematical expression using exact Decimal arithmetic (safe AST walker).
-    Only strips thousands-separator commas inside `$`-prefixed monetary literals (e.g. `$50,000`)
-    so function argument lists like `max(1,200)` or `min(100,200,300)` are NEVER corrupted.
+    Only strips valid thousands-separator commas inside `$`-prefixed monetary literals (e.g. `$50,000`).
+    Rejects ambiguous multi-zero tokens like `50,000` (without `$`) and malformed `$1,2000`.
     """
+    s = expr.strip()
+    # Reject malformed $ amounts with wrong comma grouping (e.g. $1,2000), without consuming arg-separator commas
+    for m in re.finditer(r"\$(\d(?:,?\d)*(?:\.\d+)?)", s):
+        num_part = m.group(1)
+        if "," in num_part and not re.fullmatch(r"\d{1,3}(?:,\d{3})+(?:\.\d+)?", num_part):
+            raise ValueError(f"Malformed monetary literal '${num_part}'. Use standard thousands grouping like '$12,000'.")
     clean = re.sub(
-        r"\$(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)",
+        r"\$(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)(?!(?:,\d|\d))",
         lambda m: m.group(1).replace(",", ""),
-        expr.strip(),
+        s,
     )
+    # Reject bare multi-zero tokens like `000` from unprefixed `50,000` inside function calls
+    if re.search(r"(?<![.\d])0{2,}(?![.\d])", clean):
+        raise ValueError(
+            f"Ambiguous thousands comma without '$' in {expr!r}. Write '$50,000' or '50000', not '50,000'."
+        )
+
+    def _due_flag(due: Any) -> bool:
+        d = D(due)
+        if d not in (Decimal("0"), Decimal("1")):
+            raise ValueError(f"due flag must be 0 or 1, got {due!r}")
+        return d == Decimal("1")
 
     funcs = {
-        "pv_annuity": lambda pmt, r, n, due=0: pv_annuity(D(pmt), D(r), int(n), bool(due)),
-        "pv_factor": lambda r, n, due=0: pv_factor(D(r), int(n), bool(due)),
-        "pv_lump": lambda fv, r, n: pv_lump(D(fv), D(r), int(n)),
-        "fv_lump": lambda pv, r, n: fv_lump(D(pv), D(r), int(n)),
-        "pmt_amort": lambda pv, r, n: pmt_amort(D(pv), D(r), int(n)),
+        "pv_annuity": lambda pmt, r, n, due=0: pv_annuity(D(pmt), D(r), strict_int(n, "n"), _due_flag(due)),
+        "pv_factor": lambda r, n, due=0: pv_factor(D(r), strict_int(n, "n"), _due_flag(due)),
+        "pv_lump": lambda fv, r, n: pv_lump(D(fv), D(r), strict_int(n, "n")),
+        "fv_lump": lambda pv, r, n: fv_lump(D(pv), D(r), strict_int(n, "n")),
+        "pmt_amort": lambda pv, r, n: pmt_amort(D(pv), D(r), strict_int(n, "n")),
         "round2": lambda x: r2(D(x)),
         "abs": lambda x: abs(D(x)),
         "min": lambda *xs: min(D(x) for x in xs),
@@ -254,7 +289,7 @@ def calc_lease(
     std: str = "ASC 842",
     schedule: Any = False,
 ) -> Dict[str, Any]:
-    years = int(years)
+    years = strict_int(years, "years")
     if years <= 0:
         raise ValueError("years must be > 0")
     is_due = to_bool(due)
@@ -324,7 +359,7 @@ def calc_sbita(
     impl: Any = 0,
     training: Any = 0,
 ) -> Dict[str, Any]:
-    years = int(years)
+    years = strict_int(years, "years")
     if years <= 0:
         raise ValueError("years must be > 0")
     p = D(pmt)
@@ -367,7 +402,9 @@ def calc_bond(
     period: int = 1,
     issue_price: Optional[Any] = None,
 ) -> Dict[str, Any]:
-    years, freq, period = int(years), int(freq), int(period)
+    years = strict_int(years, "years")
+    freq = strict_int(freq, "freq")
+    period = strict_int(period, "period")
     if years <= 0 or freq <= 0:
         raise ValueError("years and freq must be > 0")
     n = years * freq
@@ -434,7 +471,9 @@ def calc_bond(
 
 def calc_macrs(cost: Any, recovery_years: int, year: int, convention: str = "HY", quarter: int = 1) -> Dict[str, Any]:
     c = D(cost)
-    recovery_years, year, quarter = int(recovery_years), int(year), int(quarter)
+    recovery_years = strict_int(recovery_years, "recovery_years")
+    year = strict_int(year, "year")
+    quarter = strict_int(quarter, "quarter")
     conv = convention.upper()
     if conv == "HY":
         if recovery_years not in MACRS_HY:
@@ -684,7 +723,7 @@ def calc_tax1040(
     """
     if taxable_income is None and agi is None:
         raise ValueError("Provide either 'taxable_income' or 'agi'.")
-    year = int(year)
+    year = strict_int(year, "year")
     st = status.lower().strip()
     if year not in ORD_BRACKETS or st not in ORD_BRACKETS[year]:
         raise ValueError(f"Unsupported year={year} / status={status}")
@@ -740,7 +779,8 @@ def calc_tax1040(
         "table_vintage": "IRS Rev. Proc. 2024-40 / 2025-32 & OBBBA 2025-2026 statutory tables",
         "scope_limitations": (
             "Computes federal ordinary-income bracket tax, standard vs. itemized deduction, and SALT cap only. "
-            "Excludes preferential LTCG/qualified dividend rates, AMT, NIIT (3.8%), Additional Medicare (0.9%), "
+            "Excludes the 2026 OBBBA 35%-bracket itemized-deduction benefit cap for 37%-bracket filers (IRC § 68), "
+            "preferential LTCG/qualified dividend rates, AMT, NIIT (3.8%), Additional Medicare (0.9%), "
             "Schedule SE self-employment tax, tax credits (CTC/EITC), and state/local taxes."
         ),
         "taxable_income": float(ti),
@@ -986,7 +1026,8 @@ def calc_depreciation(
 ) -> Dict[str, Any]:
     c = r2(D(cost))
     s = r2(D(salvage))
-    useful_life, year = int(useful_life), int(year)
+    useful_life = strict_int(useful_life, "useful_life")
+    year = strict_int(year, "year")
     dep_base = r2(c - s)
     if dep_base < 0:
         raise ValueError("Salvage value cannot exceed cost")

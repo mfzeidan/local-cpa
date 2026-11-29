@@ -1,13 +1,18 @@
 """
-LocalCPA Tamper-Evident Append-Only SQLite Double-Entry Ledger.
+LocalCPA Tamper-Evident Append-Only SQLite Double-Entry Ledger (Schema v2).
 - Exact integer-cent arithmetic (zero floating-point drift)
-- Concurrency-safe writes (`BEGIN IMMEDIATE` + `busy_timeout=10000` + `UNIQUE(prev_hash)`) — zero hash-chain forks
-- `PRAGMA recursive_triggers = ON` + `BEFORE UPDATE`/`BEFORE DELETE` triggers on journal_entries, journal_lines, accounts, and funds (blocks plain UPDATE/DELETE AND `INSERT OR REPLACE`)
-- SHA-256 hash chain (or keyed HMAC-SHA256 when `LOCAL_CPA_HMAC_KEY` is set) covering entry_date, fund_code, description, reference, reverses_entry_id, created_at, and all lines
-- Strict ISO-8601 date validation (`YYYY-MM-DD`) and optional period filters (`start_date`, `end_date`)
-- Atomic GASB budgetary/encumbrance lifecycle (cannot liquidate unencumbered POs; single atomic transaction)
-- Single-use reversals (partial unique index prevents double-reversing an entry)
-- Strictly read-only SQLite connections (`mode=ro`) for queries/verifications (never modifies unrelated DBs)
+- Concurrency-safe writes (`BEGIN IMMEDIATE` + `busy_timeout=10000` + `UNIQUE(prev_hash)`)
+- Schema version & HMAC key binding (`ledger_meta`):
+    * Preserves read/verify compatibility with legacy v1 ledgers (refuses mixed v1/v2 writes)
+    * Binds `chain_mode` (`sha256` vs `hmac-sha256`) and `key_fingerprint` so keyed/unkeyed writes can never be mixed
+- `PRAGMA recursive_triggers = ON` + `BEFORE UPDATE`/`BEFORE DELETE` triggers on journal_entries, journal_lines,
+  used accounts, used funds, and locked ledger_meta (on LocalCPA connections)
+- v2 hash covers prev_hash, entry_date, fund metadata (fund_type, basis), description, reference, reverses_entry_id,
+  created_at, and every line + its account metadata (acct_type, normal_side, gasb34_class)
+- Strict ISO-8601 `YYYY-MM-DD` date validation (rejects ISO week dates like `2026-W01-1` and invalid dates)
+- Atomic GASB budgetary/encumbrance lifecycle (tracks reversals on cancelled POs; rejects over-liquidation)
+- Single-use reversals (prevents double-reversing an entry or reversing a reversal)
+- Strictly read-only SQLite connections (`mode=ro`) for queries/verifications; `0o600` permissions on new ledgers
 - Formula-safe CSV, Git-diffable Beancount, and Markdown Trial Balance workpaper exports
 """
 from __future__ import annotations
@@ -27,6 +32,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from . import get_default_ledger_path
+
+SCHEMA_VERSION = "2"
 
 ACCOUNT_TYPES = {
     "ASSET": "DR",
@@ -49,6 +56,11 @@ SCHEMA_SQL = """
 PRAGMA foreign_keys = ON;
 PRAGMA recursive_triggers = ON;
 PRAGMA journal_mode = WAL;
+
+CREATE TABLE IF NOT EXISTS ledger_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS funds (
     code TEXT PRIMARY KEY,
@@ -76,6 +88,9 @@ CREATE TABLE IF NOT EXISTS journal_entries (
     entry_hash TEXT NOT NULL UNIQUE,
     created_at TEXT NOT NULL
 );
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_je_prev_hash
+ON journal_entries(prev_hash);
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_unique_reversal
 ON journal_entries(reverses_entry_id)
@@ -141,6 +156,20 @@ BEFORE DELETE ON funds
 WHEN EXISTS (SELECT 1 FROM journal_entries WHERE fund_code = OLD.code)
 BEGIN
     SELECT RAISE(ABORT, 'NoCRUD violation: cannot delete a fund that already has posted journal entries.');
+END;
+
+CREATE TRIGGER IF NOT EXISTS prevent_meta_update_nonempty
+BEFORE UPDATE ON ledger_meta
+WHEN EXISTS (SELECT 1 FROM journal_entries)
+BEGIN
+    SELECT RAISE(ABORT, 'NoCRUD violation: cannot modify ledger_meta once entries have been posted.');
+END;
+
+CREATE TRIGGER IF NOT EXISTS prevent_meta_delete_nonempty
+BEFORE DELETE ON ledger_meta
+WHEN EXISTS (SELECT 1 FROM journal_entries)
+BEGIN
+    SELECT RAISE(ABORT, 'NoCRUD violation: cannot delete ledger_meta once entries have been posted.');
 END;
 """
 
@@ -215,9 +244,11 @@ GASB_ACCOUNTS = [
 
 
 def validate_iso_date(val: str, field: str = "entry_date") -> str:
-    if not isinstance(val, str) or len(val.strip()) != 10:
+    if not isinstance(val, str):
         raise ValueError(f"Invalid {field}: {val!r}. Expected strict YYYY-MM-DD format.")
     s = val.strip()
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
+        raise ValueError(f"Invalid {field}: {val!r}. Expected strict YYYY-MM-DD format (no week/ordinal dates).")
     try:
         datetime.date.fromisoformat(s)
     except ValueError as exc:
@@ -240,6 +271,39 @@ def from_cents(cents: int) -> float:
     return float(Decimal(cents) / Decimal("100"))
 
 
+def _active_hmac_key(hmac_key: Optional[str] = None) -> Optional[str]:
+    val = hmac_key if hmac_key is not None else os.environ.get("LOCAL_CPA_HMAC_KEY")
+    return val if val else None
+
+
+def _key_fingerprint(key: str) -> str:
+    return hmac.new(key.encode("utf-8"), b"local-cpa-key-fingerprint-v2", hashlib.sha256).hexdigest()
+
+
+def _compute_entry_hash_v1(
+    prev_hash: str,
+    entry_date: str,
+    fund_code: str,
+    desc: str,
+    ref: str,
+    lines: List[dict],
+) -> str:
+    canonical = json.dumps(
+        {
+            "prev": prev_hash,
+            "date": entry_date,
+            "fund": fund_code,
+            "desc": desc,
+            "ref": ref,
+            "lines": sorted(
+                [(l["account_code"], l["debit_cents"], l["credit_cents"], l.get("memo", "")) for l in lines]
+            ),
+        },
+        sort_keys=True,
+    ).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
 def compute_entry_hash(
     prev_hash: str,
     entry_date: str,
@@ -249,39 +313,132 @@ def compute_entry_hash(
     reverses_entry_id: Optional[int],
     created_at: str,
     lines: List[dict],
+    fund_meta: Optional[tuple[str, str]] = None,
     hmac_key: Optional[str] = None,
 ) -> str:
     canonical = json.dumps(
         {
+            "v": 2,
             "prev": prev_hash,
             "date": entry_date,
             "fund": fund_code,
+            "fund_meta": list(fund_meta) if fund_meta else None,
             "desc": desc,
             "ref": ref,
             "reverses_entry_id": reverses_entry_id,
             "created_at": created_at,
             "lines": sorted(
-                [(l["account_code"], l["debit_cents"], l["credit_cents"], l.get("memo", "")) for l in lines]
+                [
+                    (
+                        l["account_code"],
+                        l["debit_cents"],
+                        l["credit_cents"],
+                        l.get("memo", ""),
+                        l.get("acct_type", ""),
+                        l.get("normal_side", ""),
+                        l.get("gasb34_class", ""),
+                    )
+                    for l in lines
+                ]
             ),
         },
         sort_keys=True,
     ).encode("utf-8")
-    key = hmac_key if hmac_key is not None else os.environ.get("LOCAL_CPA_HMAC_KEY")
+    key = _active_hmac_key(hmac_key)
     if key:
         return hmac.new(key.encode("utf-8"), canonical, hashlib.sha256).hexdigest()
     return hashlib.sha256(canonical).hexdigest()
 
 
-def open_ledger(db_path: Optional[Path] = None) -> sqlite3.Connection:
-    """Open a writable LocalCPA ledger connection with foreign keys, recursive triggers, and busy timeout."""
+def _safe_rollback(con: sqlite3.Connection, in_tx: bool) -> None:
+    if in_tx and con.in_transaction:
+        try:
+            con.execute("ROLLBACK")
+        except sqlite3.OperationalError:
+            pass
+
+
+def _read_meta(con: sqlite3.Connection) -> Dict[str, str]:
+    tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+    if "ledger_meta" not in tables:
+        return {}
+    return {r[0]: r[1] for r in con.execute("SELECT key, value FROM ledger_meta").fetchall()}
+
+
+def _bind_or_verify_meta_for_write(con: sqlite3.Connection, hmac_key: Optional[str] = None) -> None:
+    """
+    Inside an active BEGIN IMMEDIATE transaction:
+      - Refuse mixing v2 writes into a non-empty legacy v1 ledger (N1).
+      - Bind `chain_mode` + `key_fingerprint` when empty, or strictly verify current key matches (N2).
+    """
+    meta = _read_meta(con)
+    has_entries = con.execute("SELECT 1 FROM journal_entries LIMIT 1").fetchone() is not None
+    ver = meta.get("schema_version")
+
+    if has_entries and ver != SCHEMA_VERSION:
+        raise ValueError(
+            "Legacy v1 ledger detected (missing schema_version=2 metadata). "
+            "Refusing to append v2 entries into a v1 hash chain; export and re-initialize a v2 ledger."
+        )
+
+    key = _active_hmac_key(hmac_key)
+    cur_mode = "hmac-sha256" if key else "sha256"
+    cur_fp = _key_fingerprint(key) if key else ""
+
+    if not has_entries:
+        # Safe to initialize/update metadata before first posted entry
+        con.execute("INSERT OR REPLACE INTO ledger_meta(key, value) VALUES ('schema_version', ?)", (SCHEMA_VERSION,))
+        if "chain_mode" not in meta:
+            con.execute("INSERT OR REPLACE INTO ledger_meta(key, value) VALUES ('chain_mode', ?)", (cur_mode,))
+            con.execute("INSERT OR REPLACE INTO ledger_meta(key, value) VALUES ('key_fingerprint', ?)", (cur_fp,))
+            return
+        # If initialized explicitly with a mode, enforce it even on entry #1!
+        meta = _read_meta(con)
+
+    bound_mode = meta.get("chain_mode", "sha256")
+    bound_fp = meta.get("key_fingerprint", "")
+    if bound_mode == "hmac-sha256":
+        if not key or not hmac.compare_digest(cur_fp.encode("ascii"), bound_fp.encode("ascii")):
+            raise ValueError(
+                "Ledger is bound to a keyed HMAC-SHA256 chain; matching LOCAL_CPA_HMAC_KEY is required to post."
+            )
+    else:
+        if key:
+            raise ValueError(
+                "Ledger is bound to unkeyed sha256; unset LOCAL_CPA_HMAC_KEY to avoid breaking the hash chain."
+            )
+
+
+def open_ledger(db_path: Optional[Path] = None, timeout_s: float = 15.0) -> sqlite3.Connection:
+    """Open a writable LocalCPA ledger connection with recursive triggers, foreign keys, 0o600 perms, and RAG collision guard."""
     path = Path(db_path) if db_path else get_default_ledger_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    con = sqlite3.connect(path, timeout=15.0, isolation_level=None)
+    is_new = not path.exists()
+
+    con = sqlite3.connect(path, timeout=timeout_s, isolation_level=None)
     con.row_factory = sqlite3.Row
-    con.execute("PRAGMA busy_timeout = 10000")
+    con.execute(f"PRAGMA busy_timeout = {int(timeout_s * 1000)}")
     con.execute("PRAGMA foreign_keys = ON")
     con.execute("PRAGMA recursive_triggers = ON")
+
+    existing_tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+    # Refuse writing ledger tables into a RAG index database (Finding #9)
+    if {"documents", "chunks"}.issubset(existing_tables) and "journal_entries" not in existing_tables:
+        con.close()
+        raise ValueError(f"Refusing to write ledger tables into RAG index database '{path.name}'.")
+
+    # Preserve non-empty legacy v1 ledgers untouched until inspected (N1)
+    if "journal_entries" in existing_tables and "ledger_meta" not in existing_tables:
+        has_rows = con.execute("SELECT 1 FROM journal_entries LIMIT 1").fetchone() is not None
+        if has_rows:
+            return con
+
     con.executescript(SCHEMA_SQL)
+    if is_new:
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
     return con
 
 
@@ -345,12 +502,46 @@ def _insert_entry_tx(
     dr_sum: int,
     reference: str = "",
     reverses_entry_id: Optional[int] = None,
+    hmac_key: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Insert one entry inside an already-acquired BEGIN IMMEDIATE transaction."""
+    """Insert one entry inside an already-acquired BEGIN IMMEDIATE transaction, binding master-data metadata."""
+    _bind_or_verify_meta_for_write(con, hmac_key=hmac_key)
+
+    frow = con.execute("SELECT fund_type, basis FROM funds WHERE code = ?", (fund_code,)).fetchone()
+    if not frow:
+        raise sqlite3.IntegrityError(f"Unknown fund_code: {fund_code}")
+    fund_meta = (frow["fund_type"], frow["basis"])
+
+    enriched_lines: List[Dict[str, Any]] = []
+    for nl in norm_lines:
+        arow = con.execute(
+            "SELECT acct_type, normal_side, gasb34_class FROM accounts WHERE code = ?",
+            (nl["account_code"],),
+        ).fetchone()
+        if not arow:
+            raise sqlite3.IntegrityError(f"Unknown account_code: {nl['account_code']}")
+        enriched_lines.append({
+            **nl,
+            "acct_type": arow["acct_type"],
+            "normal_side": arow["normal_side"],
+            "gasb34_class": arow["gasb34_class"],
+        })
+
     row = con.execute("SELECT entry_hash FROM journal_entries ORDER BY id DESC LIMIT 1").fetchone()
     prev_hash = row["entry_hash"] if row else "GENESIS"
     created_at = _utc_now_iso()
-    ehash = compute_entry_hash(prev_hash, entry_date, fund_code, description, reference, reverses_entry_id, created_at, norm_lines)
+    ehash = compute_entry_hash(
+        prev_hash,
+        entry_date,
+        fund_code,
+        description,
+        reference,
+        reverses_entry_id,
+        created_at,
+        enriched_lines,
+        fund_meta=fund_meta,
+        hmac_key=hmac_key,
+    )
     cur = con.execute(
         """
         INSERT INTO journal_entries(entry_date, fund_code, description, reference, reverses_entry_id, prev_hash, entry_hash, created_at)
@@ -359,7 +550,7 @@ def _insert_entry_tx(
         (entry_date, fund_code, description, reference, reverses_entry_id, prev_hash, ehash, created_at),
     )
     entry_id = cur.lastrowid
-    for nl in norm_lines:
+    for nl in enriched_lines:
         con.execute(
             """
             INSERT INTO journal_lines(entry_id, account_code, debit_cents, credit_cents, memo)
@@ -373,7 +564,7 @@ def _insert_entry_tx(
         "entry_date": entry_date,
         "total": from_cents(dr_sum),
         "entry_hash": ehash[:16],
-        "lines": len(norm_lines),
+        "lines": len(enriched_lines),
     }
 
 
@@ -383,8 +574,11 @@ def init_ledger(db_path: Optional[Path] = None, template: str = "gasb-municipal"
     is_gasb = template.lower().startswith("gasb")
     funds = GASB_FUNDS if is_gasb else COMMERCIAL_FUNDS
     accts = GASB_ACCOUNTS if is_gasb else COMMERCIAL_ACCOUNTS
+    in_tx = False
     try:
         con.execute("BEGIN IMMEDIATE")
+        in_tx = True
+        _bind_or_verify_meta_for_write(con)
         for code, name, ftype, basis in funds:
             con.execute(
                 "INSERT OR IGNORE INTO funds(code, name, fund_type, basis) VALUES (?, ?, ?, ?)",
@@ -396,11 +590,20 @@ def init_ledger(db_path: Optional[Path] = None, template: str = "gasb-municipal"
                 (code, name, atype, ACCOUNT_TYPES[atype], gclass),
             )
         con.execute("COMMIT")
+        in_tx = False
         n_funds = con.execute("SELECT COUNT(*) FROM funds").fetchone()[0]
         n_accts = con.execute("SELECT COUNT(*) FROM accounts").fetchone()[0]
-        return {"db": str(path), "template": template, "funds": n_funds, "accounts": n_accts}
+        meta = _read_meta(con)
+        return {
+            "db": str(path),
+            "template": template,
+            "funds": n_funds,
+            "accounts": n_accts,
+            "schema_version": meta.get("schema_version", SCHEMA_VERSION),
+            "chain_mode": meta.get("chain_mode", "sha256"),
+        }
     except Exception:
-        con.execute("ROLLBACK")
+        _safe_rollback(con, in_tx)
         raise
     finally:
         con.close()
@@ -417,16 +620,19 @@ def add_account(
     if at not in ACCOUNT_TYPES:
         raise ValueError(f"Unsupported acct_type '{acct_type}'. Choose from: {sorted(ACCOUNT_TYPES)}")
     con = open_ledger(db_path)
+    in_tx = False
     try:
         con.execute("BEGIN IMMEDIATE")
+        in_tx = True
         con.execute(
             "INSERT OR IGNORE INTO accounts(code, name, acct_type, normal_side, gasb34_class) VALUES (?, ?, ?, ?, ?)",
             (code, name, at, ACCOUNT_TYPES[at], gasb34_class),
         )
         con.execute("COMMIT")
+        in_tx = False
         return {"account_code": code, "name": name, "acct_type": at, "normal_side": ACCOUNT_TYPES[at]}
     except Exception:
-        con.execute("ROLLBACK")
+        _safe_rollback(con, in_tx)
         raise
     finally:
         con.close()
@@ -440,17 +646,21 @@ def post_entry(
     lines: List[Dict[str, Any]],
     reference: str = "",
     reverses_entry_id: Optional[int] = None,
+    timeout_s: float = 15.0,
 ) -> Dict[str, Any]:
     edate = validate_iso_date(entry_date, "entry_date")
     norm_lines, dr_sum = _normalize_lines(lines)
-    con = open_ledger(db_path)
+    con = open_ledger(db_path, timeout_s=timeout_s)
+    in_tx = False
     try:
         con.execute("BEGIN IMMEDIATE")
+        in_tx = True
         res = _insert_entry_tx(con, edate, fund_code, description, norm_lines, dr_sum, reference, reverses_entry_id)
         con.execute("COMMIT")
+        in_tx = False
         return res
     except Exception:
-        con.execute("ROLLBACK")
+        _safe_rollback(con, in_tx)
         raise
     finally:
         con.close()
@@ -459,11 +669,18 @@ def post_entry(
 def reverse_entry(db_path: Optional[Path], entry_id: int, reversal_date: str, reason: str = "Reversing entry") -> Dict[str, Any]:
     rdate = validate_iso_date(reversal_date, "reversal_date")
     con = open_ledger(db_path)
+    in_tx = False
     try:
         con.execute("BEGIN IMMEDIATE")
+        in_tx = True
         je = con.execute("SELECT * FROM journal_entries WHERE id = ?", (entry_id,)).fetchone()
         if not je:
             raise ValueError(f"Entry #{entry_id} not found")
+        if je["reverses_entry_id"] is not None:
+            raise ValueError(
+                f"Entry #{entry_id} is itself a reversal (of #{je['reverses_entry_id']}). "
+                "Cannot reverse a reversing entry; post a new correcting entry instead."
+            )
         already = con.execute("SELECT id FROM journal_entries WHERE reverses_entry_id = ?", (entry_id,)).fetchone()
         if already:
             raise ValueError(f"Entry #{entry_id} has already been reversed by entry #{already['id']}.")
@@ -492,9 +709,10 @@ def reverse_entry(db_path: Optional[Path], entry_id: int, reversal_date: str, re
             reverses_entry_id=entry_id,
         )
         con.execute("COMMIT")
+        in_tx = False
         return res
     except Exception:
-        con.execute("ROLLBACK")
+        _safe_rollback(con, in_tx)
         raise
     finally:
         con.close()
@@ -564,7 +782,7 @@ def liquidate_encumbrance(
 ) -> Dict[str, Any]:
     """
     Atomically liquidate a GASB PO encumbrance and post the actual expenditure inside ONE transaction.
-    Rejects liquidating a PO that was never encumbered or exceeding its remaining encumbered balance.
+    Accounts for reversed/cancelled encumbrances and rejects unencumbered or over-liquidated POs.
     """
     edate = validate_iso_date(entry_date, "entry_date")
     po = po_number.strip()
@@ -583,18 +801,26 @@ def liquidate_encumbrance(
     ])
 
     con = open_ledger(db_path)
+    in_tx = False
     try:
         con.execute("BEGIN IMMEDIATE")
-        # Check remaining open encumbrance balance for this exact fund + PO
+        in_tx = True
         row = con.execute(
             """
             SELECT COALESCE(SUM(jl.debit_cents - jl.credit_cents), 0) AS open_cents
             FROM journal_lines jl
             JOIN journal_entries je ON je.id = jl.entry_id
             WHERE je.fund_code = ? AND jl.account_code = '6110'
-              AND (je.reference = ? OR je.reference = ?)
+              AND (
+                je.reference = ?
+                OR je.reference = ?
+                OR je.reverses_entry_id IN (
+                    SELECT id FROM journal_entries
+                    WHERE fund_code = ? AND (reference = ? OR reference = ?)
+                )
+              )
             """,
-            (fund_code, po, f"LIQ-{po}"),
+            (fund_code, po, f"LIQ-{po}", fund_code, po, f"LIQ-{po}"),
         ).fetchone()
         open_cents = int(row["open_cents"])
         if open_cents <= 0:
@@ -611,6 +837,7 @@ def liquidate_encumbrance(
             con, edate, fund_code, f"Record Expenditure PO {po}: {description}", exp_norm, exp_sum, reference=f"INV-{po}"
         )
         con.execute("COMMIT")
+        in_tx = False
         return {
             "po_number": po,
             "encumbered_liquidated": from_cents(enc_cents),
@@ -620,7 +847,7 @@ def liquidate_encumbrance(
             "expenditure_entry": exp_entry,
         }
     except Exception:
-        con.execute("ROLLBACK")
+        _safe_rollback(con, in_tx)
         raise
     finally:
         con.close()
@@ -633,23 +860,25 @@ def budget_vs_actual(
     end_date: Optional[str] = None,
 ) -> Dict[str, Any]:
     con = open_ledger_ro(db_path)
-    sql = """
-        SELECT a.code, a.acct_type, SUM(jl.debit_cents) AS dr, SUM(jl.credit_cents) AS cr
-        FROM journal_lines jl
-        JOIN journal_entries je ON je.id = jl.entry_id
-        JOIN accounts a ON a.code = jl.account_code
-        WHERE je.fund_code = ?
-    """
-    params: list = [fund_code]
-    if start_date:
-        sql += " AND je.entry_date >= ?"
-        params.append(validate_iso_date(start_date, "start_date"))
-    if end_date:
-        sql += " AND je.entry_date <= ?"
-        params.append(validate_iso_date(end_date, "end_date"))
-    sql += " GROUP BY a.code, a.acct_type"
-    rows = con.execute(sql, params).fetchall()
-    con.close()
+    try:
+        sql = """
+            SELECT a.code, a.acct_type, SUM(jl.debit_cents) AS dr, SUM(jl.credit_cents) AS cr
+            FROM journal_lines jl
+            JOIN journal_entries je ON je.id = jl.entry_id
+            JOIN accounts a ON a.code = jl.account_code
+            WHERE je.fund_code = ?
+        """
+        params: list = [fund_code]
+        if start_date:
+            sql += " AND je.entry_date >= ?"
+            params.append(validate_iso_date(start_date, "start_date"))
+        if end_date:
+            sql += " AND je.entry_date <= ?"
+            params.append(validate_iso_date(end_date, "end_date"))
+        sql += " GROUP BY a.code, a.acct_type"
+        rows = con.execute(sql, params).fetchall()
+    finally:
+        con.close()
 
     est_rev = approp = encumb = act_rev = act_exp = 0
     for r in rows:
@@ -692,26 +921,28 @@ def trial_balance(
     include_budgetary: bool = False,
 ) -> Dict[str, Any]:
     con = open_ledger_ro(db_path)
-    sql = """
-        SELECT a.code, a.name, a.acct_type, a.normal_side,
-               SUM(jl.debit_cents) AS dr_cents, SUM(jl.credit_cents) AS cr_cents
-        FROM journal_lines jl
-        JOIN journal_entries je ON je.id = jl.entry_id
-        JOIN accounts a ON a.code = jl.account_code
-        WHERE 1=1
-    """
-    params: list = []
-    if fund_code:
-        sql += " AND je.fund_code = ?"
-        params.append(fund_code)
-    if as_of:
-        sql += " AND je.entry_date <= ?"
-        params.append(validate_iso_date(as_of, "as_of"))
-    if not include_budgetary:
-        sql += " AND a.acct_type NOT IN ('BUDGET_DR', 'BUDGET_CR')"
-    sql += " GROUP BY a.code, a.name, a.acct_type, a.normal_side ORDER BY a.code"
-    rows = con.execute(sql, params).fetchall()
-    con.close()
+    try:
+        sql = """
+            SELECT a.code, a.name, a.acct_type, a.normal_side,
+                   SUM(jl.debit_cents) AS dr_cents, SUM(jl.credit_cents) AS cr_cents
+            FROM journal_lines jl
+            JOIN journal_entries je ON je.id = jl.entry_id
+            JOIN accounts a ON a.code = jl.account_code
+            WHERE 1=1
+        """
+        params: list = []
+        if fund_code:
+            sql += " AND je.fund_code = ?"
+            params.append(fund_code)
+        if as_of:
+            sql += " AND je.entry_date <= ?"
+            params.append(validate_iso_date(as_of, "as_of"))
+        if not include_budgetary:
+            sql += " AND a.acct_type NOT IN ('BUDGET_DR', 'BUDGET_CR')"
+        sql += " GROUP BY a.code, a.name, a.acct_type, a.normal_side ORDER BY a.code"
+        rows = con.execute(sql, params).fetchall()
+    finally:
+        con.close()
 
     tot_dr = tot_cr = 0
     out_rows = []
@@ -749,24 +980,26 @@ def gasb34_bridge_from_ledger(
     end_date: Optional[str] = None,
 ) -> Dict[str, Any]:
     con = open_ledger_ro(db_path)
-    sql = """
-        SELECT a.acct_type, a.gasb34_class, SUM(jl.debit_cents) AS dr, SUM(jl.credit_cents) AS cr
-        FROM journal_lines jl
-        JOIN journal_entries je ON je.id = jl.entry_id
-        JOIN funds f ON f.code = je.fund_code
-        JOIN accounts a ON a.code = jl.account_code
-        WHERE f.fund_type = 'governmental'
-    """
-    params: list = []
-    if start_date:
-        sql += " AND je.entry_date >= ?"
-        params.append(validate_iso_date(start_date, "start_date"))
-    if end_date:
-        sql += " AND je.entry_date <= ?"
-        params.append(validate_iso_date(end_date, "end_date"))
-    sql += " GROUP BY a.acct_type, a.gasb34_class"
-    rows = con.execute(sql, params).fetchall()
-    con.close()
+    try:
+        sql = """
+            SELECT a.acct_type, a.gasb34_class, SUM(jl.debit_cents) AS dr, SUM(jl.credit_cents) AS cr
+            FROM journal_lines jl
+            JOIN journal_entries je ON je.id = jl.entry_id
+            JOIN funds f ON f.code = je.fund_code
+            JOIN accounts a ON a.code = jl.account_code
+            WHERE f.fund_type = 'governmental'
+        """
+        params: list = []
+        if start_date:
+            sql += " AND je.entry_date >= ?"
+            params.append(validate_iso_date(start_date, "start_date"))
+        if end_date:
+            sql += " AND je.entry_date <= ?"
+            params.append(validate_iso_date(end_date, "end_date"))
+        sql += " GROUP BY a.acct_type, a.gasb34_class"
+        rows = con.execute(sql, params).fetchall()
+    finally:
+        con.close()
 
     revs_ofs = exps_ofu = cap_outlay = bond_proceeds = debt_principal = unavail_inflow_end = 0
     for r in rows:
@@ -807,36 +1040,79 @@ def gasb34_bridge_from_ledger(
 def verify_chain(db_path: Optional[Path] = None, hmac_key: Optional[str] = None) -> Dict[str, Any]:
     con = open_ledger_ro(db_path)
     try:
+        meta = _read_meta(con)
+        ver = meta.get("schema_version", "1")
+        bound_mode = meta.get("chain_mode", "sha256")
+        bound_fp = meta.get("key_fingerprint", "")
+        key = _active_hmac_key(hmac_key)
+
+        if ver == SCHEMA_VERSION and bound_mode == "hmac-sha256":
+            if not key or not hmac.compare_digest(_key_fingerprint(key).encode("ascii"), bound_fp.encode("ascii")):
+                return {
+                    "valid": False,
+                    "error": "HMAC key missing or does not match ledger key fingerprint.",
+                    "schema_version": int(ver),
+                    "mode": bound_mode,
+                }
+
+        funds_map = {
+            r["code"]: (r["fund_type"], r["basis"])
+            for r in con.execute("SELECT code, fund_type, basis FROM funds").fetchall()
+        }
+        accts_map = {
+            r["code"]: (r["acct_type"], r["normal_side"], r["gasb34_class"])
+            for r in con.execute("SELECT code, acct_type, normal_side, gasb34_class FROM accounts").fetchall()
+        }
+
         entries = con.execute("SELECT * FROM journal_entries ORDER BY id ASC").fetchall()
         prev = "GENESIS"
         for e in entries:
-            lines = [
-                dict(r)
-                for r in con.execute(
-                    "SELECT account_code, debit_cents, credit_cents, memo FROM journal_lines WHERE entry_id = ?",
-                    (e["id"],),
-                ).fetchall()
-            ]
+            lines = []
+            for r in con.execute(
+                "SELECT account_code, debit_cents, credit_cents, memo FROM journal_lines WHERE entry_id = ?",
+                (e["id"],),
+            ).fetchall():
+                am = accts_map.get(r["account_code"], ("", "", ""))
+                lines.append({
+                    "account_code": r["account_code"],
+                    "debit_cents": r["debit_cents"],
+                    "credit_cents": r["credit_cents"],
+                    "memo": r["memo"],
+                    "acct_type": am[0],
+                    "normal_side": am[1],
+                    "gasb34_class": am[2],
+                })
             dr = sum(l["debit_cents"] for l in lines)
             cr = sum(l["credit_cents"] for l in lines)
             if dr != cr or dr <= 0:
                 return {"valid": False, "error": f"Entry #{e['id']} unbalanced", "checked": e["id"]}
-            expected = compute_entry_hash(
-                prev,
-                e["entry_date"],
-                e["fund_code"],
-                e["description"],
-                e["reference"],
-                e["reverses_entry_id"],
-                e["created_at"],
-                lines,
-                hmac_key=hmac_key,
-            )
+
+            if ver == "1":
+                expected = _compute_entry_hash_v1(prev, e["entry_date"], e["fund_code"], e["description"], e["reference"], lines)
+            else:
+                expected = compute_entry_hash(
+                    prev,
+                    e["entry_date"],
+                    e["fund_code"],
+                    e["description"],
+                    e["reference"],
+                    e["reverses_entry_id"],
+                    e["created_at"],
+                    lines,
+                    fund_meta=funds_map.get(e["fund_code"]),
+                    hmac_key=key if bound_mode == "hmac-sha256" else "",
+                )
             if e["prev_hash"] != prev or e["entry_hash"] != expected:
                 return {"valid": False, "error": f"Hash chain mismatch at entry #{e['id']}", "checked": e["id"]}
             prev = expected
-        keyed = bool(hmac_key if hmac_key is not None else os.environ.get("LOCAL_CPA_HMAC_KEY"))
-        return {"valid": True, "entries_verified": len(entries), "head_hash": prev[:16], "mode": "hmac-sha256" if keyed else "sha256"}
+
+        return {
+            "valid": True,
+            "entries_verified": len(entries),
+            "head_hash": prev[:16],
+            "schema_version": int(ver),
+            "mode": bound_mode,
+        }
     finally:
         con.close()
 

@@ -60,7 +60,7 @@ local-cpa web
 
 Opens **`http://127.0.0.1:8742`** locally with **zero external CDN calls** (works even with Wi-Fi turned off):
 - **Calculators tab:** Point-and-click all 23 exact-`Decimal` US GAAP, GASB, Single Audit, Audit MUS, Inventory, Payroll, and Federal Tax calculators with balanced journal entry tie-outs.
-- **Immutable Ledger tab:** Initialize Commercial GAAP or GASB Municipal books, post balanced entries, verify the SHA-256 audit hash chain, and export **Beancount**, **CSV**, or **Markdown Trial Balance** workpapers in one click.
+- **Append-Only Ledger tab:** Initialize Commercial GAAP or GASB Municipal books, post balanced entries, verify the SHA-256 / HMAC audit hash chain, and export **Beancount**, **CSV**, or **Markdown Trial Balance** workpapers in one click.
 - **Standards Search tab:** Local Hybrid BM25 + TF-IDF search over public-domain OMB `2 CFR Part 200`, SEC SABs, and IRS Publications.
 - **Private Local AI Chat tab:** Auto-detects `llama.cpp`, `Ollama`, or `LM Studio` strictly on `127.0.0.1` and runs automatic multi-turn deterministic tool calls with full JSON proof traces.
 
@@ -87,7 +87,7 @@ local-cpa calc run calc_single_audit \
 local-cpa calc run calc_gasb34 \
   --json '{"fund_change": 125000, "cap_outlay": 480000, "depr": 190000, "bond_proceeds": 300000, "principal_repaid": 85000}'
 
-# 3. Immutable GASB Municipal Ledger + Budgetary Encumbrances + Git-Diffable Export
+# 3. Append-Only GASB Municipal Ledger + Budgetary Encumbrances + Git-Diffable Export
 local-cpa ledger init --template gasb-municipal
 local-cpa ledger budget --date 2026-07-01 --fund GF --est-rev 5000000 --approp 4800000
 local-cpa ledger encumber --date 2026-07-15 --fund GF --amount 120000 --po PO-2026-01 --desc "Dump Truck"
@@ -164,7 +164,7 @@ Before building LocalCPA, we tested whether fine-tuning a 14B accounting model b
 | `check_je` | **Double-Entry Guard** | Exact `Dr == Cr` validation plus contra-asset & expense normal-balance anomaly warnings |
 | `calc_expr` | **Exact Decimal AST** | Safe arithmetic evaluator supporting `pv_annuity`, `pv_factor`, `pv_lump`, `fv_lump`, `pmt_amort` (zero `eval()`) |
 
-### Immutable NoCRUD Ledger & GASB Budgetary Control (`11` tools)
+### Append-Only NoCRUD Ledger & GASB Budgetary Control (`11` tools)
 - `ledger_init` · `ledger_post` · `ledger_reverse` · `ledger_trial_balance` · `ledger_verify_chain` · `ledger_gasb34_bridge`
 - **GASB Budgetary & Encumbrance Lifecycle:** `ledger_post_budget` · `ledger_encumber` · `ledger_liquidate_encumbrance` · `ledger_budget_vs_actual`
 - **Reviewable Workpaper Exports:** `ledger_export` (`beancount` | `csv` | `markdown`)
@@ -187,10 +187,10 @@ Before building LocalCPA, we tested whether fine-tuning a 14B accounting model b
 
 ## Privacy & Security Architecture
 
-- **Zero Cloud Egress & Strict Web UI Hardening:** Every calculator, SQLite ledger operation, RAG search, and browser tab executes locally. `local-cpa web` binds strictly to `127.0.0.1` (refusing non-loopback hosts without `--allow-remote-unsafe`), requires a per-session random `X-LocalCPA-Token`, validates `Host` and `Origin` headers (blocking CSRF and DNS rebinding), requires `Content-Type: application/json`, and keeps AI chat **read-only by default** (ledger writes require explicit opt-in).
+- **Zero Cloud Egress & Strict Web UI Hardening:** Every calculator, SQLite ledger operation, RAG search, and browser tab executes locally. `local-cpa web` binds strictly to `127.0.0.1` (refusing non-loopback hosts without `--allow-remote-unsafe`), validates `Host` and `Origin` headers (blocking browser CSRF and DNS rebinding), requires `Content-Type: application/json`, injects a per-session random `X-LocalCPA-Token` (defending against browser cross-origin attacks; local processes running as the same OS user already have filesystem access to `~/.local-cpa`), and keeps AI chat **read-only by default** (ledger writes require explicit opt-in).
 - **Proxy-Free, Redirect-Blocked Loopback LLM Guard:** `local-cpa web`'s `/api/chat` client verifies DNS resolution stays strictly on loopback IPs (`127.0.0.1` / `::1`), bypasses `http_proxy` / `https_proxy` environment variables (`ProxyHandler({})`), and blocks all HTTP redirects.
-- **Confined MCP Paths & Read-Only Queries:** MCP `db_path` arguments are confined strictly inside `LOCAL_CPA_HOME` (`~/.local-cpa`), and read-only ledger tools open SQLite in `mode=ro` so unrelated databases are never altered.
-- **Tamper-Evident Append-Only Ledger:** SQLite `BEFORE UPDATE` / `BEFORE DELETE` triggers with `PRAGMA recursive_triggers = ON` (blocking both plain updates/deletes and `INSERT OR REPLACE`), `BEGIN IMMEDIATE` + `UNIQUE(prev_hash)` concurrency safety, and SHA-256 hash chaining (or keyed **HMAC-SHA256** when `LOCAL_CPA_HMAC_KEY` is set) cover every entry and line. Note that an unkeyed local SQLite file can always be rewritten by someone with direct filesystem access — use `LOCAL_CPA_HMAC_KEY` and Git-committed Beancount exports for external tamper detection.
+- **Confined MCP Paths & Read-Only Queries:** MCP `db_path` arguments are confined strictly inside `LOCAL_CPA_HOME` (`~/.local-cpa`), new ledger DBs are created with `0600` permissions, `ledger_init` refuses to write into a RAG index DB, and read-only ledger tools open SQLite in `mode=ro`.
+- **Tamper-Evident Append-Only Ledger (Schema v2):** On connections opened by LocalCPA (`PRAGMA recursive_triggers = ON`), SQLite `BEFORE UPDATE` / `BEFORE DELETE` triggers block plain updates/deletes and `INSERT OR REPLACE` across entries, lines, used accounts/funds, and locked metadata; `BEGIN IMMEDIATE` + `UNIQUE(prev_hash)` prevents concurrent chain forks. Schema v2 binds `chain_mode` (`sha256` or keyed `hmac-sha256` via `LOCAL_CPA_HMAC_KEY`) and hashes entry metadata + fund/account types into every entry. *(Security boundary: direct raw `sqlite3` CLI access with default pragmas can bypass SQLite triggers, and an unkeyed local SQLite file or tail truncation cannot be detected without an external anchor — use `LOCAL_CPA_HMAC_KEY` and Git-committed Beancount exports for external tamper detection.)*
 - **Clean Public-Domain Corpus (`17 U.S.C. § 105`):** `local-cpa rag fetch-public` fetches *only* official US Government publications (live dated eCFR `2 CFR Part 200` Subparts E & F, SEC SABs, IRS Publications). Zero copyrighted third-party standards or exam banks.
 
 ---
@@ -213,6 +213,6 @@ Have a feature request, accounting edge case, or new calculator idea? Open a **G
 
 **LocalCPA is open-source software built *for* CPAs, auditors, governmental finance officers, and accounting teams — it is NOT a licensed CPA firm and does NOT provide accounting, tax, audit, attestation, or legal advice.**
 
-- **Tax Calculator Scope (`calc_tax1040`):** Uses hardcoded **2025 & 2026** IRS statutory ordinary-income brackets, standard deductions, and OBBBA SALT cap rules. It computes **federal ordinary-income bracket tax only** and explicitly omits preferential capital-gain/qualified-dividend rates, AMT, Net Investment Income Tax (3.8%), Additional Medicare Tax (0.9%), Schedule SE self-employment tax, refundable/nonrefundable tax credits, and state/local taxes.
+- **Tax Calculator Scope (`calc_tax1040`):** Uses hardcoded **2025 & 2026** IRS statutory ordinary-income brackets, standard deductions, and OBBBA SALT cap rules. It computes **federal ordinary-income bracket tax only** and explicitly omits the **2026 OBBBA 35%-bracket itemized-deduction benefit cap for 37%-bracket filers (IRC § 68)**, AMT, tax credits, and state/local taxes (use `calc_schedule_se`, `calc_cap_gains`, and `calc_qbi_199a` separately for SE tax, LTCG/NIIT, and QBI).
 - **Rate Conventions:** All calculators require unambiguous decimal fractions in `[0, 1]` (e.g., `0.01` for 1%, `0.06` for 6%) or explicit percent strings (e.g., `"1%"`, `"6%"`).
 - All schedules, reconciliations, tax estimates, and draft journal entries must be independently reviewed and approved by a qualified professional before reliance or filing. Licensed under the [Apache License 2.0](./LICENSE).
