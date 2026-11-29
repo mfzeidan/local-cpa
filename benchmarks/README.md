@@ -43,7 +43,28 @@ Full archived JSON receipt: [`results/fair_8k_public_summary.json`](./results/fa
 
 ---
 
-## 3. Reproduce Red-Team-30 Locally (Controlled Comparison)
+## 3. Small-Model SMB Write-Up Benchmark (`smb_writeup_bench.py`, 16 GB Laptop)
+
+`smb_writeup_bench.py` evaluates LocalCPA `v0.3.0`'s deterministic Tier 0 write-up invariants (257 checking + credit-card rows across 24 monthly statements, `$0.00` integer-cent tie-outs, 12 paired autopays, 12 `1099-K` Stripe gross-ups, `$2,500` de minimis flag, `duplicate_ordinal` repeats, and TY2026 `$2,000` `1099-NEC` vs. card `1099-K` separation) plus Tier 1 local LLM payee-group classification over 10 uncovered trade and commingled personal payees.
+
+Live receipts on an **Apple Silicon MacBook Air (16 GB RAM, local Ollama)** ([`results/smb_writeup_apple_silicon_16gb.json`](./results/smb_writeup_apple_silicon_16gb.json)):
+
+| Model | Size | Acceptable CPA Accuracy (`N=10`) | Strict Match (`N=10`) | `OWNER_DRAW` Recall | Batch Elapsed | Interactive `Ask` (`SMB_ASK_TOOLS`) |
+|---|---:|---:|---:|---:|---:|---|
+| **`qwen3:8b`** | `5.2 GB` | **`90.0%`** (`9/10`) | `70.0%` (`7/10`) | `3/3` | `63.0s` | **`3/3` exact** (`12.9s–24.8s`, `think=false`) |
+| **`qwen3:4b`** | `2.5 GB` | **`100.0%`** (`10/10`) | `70.0%` (`7/10`) | `3/3` | **`39.0s`** | **`3/3` exact** (`53.7s–220.9s`, thinking tag) |
+
+```bash
+# Offline deterministic self-check (<1s, zero LLM required):
+PYTHONPATH=src python3 benchmarks/smb_writeup_bench.py --self-check
+
+# Live evaluation against local Ollama:
+PYTHONPATH=src python3 benchmarks/smb_writeup_bench.py --base-url http://127.0.0.1:11434/v1 --model qwen3:8b
+```
+
+---
+
+## 4. Reproduce Red-Team-30 Locally (Controlled Comparison)
 
 ```bash
 # 1. Sanity-check all 30 cases offline

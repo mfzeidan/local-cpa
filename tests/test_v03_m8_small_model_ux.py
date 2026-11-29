@@ -495,6 +495,7 @@ class TestM8SeedDemoHTTPAndStrictCSP(unittest.TestCase):
             'id="detected-llm-models"',
             'id="classify-allow-lan"',
             'id="chat-allow-lan"',
+            'id="chat-no-think"',
             'id="ask-starter-chips"',
             "Load Sample Client (Apex Plumbing Demo)",
         ):
@@ -510,6 +511,91 @@ class TestM8SeedDemoHTTPAndStrictCSP(unittest.TestCase):
             check=False,
         )
         self.assertEqual(proc.returncode, 0, f"node --check failed: {proc.stderr}")
+
+    def test_ollama_native_chat_no_think_and_prefix_think_stripping(self):
+        from local_cpa.web import _extract_think_blocks
+
+        # Prefix-injected `...</think>` (Qwen3-4B-Thinking-2507 template style) + truncated `<think>`
+        clean, thoughts = _extract_think_blocks("Thinking before closing tag.\n</think>\n\nExact CPA answer.<think>cutoff")
+        self.assertEqual(clean, "Exact CPA answer.")
+        self.assertEqual(thoughts, ["Thinking before closing tag.", "cutoff"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ddir = Path(tmp)
+            seed_demo_workspace(slug="apex-plumbing-demo", data_dir=ddir)
+            seen_paths: list[str] = []
+            seen_payloads: list[dict] = []
+
+            class _NativeOllamaChatHandler(BaseHTTPRequestHandler):
+                def log_message(self, *a):
+                    return
+
+                def do_POST(self):  # noqa: N802
+                    seen_paths.append(self.path)
+                    ln = int(self.headers.get("Content-Length", "0"))
+                    req_obj = json.loads(self.rfile.read(ln).decode("utf-8"))
+                    seen_payloads.append(req_obj)
+                    if len(seen_payloads) == 1:
+                        resp_obj = {
+                            "message": {
+                                "role": "assistant",
+                                "content": "Checking 1099-NEC...</think>\n\n",
+                                "tool_calls": [
+                                    {
+                                        "id": "call_ollama_1",
+                                        "function": {
+                                            "index": 0,
+                                            "name": "smb_1099_nec_worksheet",
+                                            "arguments": {"tax_year": 2026, "slug": "../bad"},
+                                        },
+                                    }
+                                ],
+                            }
+                        }
+                    else:
+                        tool_msg = [m for m in req_obj["messages"] if m.get("role") == "tool"][0]
+                        self.server.last_tool_msg = tool_msg  # type: ignore[attr-defined]
+                        t_data = json.loads(tool_msg["content"])
+                        resp_obj = {
+                            "message": {
+                                "role": "assistant",
+                                "content": f"TY2026 threshold is {t_data['threshold']}.",
+                            }
+                        }
+                    raw = json.dumps(resp_obj).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+            srv = HTTPServer(("127.0.0.1", 0), _NativeOllamaChatHandler)
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                res = run_local_llm_chat(
+                    base_url=f"http://127.0.0.1:{srv.server_address[1]}/api",
+                    model="qwen3:8b",
+                    user_message="What is the 2026 1099-NEC threshold?",
+                    workspace_slug="apex-plumbing-demo",
+                    data_dir=ddir,
+                    no_think=True,
+                )
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                th.join(timeout=2)
+
+            self.assertEqual(seen_paths, ["/api/chat", "/api/chat"])
+            self.assertFalse(seen_payloads[0]["think"])
+            self.assertFalse(seen_payloads[0]["stream"])
+            self.assertEqual(seen_payloads[1]["messages"][-1]["tool_name"], "smb_1099_nec_worksheet")
+            self.assertIsInstance(
+                seen_payloads[1]["messages"][-2]["tool_calls"][0]["function"]["arguments"],
+                dict,
+            )
+            self.assertEqual(res["reply"], "TY2026 threshold is $2,000.00.")
+            self.assertEqual(res["reasoning_trace"], ["Checking 1099-NEC..."])
 
 
 if __name__ == "__main__":

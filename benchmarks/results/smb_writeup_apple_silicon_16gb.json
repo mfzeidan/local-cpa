@@ -1,0 +1,91 @@
+{
+  "benchmark": "LocalCPA v0.3.0 Small-Model SMB Write-Up & Read-Only Ask Evaluation",
+  "date": "2026-11-29",
+  "hardware": "Apple Silicon MacBook Air (16 GB Unified Memory, macOS, local Ollama on 127.0.0.1:11434)",
+  "dataset": "Apex Plumbing & Drain LLC (12-month synthetic SMB checking + credit card statements)",
+  "deterministic_tier0_invariants": {
+    "total_rows": 257,
+    "checking_rows": 121,
+    "card_rows": 136,
+    "checking_closing_dollars": "+$84,622.92",
+    "card_closing_dollars": "-$1,200.00",
+    "monthly_tie_outs_verified": 24,
+    "autopay_pairs_verified": 12,
+    "stripe_net_deposits": 12,
+    "personal_draw_rows": 28,
+    "de_minimis_items": 1,
+    "within_batch_repeats": 2,
+    "ty2026_1099_nec_threshold_cents": 200000,
+    "ty2026_1099_nec_reportable": [
+      "Carlos Mendez Excavation"
+    ],
+    "ty2026_1099_k_card_excluded": [
+      "Summit Trenching Services"
+    ],
+    "uncovered_llm_payee_groups": 10
+  },
+  "payee_classification_runs": [
+    {
+      "model": "qwen3:4b",
+      "ollama_size_gb": 2.5,
+      "groups_scored": 10,
+      "strict_correct": 7,
+      "acceptable_correct": 10,
+      "unsure_count": 0,
+      "strict_accuracy": 0.7,
+      "acceptable_accuracy": 1.0,
+      "commingled_owner_draw_recall": "3/3",
+      "network_calls": 10,
+      "calibration_method": "logprob_margin",
+      "all_llm_rows_kept_needs_review": true,
+      "ledger_chain_valid": true,
+      "elapsed_ms": 39006
+    },
+    {
+      "model": "qwen3:8b",
+      "ollama_size_gb": 5.2,
+      "groups_scored": 10,
+      "strict_correct": 7,
+      "acceptable_correct": 9,
+      "unsure_count": 0,
+      "strict_accuracy": 0.7,
+      "acceptable_accuracy": 0.9,
+      "commingled_owner_draw_recall": "3/3",
+      "network_calls": 10,
+      "calibration_method": "logprob_margin",
+      "all_llm_rows_kept_needs_review": true,
+      "ledger_chain_valid": true,
+      "elapsed_ms": 63037
+    }
+  ],
+  "interactive_ask_runs": [
+    {
+      "model": "qwen3:8b",
+      "mode": "Ollama native /api/chat (think=false, 7-tool SMB_ASK_TOOLS)",
+      "questions_tested": 3,
+      "correct_tool_selection": "3/3",
+      "exact_workpaper_figures_verified": true,
+      "elapsed_sec_range": [
+        12.94,
+        24.81
+      ],
+      "reasoning_chars": 0
+    },
+    {
+      "model": "qwen3:4b",
+      "mode": "Ollama Qwen3-4B-Thinking-2507 tag (7-tool SMB_ASK_TOOLS)",
+      "questions_tested": 3,
+      "correct_tool_selection": "3/3",
+      "exact_workpaper_figures_verified": true,
+      "elapsed_sec_range": [
+        53.68,
+        220.94
+      ],
+      "note": "Ollama default qwen3:4b tag maps to Qwen3-4B-Thinking-2507 (always thinks on tool turns); qwen3:8b with think=false is 5-10x faster for interactive Ask on 16 GB laptops."
+    }
+  ],
+  "key_implementation_findings": [
+    "Ollama /v1/chat/completions ignores chat_template_kwargs enable_thinking=false on Qwen3; calling native /api/chat with think=false + structured JSON format + logprobs=true cuts classification to 1 pass and eliminates token cutoff.",
+    "With think=false, ordering 'reason' BEFORE 'choice' in the classifier JSON schema improved acceptable CPA accuracy from 50% (5/10) to 100% (10/10) on qwen3:4b and 90% (9/10) on qwen3:8b."
+  ]
+}

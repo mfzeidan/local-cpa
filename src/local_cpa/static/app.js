@@ -1823,6 +1823,7 @@
           history: STATE.chatHistory,
           allow_ledger_writes: $("chat-allow-writes").checked,
           allow_private_lan: $("chat-allow-lan").checked,
+          no_think: $("chat-no-think") ? $("chat-no-think").checked : true,
           slug: STATE.activeSlug || null,
         });
         STATE.chatHistory.push({ role: "user", content: msg }, { role: "assistant", content: res.reply });

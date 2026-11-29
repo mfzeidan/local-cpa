@@ -243,14 +243,42 @@ def _openai_tool_schemas(allow_ledger_writes: bool) -> List[Dict[str, Any]]:
 
 
 _THINK_TAG_RE = re.compile(r"<think>(.*?)</think>", flags=re.DOTALL | re.IGNORECASE)
+_CLOSE_THINK_RE = re.compile(r"^(.*?)</think>", flags=re.DOTALL | re.IGNORECASE)
+_OPEN_THINK_RE = re.compile(r"<think>(.*)$", flags=re.DOTALL | re.IGNORECASE)
 
 
 def _extract_think_blocks(content: str) -> tuple[str, List[str]]:
-    """Strip `<think>...</think>` blocks from prose and return `(clean_text, thoughts)`."""
+    """Strip `<think>...</think>` blocks (including prefix-injected `...</think>` and unclosed `<think>...`) from prose."""
     raw = str(content or "")
     thoughts = [m.strip() for m in _THINK_TAG_RE.findall(raw) if m.strip()]
-    cleaned = _THINK_TAG_RE.sub("", raw).strip()
-    return cleaned, thoughts
+    cleaned = _THINK_TAG_RE.sub("", raw)
+    m_close = _CLOSE_THINK_RE.search(cleaned)
+    if m_close:
+        prefix = m_close.group(1).strip()
+        if prefix:
+            thoughts.insert(0, prefix)
+        cleaned = cleaned[m_close.end():]
+    m_open = _OPEN_THINK_RE.search(cleaned)
+    if m_open:
+        tail = m_open.group(1).strip()
+        if tail:
+            thoughts.append(tail)
+        cleaned = cleaned[:m_open.start()]
+    return cleaned.strip(), thoughts
+
+
+def _ollama_native_chat_url(base_url: str) -> Optional[str]:
+    """Return Ollama's native `/api/chat` URL when `base_url` targets an Ollama port (`:11434`) or `/api` root."""
+    parsed = urllib.parse.urlparse(base_url.strip())
+    path_clean = parsed.path.rstrip("/")
+    if parsed.port != 11434 and not path_clean.endswith("/api"):
+        return None
+    root = f"{parsed.scheme}://{parsed.netloc}{path_clean}"
+    if root.endswith("/v1"):
+        root = root[:-3]
+    if root.endswith("/api"):
+        return root + "/chat"
+    return root + "/api/chat"
 
 
 def run_local_llm_chat(
@@ -289,6 +317,9 @@ def run_local_llm_chat(
     clean_slug = validate_workspace_slug(workspace_slug) if workspace_slug else None
 
     endpoint = base_url.rstrip("/") + "/chat/completions"
+    ollama_url = _ollama_native_chat_url(base_url) if no_think else None
+    use_ollama_native = ollama_url is not None
+
     if use_smb_scope:
         sys_prompt = SMB_SMALL_MODEL_SYSTEM_PROMPT if system_prompt is None else system_prompt
         tools = list(SMB_ASK_TOOLS)
@@ -296,39 +327,77 @@ def run_local_llm_chat(
         sys_prompt = load_system_prompt() if system_prompt is None else system_prompt
         tools = _openai_tool_schemas(allow_ledger_writes=allow_ledger_writes)
 
-    if no_think and sys_prompt and not sys_prompt.lstrip().startswith("/no_think"):
-        sys_prompt = "/no_think\n" + sys_prompt
+    openai_sys_prompt = sys_prompt
+    if no_think and openai_sys_prompt and not openai_sys_prompt.lstrip().startswith("/no_think"):
+        openai_sys_prompt = "/no_think\n" + openai_sys_prompt
 
     messages: List[Dict[str, Any]] = []
+    ollama_messages: List[Dict[str, Any]] = []
+    if openai_sys_prompt:
+        messages.append({"role": "system", "content": openai_sys_prompt})
     if sys_prompt:
-        messages.append({"role": "system", "content": sys_prompt})
+        ollama_messages.append({"role": "system", "content": sys_prompt})
     for h in (history or [])[-8:]:
         if h.get("role") in ("user", "assistant") and isinstance(h.get("content"), str):
             messages.append({"role": h["role"], "content": h["content"]})
+            ollama_messages.append({"role": h["role"], "content": h["content"]})
     messages.append({"role": "user", "content": user_message})
+    ollama_messages.append({"role": "user", "content": user_message})
 
     opener = _build_strict_loopback_opener()
     tool_trace: List[Dict[str, Any]] = []
     reasoning_trace: List[str] = []
 
     for _ in range(max_turns):
-        payload = {
-            "model": model,
-            "messages": messages,
-            "tools": tools,
-            "temperature": 0,
-            "max_tokens": max_tokens,
-        }
-        req = urllib.request.Request(
-            endpoint,
-            data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-        )
-        with opener.open(req, timeout=180) as r:
-            resp = json.loads(r.read().decode("utf-8"))
+        msg: Dict[str, Any] = {}
+        used_native_this_turn = False
 
-        msg = resp["choices"][0]["message"]
-        extra_reasoning = msg.get("reasoning_content") or msg.get("reasoning")
+        if use_ollama_native and ollama_url is not None:
+            ollama_payload = {
+                "model": model,
+                "messages": ollama_messages,
+                "tools": tools,
+                "think": False,
+                "stream": False,
+                "options": {
+                    "temperature": 0,
+                    "num_predict": max_tokens,
+                },
+            }
+            req_native = urllib.request.Request(
+                ollama_url,
+                data=json.dumps(ollama_payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            try:
+                with opener.open(req_native, timeout=180) as r:
+                    resp = json.loads(r.read().decode("utf-8"))
+                msg = resp.get("message") or {}
+                used_native_this_turn = True
+            except urllib.error.HTTPError as exc:
+                if exc.code == 404:
+                    use_ollama_native = False
+                else:
+                    raise
+
+        if not used_native_this_turn:
+            payload = {
+                "model": model,
+                "messages": messages,
+                "tools": tools,
+                "temperature": 0,
+                "max_tokens": max_tokens,
+            }
+            req = urllib.request.Request(
+                endpoint,
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            with opener.open(req, timeout=180) as r:
+                resp = json.loads(r.read().decode("utf-8"))
+            msg = resp["choices"][0]["message"]
+
+        extra_reasoning = msg.get("thinking") or msg.get("reasoning_content") or msg.get("reasoning")
         if isinstance(extra_reasoning, str) and extra_reasoning.strip():
             reasoning_trace.append(extra_reasoning.strip())
 
@@ -349,16 +418,41 @@ def run_local_llm_chat(
                 out["workspace_slug"] = clean_slug
             return out
 
-        messages.append({"role": "assistant", "content": clean_content, "tool_calls": tcalls})
-        for tc in tcalls:
-            fn = tc["function"]["name"]
-            raw_args = tc["function"].get("arguments") or "{}"
-            try:
-                parsed_args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
-            except json.JSONDecodeError:
+        openai_tcalls: List[Dict[str, Any]] = []
+        ollama_tcalls: List[Dict[str, Any]] = []
+        parsed_calls: List[tuple[str, Dict[str, Any], str]] = []
+
+        for idx, tc in enumerate(tcalls):
+            fn_obj = tc.get("function") or {}
+            fn = str(fn_obj.get("name") or "")
+            raw_args = fn_obj.get("arguments")
+            if isinstance(raw_args, dict):
+                parsed_args: Any = dict(raw_args)
+            elif isinstance(raw_args, str):
+                try:
+                    parsed_args = json.loads(raw_args) if raw_args.strip() else {}
+                except json.JSONDecodeError:
+                    parsed_args = {}
+            else:
                 parsed_args = {}
             if not isinstance(parsed_args, dict):
                 parsed_args = {}
+            call_id = str(tc.get("id") or f"{fn}_{idx}")
+            openai_tcalls.append({
+                "id": call_id,
+                "type": "function",
+                "function": {"name": fn, "arguments": json.dumps(parsed_args)},
+            })
+            ollama_tcalls.append({
+                "id": call_id,
+                "function": {"index": idx, "name": fn, "arguments": dict(parsed_args)},
+            })
+            parsed_calls.append((fn, parsed_args, call_id))
+
+        messages.append({"role": "assistant", "content": clean_content, "tool_calls": openai_tcalls})
+        ollama_messages.append({"role": "assistant", "content": clean_content, "tool_calls": ollama_tcalls})
+
+        for fn, parsed_args, call_id in parsed_calls:
             # Strip model-supplied db_path and slug so chat strictly uses the server's configured workspace DBs
             parsed_args.pop("db_path", None)
             if use_smb_scope:
@@ -384,7 +478,9 @@ def run_local_llm_chat(
             except Exception as exc:
                 result = {"error": f"{type(exc).__name__}: {exc}"}
             tool_trace.append({"tool": fn, "args": parsed_args, "result": result})
-            messages.append({"role": "tool", "tool_call_id": tc.get("id", fn), "content": json.dumps(result)})
+            result_json = json.dumps(result)
+            messages.append({"role": "tool", "tool_call_id": call_id, "content": result_json})
+            ollama_messages.append({"role": "tool", "tool_name": fn, "content": result_json})
 
     out = {
         "reply": "Reached maximum tool-call turns; inspect tool_trace above.",

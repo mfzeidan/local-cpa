@@ -93,7 +93,7 @@ pip install -e .
 local-cpa web
 ```
 
-Opens **`http://127.0.0.1:8742`** locally with **strict CSP (zero `'unsafe-inline'`, zero external CDN calls)** and works 100% offline:
+Opens **`http://127.0.0.1:8742`** locally with **strict CSP (zero `'unsafe-inline'`, zero external CDN calls)** and works 100% offline (click **Load Sample Client (Apex Plumbing Demo)** on first launch to explore a 12-month tied-out Schedule C client in 1 second):
 1. **Firm / Home:** Multi-client Firm Overview Dashboard, active client checklist, and append-only period lock controls.
 2. **Statements & Review:** Bank/Card setup, `25 MiB` drag-and-drop CSV intake with tie-out/continuity banners, keyboard-first payee-grouped review queue, optional local AI classifier, and atomic batch posting.
 3. **Reconcile:** Per-account zero-plug reconciliation tie-out and immutable sign-off history.
@@ -179,6 +179,17 @@ Before building LocalCPA, we evaluated untouched open-weight models (`Qwen3-14B`
 - **Heavy template fine-tuning eroded broad CPA reasoning (`87.4% → 67.0%` on MMLU-285) and taught the model to fabricate missing inputs just to call tools** (dropping `v3-SFT` to `6/30` strict on Red-Team-30).
 - Keeping calculations in **model-agnostic deterministic tools** lets you adopt stronger stock models and update IRS/OMB tables without retraining.
 - *Methodological note:* Red-Team-30 (`N = 30`) is a directional stress test (not statistically powered for small deltas like `27/30` vs. `24/30`, `p = 0.47`). In the archived runs above, tools mode also included the LocalCPA system prompt (which previously listed missing-input examples) at `4K` tokens while naked mode used no prompt at `8K` tokens; `benchmarks/red_team_30.py` and `cpa_system_prompt.md` have now been updated to use an identical generic system prompt and `8K` budget in both `--naked` and `--with-tools` modes (see [`benchmarks/README.md`](./benchmarks/README.md)).
+
+**3. Small-Model Laptop Benchmark — 12-Month SMB Write-Up & Read-Only `Ask` (`16 GB` MacBook Air, Ollama):**
+
+Verified live on a standard **16 GB Apple Silicon MacBook Air** (`benchmarks/smb_writeup_bench.py`, 257-row `Apex Plumbing & Drain LLC` checking + card dataset; archived receipt in [`benchmarks/results/smb_writeup_apple_silicon_16gb.json`](./benchmarks/results/smb_writeup_apple_silicon_16gb.json)):
+
+| Stock Ollama Model | RAM Footprint | Uncovered Payee Classification (`N=10` groups) | Commingled `OWNER_DRAW` Recall | Batch Runtime | Read-Only `Ask` (`SMB_ASK_TOOLS`) |
+|---|---:|---:|---:|---:|---|
+| **`qwen3:8b`** *(Recommended 16 GB all-rounder)* | `5.2 GB` | **`9/10` (`90%`)** acceptable (`7/10` strict) | `3/3` (`100%`) | `63.0s` (`10` calls) | **`3/3` exact** in **`12.9s–24.8s`** (`think=false`) |
+| **`qwen3:4b`** *(Ultra-lightweight)* | `2.5 GB` | **`10/10` (`100%`)** acceptable (`7/10` strict) | `3/3` (`100%`) | **`39.0s`** (`10` calls) | **`3/3` exact** (`54s–221s` on Ollama thinking tag) |
+
+*(Every LLM-suggested transaction stays in `needs_review` for CPA sign-off — zero autonomous ledger posting.)*
 
 ---
 
