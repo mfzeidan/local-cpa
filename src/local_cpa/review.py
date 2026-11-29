@@ -1,0 +1,2430 @@
+"""
+Payee-grouped review queue, client/firm rule engine, atomic batch posting,
+and post-posting corrections (reclass & reversal-reopen) for LocalCPA v0.3+.
+
+All monetary math is exact integer cents (zero floating-point drift).
+All ledger/review mutations execute inside `BEGIN IMMEDIATE` transactions with
+append-only `review_events` audit logs and strict NoCRUD invariants.
+"""
+from __future__ import annotations
+
+import json
+import re
+import sqlite3
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+from .ledger import (
+    _insert_entry_tx,
+    _safe_rollback,
+    _utc_now_iso,
+    reverse_entry,
+    validate_iso_date,
+)
+from .schema_smb import ensure_smb_schema, has_smb_schema
+from .workspaces import (
+    _firm_db_for,
+    open_firm_db,
+    open_workspace_ledger,
+    open_workspace_ledger_ro,
+    resolve_workspace_paths,
+)
+
+try:
+    from .guardrails import is_auto_approve_blocked as _guardrails_auto_approve_blocked
+except ImportError:  # pragma: no cover - fallback before M2 guardrails.py is merged
+    _guardrails_auto_approve_blocked = None
+
+VALID_REVIEW_STATUSES = frozenset(
+    {"needs_review", "ready", "ask_client", "posted", "excluded_dup"}
+)
+VALID_MATCH_TYPES = frozenset({"exact", "startswith", "contains", "regex"})
+VALID_RULE_SCOPES = frozenset({"client", "firm"})
+VALID_TAX_CLASSIFICATIONS = frozenset(
+    {
+        "unknown",
+        "individual_sole_prop",
+        "single_member_llc",
+        "partnership_llc",
+        "c_corp",
+        "s_corp",
+        "nonprofit_gov",
+        "tpso_card",
+    }
+)
+VALID_W9_STATUSES = frozenset({"missing", "requested", "received", "exempt"})
+
+_STATUS_SORT_ORDER = {
+    "needs_review": 0,
+    "ask_client": 1,
+    "ready": 2,
+    "excluded_dup": 3,
+    "posted": 4,
+}
+
+# Built-in auto-approve blocklist used when guardrails.py is not installed/merged yet.
+# Mirrors the non-negotiable SMB accounting guardrails in docs/smb-product-architecture-design.md.
+_FALLBACK_BLOCKED_PATTERNS: Tuple[Tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(r"\b(AMAZON|AMZN|(?:COSTCO|WALMART|WM\s+SUPERCENTER|TARGET|SAM'?S\s+CLUB|BJ'?S)\b)"),
+        "Multi-category retailer cannot be auto-approved (requires per-transaction or payee-group review).",
+    ),
+    (
+        re.compile(r"\b(VENMO|ZELLE|(?:CASH\s*APP|APPLE\s+CASH|CHECK|ATM)\b)"),
+        "P2P payment, check, or ATM withdrawal cannot be auto-approved (payee/purpose ambiguous).",
+    ),
+    (
+        re.compile(r"\b(GUSTO|PAYCHEX|RIPPLING|(?:ADP|ONPAY)\b)"),
+        "Payroll provider debit cannot be auto-approved (requires wages / employer tax / fee split).",
+    ),
+    (
+        re.compile(r"\b(LOAN|SBA|KABBAGE|BLUEVINE|ONDECK)\b"),
+        "Loan payment cannot be auto-approved (requires principal vs. interest split).",
+    ),
+    (
+        re.compile(r"\b(EFTPS|USATAXPYMT|(?:IRS|FRANCHISE\s+TAX\s+BOARD|DEPT\s+OF\s+REVENUE)\b)"),
+        "Tax authority payment cannot be auto-approved (verify equity estimated tax vs. deductible tax).",
+    ),
+    (
+        re.compile(r"\b(AUTOPAY|EPAYMENT|(?:ONLINE\s+TRANSFER|CREDIT\s+CRD\s+PMT|PAYMENT\s+THANK\s+YOU)\b)"),
+        "Transfer or credit-card payment cannot be auto-approved (must pair or clear through 1099).",
+    ),
+    (
+        re.compile(r"\b(STRIPE|SHOPIFY|(?:SQUARE|TOAST)\b)"),
+        "Payment processor payout cannot be auto-approved (requires 1099-K gross-up fee check).",
+    ),
+)
+
+
+def _fallback_is_auto_approve_blocked(
+    norm_payee: str, raw_description: str = ""
+) -> Tuple[bool, str]:
+    haystack = f"{norm_payee or ''} {raw_description or ''}".upper()
+    # Normalize regex punctuation so patterns like "^AMAZON.*$" are still caught
+    normalized = re.sub(r"[^A-Z0-9'\s]+", " ", haystack)
+    for rx, reason in _FALLBACK_BLOCKED_PATTERNS:
+        if rx.search(normalized):
+            return True, reason
+    return False, ""
+
+
+def is_auto_approve_blocked(
+    norm_payee: str, raw_description: str = ""
+) -> Tuple[bool, str]:
+    """
+    Return `(True, reason)` if the payee/pattern is blocked from `auto_approve=1` rules.
+    Delegates to `local_cpa.guardrails.is_auto_approve_blocked` when available, with a
+    built-in fallback covering all split-required, transfer, processor, tax, and ambiguous payees.
+    """
+    if _guardrails_auto_approve_blocked is not None:
+        blocked, reason = _guardrails_auto_approve_blocked(norm_payee, raw_description)
+        if blocked:
+            return True, reason
+        # Also test stripped regex punctuation in case a caller passed a regex pattern string
+        cleaned = re.sub(r"[^A-Za-z0-9'\s]+", " ", f"{norm_payee or ''} {raw_description or ''}").strip()
+        if cleaned and cleaned != (norm_payee or "").strip():
+            blocked2, reason2 = _guardrails_auto_approve_blocked(cleaned, cleaned)
+            if blocked2:
+                return True, reason2
+        return False, ""
+    return _fallback_is_auto_approve_blocked(norm_payee, raw_description)
+
+
+def _validate_int_not_bool(val: Any, field: str) -> int:
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise ValueError(f"{field} must be an integer, got {val!r}")
+    return val
+
+
+def _normalize_id_list(bank_txn_ids: Sequence[int], field: str = "bank_txn_ids") -> List[int]:
+    if not bank_txn_ids:
+        raise ValueError(f"{field} must contain at least one bank_txn_id.")
+    seen: set[int] = set()
+    out: List[int] = []
+    for raw_id in bank_txn_ids:
+        bid = _validate_int_not_bool(raw_id, field)
+        if bid <= 0:
+            raise ValueError(f"{field} entries must be positive integers, got {bid!r}")
+        if bid not in seen:
+            seen.add(bid)
+            out.append(bid)
+    return out
+
+
+def _clean_actor(actor: str) -> str:
+    return str(actor).strip() or "cpa"
+
+
+def _review_snapshot(row: sqlite3.Row) -> Dict[str, Any]:
+    return {
+        "status": row["status"],
+        "target_account_code": row["target_account_code"],
+        "vendor_id": row["vendor_id"],
+        "splits_json": row["splits_json"],
+        "paired_bank_txn_id": row["paired_bank_txn_id"],
+        "suggestion_source": row["suggestion_source"],
+        "confidence": row["confidence"],
+        "reason": row["reason"],
+        "guardrail_flags_json": row["guardrail_flags_json"],
+        "de_minimis_flag": row["de_minimis_flag"],
+        "client_question": row["client_question"],
+        "client_answer": row["client_answer"],
+        "posted_entry_id": row["posted_entry_id"],
+    }
+
+
+def _log_review_event(
+    con: sqlite3.Connection,
+    bank_txn_id: int,
+    actor: str,
+    action: str,
+    before: Dict[str, Any],
+    after: Dict[str, Any],
+    created_at: str,
+) -> None:
+    con.execute(
+        """
+        INSERT INTO review_events(
+            bank_txn_id, actor, action, before_json, after_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        (
+            bank_txn_id,
+            actor,
+            action,
+            json.dumps(before, sort_keys=True, separators=(",", ":")),
+            json.dumps(after, sort_keys=True, separators=(",", ":")),
+            created_at,
+        ),
+    )
+
+
+def _fetch_txn_and_review(con: sqlite3.Connection, bank_txn_id: int) -> sqlite3.Row:
+    row = con.execute(
+        """
+        SELECT bt.id AS bank_txn_id, bt.batch_id, bt.bank_account_id, bt.txn_date,
+               bt.raw_description, bt.norm_payee, bt.signed_cents, bt.fingerprint,
+               ba.account_code AS bank_account_code, ba.kind AS bank_kind,
+               ib.source_document_id,
+               tr.status, tr.target_account_code, tr.vendor_id, tr.splits_json,
+               tr.paired_bank_txn_id, tr.suggestion_source, tr.confidence, tr.reason,
+               tr.guardrail_flags_json, tr.de_minimis_flag, tr.client_question,
+               tr.client_answer, tr.posted_entry_id, tr.updated_at
+        FROM bank_txns bt
+        JOIN bank_accounts ba ON ba.id = bt.bank_account_id
+        JOIN import_batches ib ON ib.id = bt.batch_id
+        JOIN txn_review tr ON tr.bank_txn_id = bt.id
+        WHERE bt.id = ?
+        """,
+        (bank_txn_id,),
+    ).fetchone()
+    if row is None:
+        raise ValueError(f"bank_txn #{bank_txn_id} not found.")
+    return row
+
+
+def _ensure_not_posted(row: sqlite3.Row) -> None:
+    if row["status"] == "posted":
+        raise ValueError(
+            f"bank_txn #{row['bank_txn_id']} is already posted (entry #{row['posted_entry_id']}); "
+            "use reclass_posted_entry or reverse_and_reopen_txn instead."
+        )
+
+
+def _ensure_account_exists(con: sqlite3.Connection, account_code: str) -> str:
+    code = str(account_code).strip()
+    if not code:
+        raise ValueError("account_code is required.")
+    row = con.execute("SELECT code FROM accounts WHERE code = ?", (code,)).fetchone()
+    if row is None:
+        raise ValueError(f"Unknown GL account_code: {code!r}")
+    return code
+
+
+def _ensure_vendor_exists(con: sqlite3.Connection, vendor_id: Optional[int]) -> Optional[int]:
+    if vendor_id is None:
+        return None
+    vid = _validate_int_not_bool(vendor_id, "vendor_id")
+    row = con.execute("SELECT id FROM vendors WHERE id = ?", (vid,)).fetchone()
+    if row is None:
+        raise ValueError(f"Unknown vendor_id: {vid}")
+    return vid
+
+
+def _unpair_counterpart_if_needed(
+    con: sqlite3.Connection,
+    row: sqlite3.Row,
+    *,
+    actor: str,
+    now: str,
+    skip_ids: Optional[set[int]] = None,
+) -> None:
+    """If `row` was paired with another bank_txn, cleanly clear the counterpart's link."""
+    other_id = row["paired_bank_txn_id"]
+    if other_id is None:
+        return
+    if skip_ids and other_id in skip_ids:
+        return
+    other = _fetch_txn_and_review(con, other_id)
+    if other["status"] == "posted":
+        raise ValueError(
+            f"Cannot unpair bank_txn #{row['bank_txn_id']}: paired counterpart #{other_id} is already posted."
+        )
+    before = _review_snapshot(other)
+    new_status = other["status"]
+    if new_status == "ready" and other["target_account_code"] is None and (other["splits_json"] or "[]") == "[]":
+        new_status = "needs_review"
+    con.execute(
+        """
+        UPDATE txn_review
+        SET paired_bank_txn_id = NULL,
+            status = ?,
+            reason = ?,
+            updated_at = ?
+        WHERE bank_txn_id = ?
+        """,
+        (
+            new_status,
+            f"Unpaired from bank_txn #{row['bank_txn_id']}",
+            now,
+            other_id,
+        ),
+    )
+    after = _review_snapshot(_fetch_txn_and_review(con, other_id))
+    _log_review_event(con, other_id, actor, "unpair_transfer", before, after, now)
+
+
+def _get_default_fund_code(con: sqlite3.Connection) -> str:
+    row = con.execute(
+        "SELECT code FROM funds ORDER BY CASE WHEN code = 'MAIN' THEN 0 ELSE 1 END, code ASC LIMIT 1"
+    ).fetchone()
+    if row is None:
+        raise ValueError("No fund configured in workspace ledger.")
+    return str(row["code"])
+
+
+def _safe_json_list(raw: Optional[str]) -> List[Any]:
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, list) else []
+    except json.JSONDecodeError:
+        return []
+
+
+# ---------------- Read-Only Payee-Grouped Review Queue ----------------
+
+
+def get_review_queue(
+    slug: str,
+    *,
+    status_filter: Optional[str] = None,
+    bank_account_id: Optional[int] = None,
+    data_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """
+    Read-only payee-grouped review queue for a client workspace.
+
+    Groups transactions by `(norm_payee or raw_description, status)` so a CPA can
+    resolve dozens of lines from the same merchant in one keystroke.
+    """
+    sfilter: Optional[str] = None
+    if status_filter is not None:
+        sfilter = str(status_filter).strip().lower()
+        if sfilter not in VALID_REVIEW_STATUSES:
+            raise ValueError(
+                f"Invalid status_filter {status_filter!r}. Choose from: {sorted(VALID_REVIEW_STATUSES)}"
+            )
+    acct_id_filter: Optional[int] = None
+    if bank_account_id is not None:
+        acct_id_filter = _validate_int_not_bool(bank_account_id, "bank_account_id")
+
+    counts_by_status: Dict[str, int] = {
+        "needs_review": 0,
+        "ready": 0,
+        "ask_client": 0,
+        "posted": 0,
+        "excluded_dup": 0,
+    }
+
+    con = open_workspace_ledger_ro(slug, data_dir=data_dir)
+    try:
+        if not has_smb_schema(con):
+            return {
+                "counts_by_status": counts_by_status,
+                "total_groups": 0,
+                "groups": [],
+            }
+
+        count_sql = """
+            SELECT tr.status, COUNT(*) AS cnt
+            FROM txn_review tr
+            JOIN bank_txns bt ON bt.id = tr.bank_txn_id
+        """
+        count_params: List[Any] = []
+        if acct_id_filter is not None:
+            count_sql += " WHERE bt.bank_account_id = ?"
+            count_params.append(acct_id_filter)
+        count_sql += " GROUP BY tr.status"
+        for r in con.execute(count_sql, count_params).fetchall():
+            counts_by_status[r["status"]] = int(r["cnt"])
+
+        sql = """
+            SELECT bt.id AS bank_txn_id, bt.batch_id, bt.bank_account_id,
+                   ba.account_code AS bank_account_code, ba.kind AS bank_kind,
+                   bt.row_num, bt.txn_date, bt.raw_description, bt.norm_payee,
+                   bt.signed_cents, bt.duplicate_ordinal, bt.within_batch_repeat,
+                   bt.fingerprint,
+                   tr.status, tr.target_account_code, tr.vendor_id,
+                   v.name AS vendor_name,
+                   tr.splits_json, tr.paired_bank_txn_id,
+                   tr.suggestion_source, tr.confidence, tr.reason,
+                   tr.guardrail_flags_json, tr.de_minimis_flag,
+                   tr.client_question, tr.client_answer,
+                   tr.posted_entry_id, tr.updated_at
+            FROM bank_txns bt
+            JOIN bank_accounts ba ON ba.id = bt.bank_account_id
+            JOIN txn_review tr ON tr.bank_txn_id = bt.id
+            LEFT JOIN vendors v ON v.id = tr.vendor_id
+            WHERE 1=1
+        """
+        params: List[Any] = []
+        if sfilter is not None:
+            sql += " AND tr.status = ?"
+            params.append(sfilter)
+        if acct_id_filter is not None:
+            sql += " AND bt.bank_account_id = ?"
+            params.append(acct_id_filter)
+        sql += " ORDER BY bt.txn_date ASC, bt.id ASC"
+
+        rows = con.execute(sql, params).fetchall()
+    finally:
+        con.close()
+
+    grouped: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+    for r in rows:
+        group_payee = (r["norm_payee"] or "").strip() or r["raw_description"]
+        key = (group_payee, r["status"])
+        txn_dict = {
+            "bank_txn_id": int(r["bank_txn_id"]),
+            "batch_id": int(r["batch_id"]),
+            "bank_account_id": int(r["bank_account_id"]),
+            "bank_account_code": r["bank_account_code"],
+            "bank_kind": r["bank_kind"],
+            "row_num": int(r["row_num"]),
+            "txn_date": r["txn_date"],
+            "raw_description": r["raw_description"],
+            "norm_payee": r["norm_payee"],
+            "signed_cents": int(r["signed_cents"]),
+            "duplicate_ordinal": int(r["duplicate_ordinal"]),
+            "within_batch_repeat": bool(r["within_batch_repeat"]),
+            "fingerprint": r["fingerprint"],
+            "status": r["status"],
+            "target_account_code": r["target_account_code"],
+            "vendor_id": r["vendor_id"],
+            "vendor_name": r["vendor_name"] or "",
+            "splits": _safe_json_list(r["splits_json"]),
+            "paired_bank_txn_id": r["paired_bank_txn_id"],
+            "suggestion_source": r["suggestion_source"],
+            "confidence": r["confidence"],
+            "reason": r["reason"],
+            "guardrail_flags": _safe_json_list(r["guardrail_flags_json"]),
+            "de_minimis_flag": bool(r["de_minimis_flag"]),
+            "client_question": r["client_question"],
+            "client_answer": r["client_answer"],
+            "posted_entry_id": r["posted_entry_id"],
+            "updated_at": r["updated_at"],
+        }
+        grouped.setdefault(key, []).append(txn_dict)
+
+    groups: List[Dict[str, Any]] = []
+    for (payee, status), txns in grouped.items():
+        net_cents = sum(t["signed_cents"] for t in txns)
+        total_abs_cents = sum(abs(t["signed_cents"]) for t in txns)
+
+        # Representative target_account_code (mode among non-None)
+        acct_counts: Dict[str, int] = {}
+        for t in txns:
+            if t["target_account_code"]:
+                acct_counts[t["target_account_code"]] = acct_counts.get(t["target_account_code"], 0) + 1
+        suggested_account_code = (
+            max(acct_counts.items(), key=lambda kv: kv[1])[0] if acct_counts else None
+        )
+
+        # Representative suggestion_source (mode among non-'none')
+        src_counts: Dict[str, int] = {}
+        for t in txns:
+            if t["suggestion_source"] and t["suggestion_source"] != "none":
+                src_counts[t["suggestion_source"]] = src_counts.get(t["suggestion_source"], 0) + 1
+        suggestion_source = (
+            max(src_counts.items(), key=lambda kv: kv[1])[0] if src_counts else "none"
+        )
+
+        confidences = [t["confidence"] for t in txns if t["confidence"] is not None]
+        confidence = min(confidences) if confidences else None
+        reason = next((t["reason"] for t in txns if t["reason"]), "")
+
+        flags_set: set[str] = set()
+        for t in txns:
+            for fl in t["guardrail_flags"]:
+                flags_set.add(str(fl))
+
+        groups.append(
+            {
+                "norm_payee": payee,
+                "status": status,
+                "txn_count": len(txns),
+                "net_cents": net_cents,
+                "total_abs_cents": total_abs_cents,
+                "bank_txn_ids": [t["bank_txn_id"] for t in txns],
+                "suggested_account_code": suggested_account_code,
+                "suggestion_source": suggestion_source,
+                "confidence": confidence,
+                "reason": reason,
+                "guardrail_flags": sorted(flags_set),
+                "has_de_minimis_flag": any(t["de_minimis_flag"] for t in txns),
+                "paired_count": sum(1 for t in txns if t["paired_bank_txn_id"] is not None),
+                "transactions": txns,
+            }
+        )
+
+    groups.sort(
+        key=lambda g: (
+            _STATUS_SORT_ORDER.get(g["status"], 99),
+            -g["total_abs_cents"],
+            g["norm_payee"],
+        )
+    )
+
+    return {
+        "counts_by_status": counts_by_status,
+        "total_groups": len(groups),
+        "groups": groups,
+    }
+
+
+# ---------------- Vendors & Rules ----------------
+
+
+def upsert_vendor(
+    slug: str,
+    *,
+    name: str,
+    tax_classification: str = "unknown",
+    w9_status: str = "missing",
+    w9_document_id: Optional[int] = None,
+    tin_last4: str = "",
+    is_legal_or_medical: bool = False,
+    default_account_code: Optional[str] = None,
+    aliases: Optional[List[str]] = None,
+    notes: str = "",
+    data_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Create or update a client vendor record (and optional normalized payee aliases)."""
+    name_clean = str(name).strip()
+    if not name_clean:
+        raise ValueError("Vendor name is required.")
+    tc_clean = str(tax_classification).strip().lower()
+    if tc_clean not in VALID_TAX_CLASSIFICATIONS:
+        raise ValueError(
+            f"Invalid tax_classification {tax_classification!r}. "
+            f"Choose from: {sorted(VALID_TAX_CLASSIFICATIONS)}"
+        )
+    w9_clean = str(w9_status).strip().lower()
+    if w9_clean not in VALID_W9_STATUSES:
+        raise ValueError(
+            f"Invalid w9_status {w9_status!r}. Choose from: {sorted(VALID_W9_STATUSES)}"
+        )
+    tin_clean = str(tin_last4).strip()
+    if tin_clean and not re.fullmatch(r"\d{4}", tin_clean):
+        raise ValueError("tin_last4 must be empty or exactly 4 digits (never store full TIN/SSN).")
+    legal_med = 1 if bool(is_legal_or_medical) else 0
+    notes_clean = str(notes).strip()
+
+    con = open_workspace_ledger(slug, data_dir=data_dir)
+    in_tx = False
+    try:
+        con.execute("BEGIN IMMEDIATE")
+        in_tx = True
+        ensure_smb_schema(con)
+
+        def_acct: Optional[str] = None
+        if default_account_code is not None and str(default_account_code).strip():
+            def_acct = _ensure_account_exists(con, str(default_account_code))
+
+        w9_doc_id: Optional[int] = None
+        if w9_document_id is not None:
+            w9_doc_id = _validate_int_not_bool(w9_document_id, "w9_document_id")
+            if con.execute("SELECT id FROM source_documents WHERE id = ?", (w9_doc_id,)).fetchone() is None:
+                raise ValueError(f"Unknown w9_document_id: {w9_doc_id}")
+
+        now = _utc_now_iso()
+        existing = con.execute(
+            "SELECT id, created_at FROM vendors WHERE name = ?",
+            (name_clean,),
+        ).fetchone()
+        if existing is not None:
+            vendor_id = int(existing["id"])
+            created_at = existing["created_at"]
+            con.execute(
+                """
+                UPDATE vendors
+                SET tax_classification = ?,
+                    w9_status = ?,
+                    w9_document_id = ?,
+                    tin_last4 = ?,
+                    is_legal_or_medical = ?,
+                    default_account_code = ?,
+                    notes = ?
+                WHERE id = ?
+                """,
+                (tc_clean, w9_clean, w9_doc_id, tin_clean, legal_med, def_acct, notes_clean, vendor_id),
+            )
+        else:
+            created_at = now
+            cur = con.execute(
+                """
+                INSERT INTO vendors(
+                    name, tax_classification, w9_status, w9_document_id,
+                    tin_last4, is_legal_or_medical, default_account_code, notes, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (name_clean, tc_clean, w9_clean, w9_doc_id, tin_clean, legal_med, def_acct, notes_clean, created_at),
+            )
+            vendor_id = int(cur.lastrowid)
+
+        if aliases is not None:
+            for raw_alias in aliases:
+                alias_clean = str(raw_alias).strip().upper()
+                if alias_clean:
+                    con.execute(
+                        "INSERT OR REPLACE INTO payee_aliases(norm_payee, vendor_id) VALUES (?, ?)",
+                        (alias_clean, vendor_id),
+                    )
+
+        stored_aliases = [
+            r["norm_payee"]
+            for r in con.execute(
+                "SELECT norm_payee FROM payee_aliases WHERE vendor_id = ? ORDER BY norm_payee ASC",
+                (vendor_id,),
+            ).fetchall()
+        ]
+        con.execute("COMMIT")
+        in_tx = False
+        return {
+            "id": vendor_id,
+            "name": name_clean,
+            "tax_classification": tc_clean,
+            "w9_status": w9_clean,
+            "w9_document_id": w9_doc_id,
+            "tin_last4": tin_clean,
+            "is_legal_or_medical": bool(legal_med),
+            "default_account_code": def_acct,
+            "aliases": stored_aliases,
+            "notes": notes_clean,
+            "created_at": created_at,
+        }
+    except Exception:
+        _safe_rollback(con, in_tx)
+        raise
+    finally:
+        con.close()
+
+
+def list_vendors(slug: str, data_dir: Optional[Path] = None) -> List[Dict[str, Any]]:
+    """List all vendors and their normalized payee aliases for a workspace (read-only)."""
+    con = open_workspace_ledger_ro(slug, data_dir=data_dir)
+    try:
+        if not has_smb_schema(con):
+            return []
+        vrows = con.execute(
+            """
+            SELECT id, name, tax_classification, w9_status, w9_document_id,
+                   tin_last4, is_legal_or_medical, default_account_code, notes, created_at
+            FROM vendors
+            ORDER BY name ASC
+            """
+        ).fetchall()
+        alias_map: Dict[int, List[str]] = {}
+        for ar in con.execute(
+            "SELECT norm_payee, vendor_id FROM payee_aliases ORDER BY norm_payee ASC"
+        ).fetchall():
+            alias_map.setdefault(int(ar["vendor_id"]), []).append(ar["norm_payee"])
+        return [
+            {
+                "id": int(r["id"]),
+                "name": r["name"],
+                "tax_classification": r["tax_classification"],
+                "w9_status": r["w9_status"],
+                "w9_document_id": r["w9_document_id"],
+                "tin_last4": r["tin_last4"],
+                "is_legal_or_medical": bool(r["is_legal_or_medical"]),
+                "default_account_code": r["default_account_code"],
+                "aliases": alias_map.get(int(r["id"]), []),
+                "notes": r["notes"],
+                "created_at": r["created_at"],
+            }
+            for r in vrows
+        ]
+    finally:
+        con.close()
+
+
+def _upsert_client_rule_tx(
+    con: sqlite3.Connection,
+    *,
+    pattern: str,
+    target_account_code: str,
+    match_type: str,
+    vendor_id: Optional[int],
+    auto_approve: bool,
+    priority: int,
+    now: str,
+) -> Dict[str, Any]:
+    existing = con.execute(
+        "SELECT id, version, hit_count, created_at FROM rules WHERE pattern = ? AND match_type = ?",
+        (pattern, match_type),
+    ).fetchone()
+    auto_int = 1 if auto_approve else 0
+    if existing is not None:
+        rule_id = int(existing["id"])
+        new_version = int(existing["version"]) + 1
+        hit_count = int(existing["hit_count"])
+        created_at = existing["created_at"]
+        con.execute(
+            """
+            UPDATE rules
+            SET target_account_code = ?,
+                vendor_id = ?,
+                auto_approve = ?,
+                priority = ?,
+                active = 1,
+                version = ?,
+                updated_at = ?
+            WHERE id = ?
+            """,
+            (target_account_code, vendor_id, auto_int, priority, new_version, now, rule_id),
+        )
+    else:
+        new_version = 1
+        hit_count = 0
+        created_at = now
+        cur = con.execute(
+            """
+            INSERT INTO rules(
+                pattern, match_type, target_account_code, vendor_id,
+                auto_approve, priority, active, hit_count, version, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, 1, 0, 1, ?, ?)
+            """,
+            (pattern, match_type, target_account_code, vendor_id, auto_int, priority, now, now),
+        )
+        rule_id = int(cur.lastrowid)
+
+    return {
+        "id": rule_id,
+        "scope": "client",
+        "pattern": pattern,
+        "match_type": match_type,
+        "target_account_code": target_account_code,
+        "vendor_id": vendor_id,
+        "auto_approve": bool(auto_int),
+        "priority": priority,
+        "active": True,
+        "hit_count": hit_count,
+        "version": new_version,
+        "created_at": created_at,
+        "updated_at": now,
+    }
+
+
+def _upsert_firm_rule(
+    *,
+    pattern: str,
+    target_account_code: str,
+    match_type: str,
+    vendor_name: str,
+    auto_approve: bool,
+    priority: int,
+    data_dir: Optional[Path],
+) -> Dict[str, Any]:
+    now = _utc_now_iso()
+    auto_int = 1 if auto_approve else 0
+    fcon = open_firm_db(_firm_db_for(data_dir))
+    in_tx = False
+    try:
+        fcon.execute("BEGIN IMMEDIATE")
+        in_tx = True
+        existing = fcon.execute(
+            "SELECT id, version, hit_count, created_at FROM firm_rules WHERE pattern = ? AND match_type = ?",
+            (pattern, match_type),
+        ).fetchone()
+        if existing is not None:
+            rule_id = int(existing["id"])
+            new_version = int(existing["version"]) + 1
+            hit_count = int(existing["hit_count"])
+            created_at = existing["created_at"]
+            fcon.execute(
+                """
+                UPDATE firm_rules
+                SET target_account_code = ?,
+                    vendor_name = ?,
+                    auto_approve = ?,
+                    priority = ?,
+                    active = 1,
+                    version = ?,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (target_account_code, vendor_name, auto_int, priority, new_version, now, rule_id),
+            )
+        else:
+            new_version = 1
+            hit_count = 0
+            created_at = now
+            cur = fcon.execute(
+                """
+                INSERT INTO firm_rules(
+                    pattern, match_type, target_account_code, vendor_name,
+                    auto_approve, priority, active, hit_count, version, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, 1, 0, 1, ?, ?)
+                """,
+                (pattern, match_type, target_account_code, vendor_name, auto_int, priority, now, now),
+            )
+            rule_id = int(cur.lastrowid)
+        fcon.execute("COMMIT")
+        in_tx = False
+        return {
+            "id": rule_id,
+            "scope": "firm",
+            "pattern": pattern,
+            "match_type": match_type,
+            "target_account_code": target_account_code,
+            "vendor_name": vendor_name,
+            "auto_approve": bool(auto_int),
+            "priority": priority,
+            "active": True,
+            "hit_count": hit_count,
+            "version": new_version,
+            "created_at": created_at,
+            "updated_at": now,
+        }
+    except Exception:
+        _safe_rollback(fcon, in_tx)
+        raise
+    finally:
+        fcon.close()
+
+
+def upsert_rule(
+    slug: str,
+    *,
+    pattern: str,
+    target_account_code: str,
+    match_type: str = "contains",
+    scope: str = "client",
+    vendor_id: Optional[int] = None,
+    vendor_name: str = "",
+    auto_approve: bool = False,
+    priority: int = 100,
+    data_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """
+    Create or update a client-specific (`rules`) or firm-wide (`firm_rules`) categorization rule.
+
+    Enforces the non-negotiable `auto_approve` blocklist: raises `ValueError` if
+    `auto_approve=True` is requested on a split-required, transfer, processor, tax,
+    or ambiguous merchant pattern.
+    """
+    pat_clean = str(pattern).strip()
+    if not pat_clean:
+        raise ValueError("Rule pattern is required.")
+    mt_clean = str(match_type).strip().lower()
+    if mt_clean not in VALID_MATCH_TYPES:
+        raise ValueError(
+            f"Invalid match_type {match_type!r}. Choose from: {sorted(VALID_MATCH_TYPES)}"
+        )
+    if mt_clean == "regex":
+        try:
+            re.compile(pat_clean)
+        except re.error as exc:
+            raise ValueError(f"Invalid regex pattern {pat_clean!r}: {exc}") from exc
+
+    scope_clean = str(scope).strip().lower()
+    if scope_clean not in VALID_RULE_SCOPES:
+        raise ValueError(
+            f"Invalid scope {scope!r}. Choose from: {sorted(VALID_RULE_SCOPES)}"
+        )
+    prio = _validate_int_not_bool(priority, "priority")
+
+    if auto_approve:
+        blocked, reason = is_auto_approve_blocked(pat_clean, pat_clean)
+        if blocked:
+            raise ValueError(
+                f"Auto-approve rule rejected for pattern {pat_clean!r}: {reason}"
+            )
+
+    con = open_workspace_ledger(slug, data_dir=data_dir)
+    in_tx = False
+    resolved_vendor_name = str(vendor_name).strip()
+    try:
+        con.execute("BEGIN IMMEDIATE")
+        in_tx = True
+        ensure_smb_schema(con)
+        acct_code = _ensure_account_exists(con, target_account_code)
+        vid = _ensure_vendor_exists(con, vendor_id)
+        if vid is not None and not resolved_vendor_name:
+            vrow = con.execute("SELECT name FROM vendors WHERE id = ?", (vid,)).fetchone()
+            if vrow is not None:
+                resolved_vendor_name = vrow["name"]
+
+        if scope_clean == "client":
+            now = _utc_now_iso()
+            rule = _upsert_client_rule_tx(
+                con,
+                pattern=pat_clean,
+                target_account_code=acct_code,
+                match_type=mt_clean,
+                vendor_id=vid,
+                auto_approve=bool(auto_approve),
+                priority=prio,
+                now=now,
+            )
+            con.execute("COMMIT")
+            in_tx = False
+            return rule
+
+        con.execute("COMMIT")
+        in_tx = False
+    except Exception:
+        _safe_rollback(con, in_tx)
+        raise
+    finally:
+        con.close()
+
+    return _upsert_firm_rule(
+        pattern=pat_clean,
+        target_account_code=acct_code,
+        match_type=mt_clean,
+        vendor_name=resolved_vendor_name,
+        auto_approve=bool(auto_approve),
+        priority=prio,
+        data_dir=data_dir,
+    )
+
+
+def list_rules(
+    slug: str,
+    *,
+    include_firm: bool = True,
+    data_dir: Optional[Path] = None,
+) -> List[Dict[str, Any]]:
+    """List active and inactive client rules, optionally followed by firm-wide rules."""
+    out: List[Dict[str, Any]] = []
+    con = open_workspace_ledger_ro(slug, data_dir=data_dir)
+    try:
+        if has_smb_schema(con):
+            rows = con.execute(
+                """
+                SELECT r.id, r.pattern, r.match_type, r.target_account_code, r.vendor_id,
+                       v.name AS vendor_name, r.auto_approve, r.priority, r.active,
+                       r.hit_count, r.version, r.created_at, r.updated_at
+                FROM rules r
+                LEFT JOIN vendors v ON v.id = r.vendor_id
+                ORDER BY r.priority ASC, r.id ASC
+                """
+            ).fetchall()
+            for r in rows:
+                out.append(
+                    {
+                        "id": int(r["id"]),
+                        "scope": "client",
+                        "pattern": r["pattern"],
+                        "match_type": r["match_type"],
+                        "target_account_code": r["target_account_code"],
+                        "vendor_id": r["vendor_id"],
+                        "vendor_name": r["vendor_name"] or "",
+                        "auto_approve": bool(r["auto_approve"]),
+                        "priority": int(r["priority"]),
+                        "active": bool(r["active"]),
+                        "hit_count": int(r["hit_count"]),
+                        "version": int(r["version"]),
+                        "created_at": r["created_at"],
+                        "updated_at": r["updated_at"],
+                    }
+                )
+    finally:
+        con.close()
+
+    if include_firm:
+        fcon = open_firm_db(_firm_db_for(data_dir))
+        try:
+            frows = fcon.execute(
+                """
+                SELECT id, pattern, match_type, target_account_code, vendor_name,
+                       auto_approve, priority, active, hit_count, version, created_at, updated_at
+                FROM firm_rules
+                ORDER BY priority ASC, id ASC
+                """
+            ).fetchall()
+            for r in frows:
+                out.append(
+                    {
+                        "id": int(r["id"]),
+                        "scope": "firm",
+                        "pattern": r["pattern"],
+                        "match_type": r["match_type"],
+                        "target_account_code": r["target_account_code"],
+                        "vendor_id": None,
+                        "vendor_name": r["vendor_name"],
+                        "auto_approve": bool(r["auto_approve"]),
+                        "priority": int(r["priority"]),
+                        "active": bool(r["active"]),
+                        "hit_count": int(r["hit_count"]),
+                        "version": int(r["version"]),
+                        "created_at": r["created_at"],
+                        "updated_at": r["updated_at"],
+                    }
+                )
+        finally:
+            fcon.close()
+
+    return out
+
+
+# ---------------- Reviewer Mutations ----------------
+
+
+def approve_transactions(
+    slug: str,
+    bank_txn_ids: List[int],
+    *,
+    target_account_code: str,
+    vendor_id: Optional[int] = None,
+    create_rule: bool = False,
+    rule_scope: str = "client",
+    auto_approve_rule: bool = False,
+    rule_pattern: Optional[str] = None,
+    actor: str = "cpa",
+    data_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """
+    Approve one or more bank transactions to `status='ready'` on `target_account_code`,
+    optionally saving a reusable client- or firm-scoped categorization rule.
+
+    Raises `ValueError` if `auto_approve_rule=True` is requested on a guardrail-blocked payee.
+    """
+    ids = _normalize_id_list(bank_txn_ids)
+    actor_clean = _clean_actor(actor)
+    scope_clean = str(rule_scope).strip().lower()
+    if create_rule and scope_clean not in VALID_RULE_SCOPES:
+        raise ValueError(
+            f"Invalid rule_scope {rule_scope!r}. Choose from: {sorted(VALID_RULE_SCOPES)}"
+        )
+
+    con = open_workspace_ledger(slug, data_dir=data_dir)
+    in_tx = False
+    created_rule: Optional[Dict[str, Any]] = None
+    firm_rule_payload: Optional[Dict[str, Any]] = None
+    try:
+        con.execute("BEGIN IMMEDIATE")
+        in_tx = True
+        ensure_smb_schema(con)
+
+        acct_code = _ensure_account_exists(con, target_account_code)
+        vid = _ensure_vendor_exists(con, vendor_id)
+        rows = [_fetch_txn_and_review(con, bid) for bid in ids]
+        for r in rows:
+            _ensure_not_posted(r)
+
+        resolved_pattern: Optional[str] = None
+        if create_rule:
+            if rule_pattern is not None and str(rule_pattern).strip():
+                resolved_pattern = str(rule_pattern).strip()
+            else:
+                first = rows[0]
+                resolved_pattern = ((first["norm_payee"] or "").strip() or first["raw_description"].strip())
+            if not resolved_pattern:
+                raise ValueError("Cannot create rule: empty pattern.")
+            if auto_approve_rule:
+                blocked, reason = is_auto_approve_blocked(resolved_pattern, resolved_pattern)
+                if blocked:
+                    raise ValueError(
+                        f"Auto-approve rule rejected for pattern {resolved_pattern!r}: {reason}"
+                    )
+                for r in rows:
+                    b2, r2 = is_auto_approve_blocked(r["norm_payee"], r["raw_description"])
+                    if b2:
+                        payee_label = r["norm_payee"] or r["raw_description"]
+                        raise ValueError(
+                            f"Auto-approve rule rejected for payee {payee_label!r}: {r2}"
+                        )
+
+        now = _utc_now_iso()
+        id_set = set(ids)
+        for r in rows:
+            _unpair_counterpart_if_needed(con, r, actor=actor_clean, now=now, skip_ids=id_set)
+            before = _review_snapshot(r)
+            final_vid = vid if vid is not None else r["vendor_id"]
+            con.execute(
+                """
+                UPDATE txn_review
+                SET status = 'ready',
+                    target_account_code = ?,
+                    vendor_id = ?,
+                    splits_json = '[]',
+                    paired_bank_txn_id = NULL,
+                    suggestion_source = 'manual',
+                    confidence = 1.0,
+                    reason = 'Approved by reviewer',
+                    updated_at = ?
+                WHERE bank_txn_id = ?
+                """,
+                (acct_code, final_vid, now, r["bank_txn_id"]),
+            )
+            after = _review_snapshot(_fetch_txn_and_review(con, r["bank_txn_id"]))
+            _log_review_event(con, r["bank_txn_id"], actor_clean, "approve", before, after, now)
+
+        if create_rule and resolved_pattern is not None:
+            if scope_clean == "client":
+                created_rule = _upsert_client_rule_tx(
+                    con,
+                    pattern=resolved_pattern,
+                    target_account_code=acct_code,
+                    match_type="contains",
+                    vendor_id=vid,
+                    auto_approve=bool(auto_approve_rule),
+                    priority=100,
+                    now=now,
+                )
+            else:
+                vname = ""
+                if vid is not None:
+                    vrow = con.execute("SELECT name FROM vendors WHERE id = ?", (vid,)).fetchone()
+                    if vrow is not None:
+                        vname = vrow["name"]
+                firm_rule_payload = {
+                    "pattern": resolved_pattern,
+                    "target_account_code": acct_code,
+                    "match_type": "contains",
+                    "vendor_name": vname,
+                    "auto_approve": bool(auto_approve_rule),
+                    "priority": 100,
+                }
+
+        con.execute("COMMIT")
+        in_tx = False
+    except Exception:
+        _safe_rollback(con, in_tx)
+        raise
+    finally:
+        con.close()
+
+    if firm_rule_payload is not None:
+        created_rule = _upsert_firm_rule(**firm_rule_payload, data_dir=data_dir)
+
+    return {
+        "updated_count": len(ids),
+        "bank_txn_ids": ids,
+        "status": "ready",
+        "target_account_code": acct_code,
+        "vendor_id": vid,
+        "rule": created_rule,
+    }
+
+
+def mark_owner_draw(
+    slug: str,
+    bank_txn_ids: List[int],
+    *,
+    actor: str = "cpa",
+    data_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """
+    Mark commingled personal transactions as Owner Draw (`3200` for outflows `signed_cents < 0`)
+    or Owner Contribution (`3100` for inflows `signed_cents > 0`), clearing any splits/pairs.
+    """
+    ids = _normalize_id_list(bank_txn_ids)
+    actor_clean = _clean_actor(actor)
+
+    con = open_workspace_ledger(slug, data_dir=data_dir)
+    in_tx = False
+    try:
+        con.execute("BEGIN IMMEDIATE")
+        in_tx = True
+        ensure_smb_schema(con)
+
+        rows = [_fetch_txn_and_review(con, bid) for bid in ids]
+        for r in rows:
+            _ensure_not_posted(r)
+            if int(r["signed_cents"]) == 0:
+                raise ValueError(
+                    f"bank_txn #{r['bank_txn_id']} has signed_cents=0 and cannot be marked as owner draw/contribution."
+                )
+
+        needed_accts = {("3200" if int(r["signed_cents"]) < 0 else "3100") for r in rows}
+        for code in needed_accts:
+            _ensure_account_exists(con, code)
+
+        now = _utc_now_iso()
+        id_set = set(ids)
+        assigned: Dict[int, str] = {}
+        for r in rows:
+            _unpair_counterpart_if_needed(con, r, actor=actor_clean, now=now, skip_ids=id_set)
+            before = _review_snapshot(r)
+            is_outflow = int(r["signed_cents"]) < 0
+            acct_code = "3200" if is_outflow else "3100"
+            reason = (
+                "Owner draw / personal spending (0% deductible)"
+                if is_outflow
+                else "Owner contribution (equity inflow)"
+            )
+            con.execute(
+                """
+                UPDATE txn_review
+                SET status = 'ready',
+                    target_account_code = ?,
+                    splits_json = '[]',
+                    paired_bank_txn_id = NULL,
+                    suggestion_source = 'manual',
+                    confidence = 1.0,
+                    reason = ?,
+                    updated_at = ?
+                WHERE bank_txn_id = ?
+                """,
+                (acct_code, reason, now, r["bank_txn_id"]),
+            )
+            after = _review_snapshot(_fetch_txn_and_review(con, r["bank_txn_id"]))
+            _log_review_event(con, r["bank_txn_id"], actor_clean, "mark_owner_draw", before, after, now)
+            assigned[int(r["bank_txn_id"])] = acct_code
+
+        con.execute("COMMIT")
+        in_tx = False
+        return {
+            "updated_count": len(ids),
+            "bank_txn_ids": ids,
+            "status": "ready",
+            "assigned_accounts": assigned,
+        }
+    except Exception:
+        _safe_rollback(con, in_tx)
+        raise
+    finally:
+        con.close()
+
+
+def mark_transfer(
+    slug: str,
+    bank_txn_id: int,
+    *,
+    paired_bank_txn_id: Optional[int] = None,
+    actor: str = "cpa",
+    data_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """
+    Mark a bank transaction as either:
+      - A symmetrically paired two-statement transfer (`paired_bank_txn_id` given: verifies
+        distinct `bank_account_id` and opposite non-zero `signed_cents`, marks both `'ready'`), or
+      - An unpaired single-sided transfer routed to `1099 Transfers Clearing` (`paired_bank_txn_id=None`).
+    """
+    bid = _validate_int_not_bool(bank_txn_id, "bank_txn_id")
+    pid = (
+        _validate_int_not_bool(paired_bank_txn_id, "paired_bank_txn_id")
+        if paired_bank_txn_id is not None
+        else None
+    )
+    actor_clean = _clean_actor(actor)
+
+    con = open_workspace_ledger(slug, data_dir=data_dir)
+    in_tx = False
+    try:
+        con.execute("BEGIN IMMEDIATE")
+        in_tx = True
+        ensure_smb_schema(con)
+
+        row_a = _fetch_txn_and_review(con, bid)
+        _ensure_not_posted(row_a)
+        now = _utc_now_iso()
+
+        if pid is not None:
+            if pid == bid:
+                raise ValueError("Cannot pair a bank transaction with itself.")
+            row_b = _fetch_txn_and_review(con, pid)
+            _ensure_not_posted(row_b)
+
+            if int(row_a["bank_account_id"]) == int(row_b["bank_account_id"]):
+                raise ValueError(
+                    "Paired transfer transactions must belong to distinct bank_accounts."
+                )
+            cents_a = int(row_a["signed_cents"])
+            cents_b = int(row_b["signed_cents"])
+            if cents_a == 0 or cents_a != -cents_b:
+                raise ValueError(
+                    f"Paired transfer amounts must be non-zero and exact opposites "
+                    f"(got {cents_a} and {cents_b} cents)."
+                )
+
+            skip = {bid, pid}
+            _unpair_counterpart_if_needed(con, row_a, actor=actor_clean, now=now, skip_ids=skip)
+            _unpair_counterpart_if_needed(con, row_b, actor=actor_clean, now=now, skip_ids=skip)
+
+            before_a = _review_snapshot(row_a)
+            before_b = _review_snapshot(row_b)
+
+            con.execute(
+                """
+                UPDATE txn_review
+                SET status = 'ready',
+                    target_account_code = NULL,
+                    splits_json = '[]',
+                    paired_bank_txn_id = ?,
+                    suggestion_source = 'manual',
+                    confidence = 1.0,
+                    reason = ?,
+                    updated_at = ?
+                WHERE bank_txn_id = ?
+                """,
+                (pid, f"Paired transfer with bank_txn #{pid}", now, bid),
+            )
+            con.execute(
+                """
+                UPDATE txn_review
+                SET status = 'ready',
+                    target_account_code = NULL,
+                    splits_json = '[]',
+                    paired_bank_txn_id = ?,
+                    suggestion_source = 'manual',
+                    confidence = 1.0,
+                    reason = ?,
+                    updated_at = ?
+                WHERE bank_txn_id = ?
+                """,
+                (bid, f"Paired transfer with bank_txn #{bid}", now, pid),
+            )
+
+            after_a = _review_snapshot(_fetch_txn_and_review(con, bid))
+            after_b = _review_snapshot(_fetch_txn_and_review(con, pid))
+            _log_review_event(con, bid, actor_clean, "mark_transfer_pair", before_a, after_a, now)
+            _log_review_event(con, pid, actor_clean, "mark_transfer_pair", before_b, after_b, now)
+
+            con.execute("COMMIT")
+            in_tx = False
+            return {
+                "mode": "paired",
+                "bank_txn_ids": [bid, pid],
+                "status": "ready",
+            }
+
+        # Unpaired single-sided transfer -> 1099 Transfers Clearing
+        _ensure_account_exists(con, "1099")
+        _unpair_counterpart_if_needed(con, row_a, actor=actor_clean, now=now)
+        before_a = _review_snapshot(row_a)
+        con.execute(
+            """
+            UPDATE txn_review
+            SET status = 'ready',
+                target_account_code = '1099',
+                splits_json = '[]',
+                paired_bank_txn_id = NULL,
+                suggestion_source = 'manual',
+                confidence = 1.0,
+                reason = 'Unpaired transfer routed to 1099 Transfers Clearing',
+                updated_at = ?
+            WHERE bank_txn_id = ?
+            """,
+            (now, bid),
+        )
+        after_a = _review_snapshot(_fetch_txn_and_review(con, bid))
+        _log_review_event(con, bid, actor_clean, "mark_transfer_clearing", before_a, after_a, now)
+
+        con.execute("COMMIT")
+        in_tx = False
+        return {
+            "mode": "clearing",
+            "bank_txn_ids": [bid],
+            "target_account_code": "1099",
+            "status": "ready",
+        }
+    except Exception:
+        _safe_rollback(con, in_tx)
+        raise
+    finally:
+        con.close()
+
+
+def _validate_and_normalize_splits(
+    con: sqlite3.Connection,
+    splits: List[Dict[str, Any]],
+    expected_signed_cents: int,
+) -> List[Dict[str, Any]]:
+    if not isinstance(splits, list) or len(splits) < 2:
+        raise ValueError("splits must be a list of at least 2 split items.")
+    if expected_signed_cents == 0:
+        raise ValueError("Cannot split a zero-cent transaction.")
+
+    normalized: List[Dict[str, Any]] = []
+    running_sum = 0
+    for idx, item in enumerate(splits):
+        if not isinstance(item, dict):
+            raise ValueError(f"Split item #{idx} must be a dict.")
+        acct = _ensure_account_exists(con, item.get("account_code", ""))
+        sc = _validate_int_not_bool(item.get("signed_cents"), f"splits[{idx}].signed_cents")
+        if sc == 0:
+            raise ValueError(f"splits[{idx}].signed_cents must be non-zero.")
+        memo = str(item.get("memo", "")).strip()
+        vid = _ensure_vendor_exists(con, item.get("vendor_id"))
+        running_sum += sc
+        normalized.append(
+            {
+                "account_code": acct,
+                "signed_cents": sc,
+                "memo": memo,
+                "vendor_id": vid,
+            }
+        )
+
+    if running_sum != expected_signed_cents:
+        raise ValueError(
+            f"Split algebraic sum ({running_sum} cents) does not equal "
+            f"transaction signed_cents ({expected_signed_cents} cents)."
+        )
+    return normalized
+
+
+def split_transaction(
+    slug: str,
+    bank_txn_id: int,
+    splits: List[Dict[str, Any]],
+    *,
+    actor: str = "cpa",
+    data_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """
+    Assign algebraic mixed-sign splits (`sum(s["signed_cents"]) == bank_txn.signed_cents`)
+    to a bank transaction and mark it `status='ready'`.
+
+    Supports both standard expense splits (e.g., loan principal + interest) and net-deposit
+    gross-ups (e.g., Stripe `+$971` -> `+$1,000` Gross Receipts `4010` + `-$29` Fee `6272`).
+    """
+    bid = _validate_int_not_bool(bank_txn_id, "bank_txn_id")
+    actor_clean = _clean_actor(actor)
+
+    con = open_workspace_ledger(slug, data_dir=data_dir)
+    in_tx = False
+    try:
+        con.execute("BEGIN IMMEDIATE")
+        in_tx = True
+        ensure_smb_schema(con)
+
+        row = _fetch_txn_and_review(con, bid)
+        _ensure_not_posted(row)
+        expected = int(row["signed_cents"])
+        normalized = _validate_and_normalize_splits(con, splits, expected)
+
+        now = _utc_now_iso()
+        _unpair_counterpart_if_needed(con, row, actor=actor_clean, now=now)
+        before = _review_snapshot(row)
+        splits_json = json.dumps(normalized, sort_keys=True, separators=(",", ":"))
+
+        con.execute(
+            """
+            UPDATE txn_review
+            SET status = 'ready',
+                target_account_code = NULL,
+                splits_json = ?,
+                paired_bank_txn_id = NULL,
+                suggestion_source = 'manual',
+                confidence = 1.0,
+                reason = ?,
+                updated_at = ?
+            WHERE bank_txn_id = ?
+            """,
+            (splits_json, f"Split across {len(normalized)} accounts", now, bid),
+        )
+        after = _review_snapshot(_fetch_txn_and_review(con, bid))
+        _log_review_event(con, bid, actor_clean, "split", before, after, now)
+
+        con.execute("COMMIT")
+        in_tx = False
+        return {
+            "bank_txn_id": bid,
+            "status": "ready",
+            "signed_cents": expected,
+            "splits": normalized,
+        }
+    except Exception:
+        _safe_rollback(con, in_tx)
+        raise
+    finally:
+        con.close()
+
+
+def flag_ask_client(
+    slug: str,
+    bank_txn_ids: List[int],
+    question: str,
+    *,
+    actor: str = "cpa",
+    data_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Flag one or more bank transactions as `ask_client` with a question for the business owner."""
+    ids = _normalize_id_list(bank_txn_ids)
+    q_clean = str(question).strip()
+    if not q_clean:
+        raise ValueError("question is required when flagging transactions for client follow-up.")
+    actor_clean = _clean_actor(actor)
+
+    con = open_workspace_ledger(slug, data_dir=data_dir)
+    in_tx = False
+    try:
+        con.execute("BEGIN IMMEDIATE")
+        in_tx = True
+        ensure_smb_schema(con)
+
+        rows = [_fetch_txn_and_review(con, bid) for bid in ids]
+        for r in rows:
+            _ensure_not_posted(r)
+
+        now = _utc_now_iso()
+        for r in rows:
+            before = _review_snapshot(r)
+            con.execute(
+                """
+                UPDATE txn_review
+                SET status = 'ask_client',
+                    client_question = ?,
+                    updated_at = ?
+                WHERE bank_txn_id = ?
+                """,
+                (q_clean, now, r["bank_txn_id"]),
+            )
+            after = _review_snapshot(_fetch_txn_and_review(con, r["bank_txn_id"]))
+            _log_review_event(con, r["bank_txn_id"], actor_clean, "flag_ask_client", before, after, now)
+
+        con.execute("COMMIT")
+        in_tx = False
+        return {
+            "updated_count": len(ids),
+            "bank_txn_ids": ids,
+            "status": "ask_client",
+            "question": q_clean,
+        }
+    except Exception:
+        _safe_rollback(con, in_tx)
+        raise
+    finally:
+        con.close()
+
+
+def resolve_client_answer(
+    slug: str,
+    bank_txn_id: int,
+    answer: str,
+    *,
+    target_account_code: Optional[str] = None,
+    vendor_id: Optional[int] = None,
+    actor: str = "cpa",
+    data_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """
+    Record a client's answer on a transaction. If `target_account_code` is provided,
+    promotes directly to `status='ready'`; otherwise returns to `status='needs_review'`.
+    """
+    bid = _validate_int_not_bool(bank_txn_id, "bank_txn_id")
+    ans_clean = str(answer).strip()
+    if not ans_clean:
+        raise ValueError("answer is required.")
+    actor_clean = _clean_actor(actor)
+
+    con = open_workspace_ledger(slug, data_dir=data_dir)
+    in_tx = False
+    try:
+        con.execute("BEGIN IMMEDIATE")
+        in_tx = True
+        ensure_smb_schema(con)
+
+        row = _fetch_txn_and_review(con, bid)
+        _ensure_not_posted(row)
+        acct_code = (
+            _ensure_account_exists(con, target_account_code)
+            if target_account_code is not None
+            else None
+        )
+        vid = _ensure_vendor_exists(con, vendor_id)
+        final_vid = vid if vid is not None else row["vendor_id"]
+
+        now = _utc_now_iso()
+        before = _review_snapshot(row)
+
+        if acct_code is not None:
+            _unpair_counterpart_if_needed(con, row, actor=actor_clean, now=now)
+            new_status = "ready"
+            con.execute(
+                """
+                UPDATE txn_review
+                SET status = 'ready',
+                    client_answer = ?,
+                    target_account_code = ?,
+                    vendor_id = ?,
+                    splits_json = '[]',
+                    paired_bank_txn_id = NULL,
+                    suggestion_source = 'manual',
+                    confidence = 1.0,
+                    reason = ?,
+                    updated_at = ?
+                WHERE bank_txn_id = ?
+                """,
+                (ans_clean, acct_code, final_vid, f"Resolved from client answer: {ans_clean}", now, bid),
+            )
+            final_acct = acct_code
+        else:
+            new_status = "needs_review"
+            con.execute(
+                """
+                UPDATE txn_review
+                SET status = 'needs_review',
+                    client_answer = ?,
+                    vendor_id = ?,
+                    updated_at = ?
+                WHERE bank_txn_id = ?
+                """,
+                (ans_clean, final_vid, now, bid),
+            )
+            final_acct = row["target_account_code"]
+
+        after = _review_snapshot(_fetch_txn_and_review(con, bid))
+        _log_review_event(con, bid, actor_clean, "resolve_client_answer", before, after, now)
+
+        con.execute("COMMIT")
+        in_tx = False
+        return {
+            "bank_txn_id": bid,
+            "status": new_status,
+            "client_answer": ans_clean,
+            "target_account_code": final_acct,
+            "vendor_id": final_vid,
+        }
+    except Exception:
+        _safe_rollback(con, in_tx)
+        raise
+    finally:
+        con.close()
+
+
+def exclude_duplicate(
+    slug: str,
+    bank_txn_ids: List[int],
+    reason: str,
+    *,
+    actor: str = "cpa",
+    data_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Mark one or more unposted transactions as `excluded_dup` with an audit reason."""
+    ids = _normalize_id_list(bank_txn_ids)
+    reason_clean = str(reason).strip()
+    if not reason_clean:
+        raise ValueError("reason is required when excluding duplicate transactions.")
+    actor_clean = _clean_actor(actor)
+
+    con = open_workspace_ledger(slug, data_dir=data_dir)
+    in_tx = False
+    try:
+        con.execute("BEGIN IMMEDIATE")
+        in_tx = True
+        ensure_smb_schema(con)
+
+        rows = [_fetch_txn_and_review(con, bid) for bid in ids]
+        for r in rows:
+            _ensure_not_posted(r)
+
+        now = _utc_now_iso()
+        id_set = set(ids)
+        for r in rows:
+            _unpair_counterpart_if_needed(con, r, actor=actor_clean, now=now, skip_ids=id_set)
+            before = _review_snapshot(r)
+            con.execute(
+                """
+                UPDATE txn_review
+                SET status = 'excluded_dup',
+                    paired_bank_txn_id = NULL,
+                    reason = ?,
+                    updated_at = ?
+                WHERE bank_txn_id = ?
+                """,
+                (reason_clean, now, r["bank_txn_id"]),
+            )
+            after = _review_snapshot(_fetch_txn_and_review(con, r["bank_txn_id"]))
+            _log_review_event(con, r["bank_txn_id"], actor_clean, "exclude_duplicate", before, after, now)
+
+        con.execute("COMMIT")
+        in_tx = False
+        return {
+            "updated_count": len(ids),
+            "bank_txn_ids": ids,
+            "status": "excluded_dup",
+            "reason": reason_clean,
+        }
+    except Exception:
+        _safe_rollback(con, in_tx)
+        raise
+    finally:
+        con.close()
+
+
+# ---------------- Atomic Batch Posting ----------------
+
+
+def post_ready_transactions(
+    slug: str,
+    *,
+    batch_id: Optional[int] = None,
+    bank_txn_ids: Optional[List[int]] = None,
+    actor: str = "cpa",
+    data_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """
+    Atomically post all eligible `status='ready'` transactions inside ONE `BEGIN IMMEDIATE`
+    SQLite transaction using `_insert_entry_tx`.
+
+    - Standard / clearing / owner-draw lines: `reference = f"TXN:{fingerprint}"`
+    - Algebraic mixed-sign splits: `reference = f"TXN:{fingerprint}"` with exact balance check
+    - Paired transfers: deduplicated into ONE journal entry with
+      `reference = f"XFER:{min(fp_a, fp_b)}:{max(fp_a, fp_b)}"`, marking both `txn_review`
+      rows `status='posted'` and inserting two `entry_links` rows (one per bank line).
+    """
+    actor_clean = _clean_actor(actor)
+    explicit_ids: Optional[List[int]] = None
+    if bank_txn_ids is not None:
+        if len(bank_txn_ids) == 0:
+            return {
+                "posted_entries": 0,
+                "posted_txns": 0,
+                "paired_transfers_posted": 0,
+                "entry_ids": [],
+                "bank_txn_ids": [],
+                "entries": [],
+            }
+        explicit_ids = _normalize_id_list(bank_txn_ids)
+
+    batch_filter: Optional[int] = None
+    if batch_id is not None:
+        batch_filter = _validate_int_not_bool(batch_id, "batch_id")
+
+    con = open_workspace_ledger(slug, data_dir=data_dir)
+    in_tx = False
+    try:
+        con.execute("BEGIN IMMEDIATE")
+        in_tx = True
+        ensure_smb_schema(con)
+
+        fund_code = _get_default_fund_code(con)
+
+        if explicit_ids is not None:
+            eligible_rows: List[sqlite3.Row] = []
+            for bid in explicit_ids:
+                row = _fetch_txn_and_review(con, bid)
+                if row["status"] != "ready":
+                    raise ValueError(
+                        f"bank_txn #{bid} has status={row['status']!r}, expected 'ready'."
+                    )
+                if batch_filter is not None and int(row["batch_id"]) != batch_filter:
+                    raise ValueError(
+                        f"bank_txn #{bid} belongs to batch #{row['batch_id']}, not batch #{batch_filter}."
+                    )
+                eligible_rows.append(row)
+            eligible_rows.sort(key=lambda r: (r["txn_date"], int(r["bank_txn_id"])))
+        else:
+            sql = """
+                SELECT bt.id AS bank_txn_id, bt.batch_id, bt.bank_account_id, bt.txn_date,
+                       bt.raw_description, bt.norm_payee, bt.signed_cents, bt.fingerprint,
+                       ba.account_code AS bank_account_code, ba.kind AS bank_kind,
+                       ib.source_document_id,
+                       tr.status, tr.target_account_code, tr.vendor_id, tr.splits_json,
+                       tr.paired_bank_txn_id, tr.suggestion_source, tr.confidence, tr.reason,
+                       tr.guardrail_flags_json, tr.de_minimis_flag, tr.client_question,
+                       tr.client_answer, tr.posted_entry_id, tr.updated_at
+                FROM bank_txns bt
+                JOIN bank_accounts ba ON ba.id = bt.bank_account_id
+                JOIN import_batches ib ON ib.id = bt.batch_id
+                JOIN txn_review tr ON tr.bank_txn_id = bt.id
+                WHERE tr.status = 'ready'
+            """
+            params: List[Any] = []
+            if batch_filter is not None:
+                sql += " AND bt.batch_id = ?"
+                params.append(batch_filter)
+            sql += " ORDER BY bt.txn_date ASC, bt.id ASC"
+            eligible_rows = con.execute(sql, params).fetchall()
+
+        now = _utc_now_iso()
+        visited: set[int] = set()
+        entries_posted: List[Dict[str, Any]] = []
+        posted_txn_ids: List[int] = []
+        paired_transfers_count = 0
+
+        for row in eligible_rows:
+            bid = int(row["bank_txn_id"])
+            if bid in visited:
+                continue
+
+            # Case 1: Paired two-statement transfer
+            if row["paired_bank_txn_id"] is not None:
+                other_id = int(row["paired_bank_txn_id"])
+                other = _fetch_txn_and_review(con, other_id)
+                if other["status"] != "ready":
+                    raise ValueError(
+                        f"Cannot post paired transfer #{bid} <-> #{other_id}: "
+                        f"counterpart #{other_id} has status={other['status']!r}, expected 'ready'."
+                    )
+                if other["paired_bank_txn_id"] != bid:
+                    raise ValueError(
+                        f"Broken transfer pairing: bank_txn #{bid} points to #{other_id}, "
+                        f"but #{other_id} points to {other['paired_bank_txn_id']!r}."
+                    )
+                if int(row["bank_account_id"]) == int(other["bank_account_id"]):
+                    raise ValueError(
+                        f"Paired transfer #{bid} <-> #{other_id} must be on distinct bank accounts."
+                    )
+                cents_a = int(row["signed_cents"])
+                cents_b = int(other["signed_cents"])
+                if cents_a == 0 or cents_a != -cents_b:
+                    raise ValueError(
+                        f"Paired transfer #{bid} <-> #{other_id} amounts must be non-zero opposites "
+                        f"({cents_a} vs {cents_b})."
+                    )
+
+                inflow, outflow = (row, other) if cents_a > 0 else (other, row)
+                abs_cents = int(inflow["signed_cents"])
+                fp_min, fp_max = sorted([row["fingerprint"], other["fingerprint"]])
+                ref = f"XFER:{fp_min}:{fp_max}"
+                edate = min(row["txn_date"], other["txn_date"])
+                label = outflow["norm_payee"] or outflow["raw_description"]
+                desc = f"Transfer {outflow['bank_account_code']} -> {inflow['bank_account_code']}: {label}"
+                norm_lines = [
+                    {
+                        "account_code": inflow["bank_account_code"],
+                        "debit_cents": abs_cents,
+                        "credit_cents": 0,
+                        "memo": f"Transfer in: {inflow['raw_description']}",
+                    },
+                    {
+                        "account_code": outflow["bank_account_code"],
+                        "debit_cents": 0,
+                        "credit_cents": abs_cents,
+                        "memo": f"Transfer out: {outflow['raw_description']}",
+                    },
+                ]
+                je_res = _insert_entry_tx(
+                    con,
+                    entry_date=edate,
+                    fund_code=fund_code,
+                    description=desc,
+                    norm_lines=norm_lines,
+                    dr_sum=abs_cents,
+                    reference=ref,
+                )
+                entry_id = int(je_res["entry_id"])
+
+                for side in (row, other):
+                    sid = int(side["bank_txn_id"])
+                    before = _review_snapshot(side)
+                    con.execute(
+                        """
+                        INSERT INTO entry_links(
+                            entry_id, bank_txn_id, source_document_id, vendor_id, link_type, created_at
+                        ) VALUES (?, ?, ?, ?, 'transfer_pair', ?)
+                        """,
+                        (entry_id, sid, side["source_document_id"], side["vendor_id"], now),
+                    )
+                    con.execute(
+                        """
+                        UPDATE txn_review
+                        SET status = 'posted',
+                            posted_entry_id = ?,
+                            updated_at = ?
+                        WHERE bank_txn_id = ?
+                        """,
+                        (entry_id, now, sid),
+                    )
+                    after = _review_snapshot(_fetch_txn_and_review(con, sid))
+                    _log_review_event(con, sid, actor_clean, "post", before, after, now)
+                    visited.add(sid)
+                    posted_txn_ids.append(sid)
+
+                paired_transfers_count += 1
+                entries_posted.append(
+                    {
+                        **je_res,
+                        "reference": ref,
+                        "bank_txn_ids": [bid, other_id],
+                        "link_type": "transfer_pair",
+                    }
+                )
+                continue
+
+            # Case 2: Algebraic mixed-sign splits
+            splits = _safe_json_list(row["splits_json"])
+            sc = int(row["signed_cents"])
+            if sc == 0:
+                raise ValueError(f"bank_txn #{bid} has signed_cents=0 and cannot be posted.")
+
+            if splits:
+                norm_splits = _validate_and_normalize_splits(con, splits, sc)
+                norm_lines = []
+                if sc > 0:
+                    norm_lines.append(
+                        {
+                            "account_code": row["bank_account_code"],
+                            "debit_cents": sc,
+                            "credit_cents": 0,
+                            "memo": row["raw_description"],
+                        }
+                    )
+                else:
+                    norm_lines.append(
+                        {
+                            "account_code": row["bank_account_code"],
+                            "debit_cents": 0,
+                            "credit_cents": abs(sc),
+                            "memo": row["raw_description"],
+                        }
+                    )
+                for s in norm_splits:
+                    ssc = int(s["signed_cents"])
+                    if ssc < 0:
+                        norm_lines.append(
+                            {
+                                "account_code": s["account_code"],
+                                "debit_cents": abs(ssc),
+                                "credit_cents": 0,
+                                "memo": s["memo"] or row["raw_description"],
+                            }
+                        )
+                    else:
+                        norm_lines.append(
+                            {
+                                "account_code": s["account_code"],
+                                "debit_cents": 0,
+                                "credit_cents": ssc,
+                                "memo": s["memo"] or row["raw_description"],
+                            }
+                        )
+
+                dr_sum = sum(l["debit_cents"] for l in norm_lines)
+                cr_sum = sum(l["credit_cents"] for l in norm_lines)
+                if dr_sum != cr_sum or dr_sum <= 0:
+                    raise ValueError(
+                        f"Internal split balance failure on bank_txn #{bid}: DR={dr_sum} != CR={cr_sum}"
+                    )
+
+                ref = f"TXN:{row['fingerprint']}"
+                desc = f"{row['norm_payee'] or row['raw_description']} (Split)"
+                je_res = _insert_entry_tx(
+                    con,
+                    entry_date=row["txn_date"],
+                    fund_code=fund_code,
+                    description=desc,
+                    norm_lines=norm_lines,
+                    dr_sum=dr_sum,
+                    reference=ref,
+                )
+                entry_id = int(je_res["entry_id"])
+
+                split_vendors = list(
+                    dict.fromkeys(
+                        s["vendor_id"] for s in norm_splits if s.get("vendor_id") is not None
+                    )
+                )
+                if len(split_vendors) > 1:
+                    for svid in split_vendors:
+                        con.execute(
+                            """
+                            INSERT INTO entry_links(
+                                entry_id, bank_txn_id, source_document_id, vendor_id, link_type, created_at
+                            ) VALUES (?, ?, ?, ?, 'bank_split', ?)
+                            """,
+                            (entry_id, bid, row["source_document_id"], svid, now),
+                        )
+                else:
+                    link_vid = split_vendors[0] if split_vendors else row["vendor_id"]
+                    con.execute(
+                        """
+                        INSERT INTO entry_links(
+                            entry_id, bank_txn_id, source_document_id, vendor_id, link_type, created_at
+                        ) VALUES (?, ?, ?, ?, 'bank_split', ?)
+                        """,
+                        (entry_id, bid, row["source_document_id"], link_vid, now),
+                    )
+
+                before = _review_snapshot(row)
+                con.execute(
+                    """
+                    UPDATE txn_review
+                    SET status = 'posted',
+                        posted_entry_id = ?,
+                        updated_at = ?
+                    WHERE bank_txn_id = ?
+                    """,
+                    (entry_id, now, bid),
+                )
+                after = _review_snapshot(_fetch_txn_and_review(con, bid))
+                _log_review_event(con, bid, actor_clean, "post", before, after, now)
+                visited.add(bid)
+                posted_txn_ids.append(bid)
+                entries_posted.append(
+                    {
+                        **je_res,
+                        "reference": ref,
+                        "bank_txn_ids": [bid],
+                        "link_type": "bank_split",
+                    }
+                )
+                continue
+
+            # Case 3: Standard single-target entry (expense, revenue, owner draw, or 1099 clearing)
+            target_acct = row["target_account_code"]
+            if not target_acct:
+                raise ValueError(
+                    f"Ready bank_txn #{bid} has no target_account_code, splits, or paired_bank_txn_id."
+                )
+            _ensure_account_exists(con, target_acct)
+
+            abs_cents = abs(sc)
+            if sc < 0:
+                norm_lines = [
+                    {
+                        "account_code": target_acct,
+                        "debit_cents": abs_cents,
+                        "credit_cents": 0,
+                        "memo": row["raw_description"],
+                    },
+                    {
+                        "account_code": row["bank_account_code"],
+                        "debit_cents": 0,
+                        "credit_cents": abs_cents,
+                        "memo": row["raw_description"],
+                    },
+                ]
+            else:
+                norm_lines = [
+                    {
+                        "account_code": row["bank_account_code"],
+                        "debit_cents": abs_cents,
+                        "credit_cents": 0,
+                        "memo": row["raw_description"],
+                    },
+                    {
+                        "account_code": target_acct,
+                        "debit_cents": 0,
+                        "credit_cents": abs_cents,
+                        "memo": row["raw_description"],
+                    },
+                ]
+
+            ref = f"TXN:{row['fingerprint']}"
+            desc = row["norm_payee"] or row["raw_description"]
+            je_res = _insert_entry_tx(
+                con,
+                entry_date=row["txn_date"],
+                fund_code=fund_code,
+                description=desc,
+                norm_lines=norm_lines,
+                dr_sum=abs_cents,
+                reference=ref,
+            )
+            entry_id = int(je_res["entry_id"])
+
+            con.execute(
+                """
+                INSERT INTO entry_links(
+                    entry_id, bank_txn_id, source_document_id, vendor_id, link_type, created_at
+                ) VALUES (?, ?, ?, ?, 'bank_post', ?)
+                """,
+                (entry_id, bid, row["source_document_id"], row["vendor_id"], now),
+            )
+            before = _review_snapshot(row)
+            con.execute(
+                """
+                UPDATE txn_review
+                SET status = 'posted',
+                    posted_entry_id = ?,
+                    updated_at = ?
+                WHERE bank_txn_id = ?
+                """,
+                (entry_id, now, bid),
+            )
+            after = _review_snapshot(_fetch_txn_and_review(con, bid))
+            _log_review_event(con, bid, actor_clean, "post", before, after, now)
+            visited.add(bid)
+            posted_txn_ids.append(bid)
+            entries_posted.append(
+                {
+                    **je_res,
+                    "reference": ref,
+                    "bank_txn_ids": [bid],
+                    "link_type": "bank_post",
+                }
+            )
+
+        con.execute("COMMIT")
+        in_tx = False
+        return {
+            "posted_entries": len(entries_posted),
+            "posted_txns": len(posted_txn_ids),
+            "paired_transfers_posted": paired_transfers_count,
+            "entry_ids": [int(e["entry_id"]) for e in entries_posted],
+            "bank_txn_ids": posted_txn_ids,
+            "entries": entries_posted,
+        }
+    except Exception:
+        _safe_rollback(con, in_tx)
+        raise
+    finally:
+        con.close()
+
+
+# ---------------- Post-Posting Corrections ----------------
+
+
+def reclass_posted_entry(
+    slug: str,
+    entry_id: int,
+    *,
+    from_account_code: str,
+    to_account_code: str,
+    amount_cents: int,
+    reclass_date: str,
+    reason: str,
+    side_to_move: Optional[str] = None,
+    vendor_id: Optional[int] = None,
+    actor: str = "cpa",
+    data_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """
+    Post a linked reclassifying journal entry (`reference=f"RECLASS:{entry_id}"`)
+    moving `amount_cents` from `from_account_code` to `to_account_code` without
+    mutating the original immutable journal entry.
+    """
+    orig_id = _validate_int_not_bool(entry_id, "entry_id")
+    amt = _validate_int_not_bool(amount_cents, "amount_cents")
+    if amt <= 0:
+        raise ValueError("amount_cents must be a positive integer.")
+    rdate = validate_iso_date(reclass_date, "reclass_date")
+    reason_clean = str(reason).strip()
+    if not reason_clean:
+        raise ValueError("reason is required for reclass entries.")
+    actor_clean = _clean_actor(actor)
+
+    explicit_side: Optional[str] = None
+    if side_to_move is not None:
+        s_up = str(side_to_move).strip().upper()
+        if s_up not in ("DR", "CR"):
+            raise ValueError(f"Invalid side_to_move {side_to_move!r}. Expected 'DR' or 'CR'.")
+        explicit_side = s_up
+
+    con = open_workspace_ledger(slug, data_dir=data_dir)
+    in_tx = False
+    try:
+        con.execute("BEGIN IMMEDIATE")
+        in_tx = True
+        ensure_smb_schema(con)
+
+        orig_je = con.execute(
+            "SELECT id, fund_code, entry_date, description, reference FROM journal_entries WHERE id = ?",
+            (orig_id,),
+        ).fetchone()
+        if orig_je is None:
+            raise ValueError(f"Journal entry #{orig_id} not found.")
+
+        from_acct = _ensure_account_exists(con, from_account_code)
+        to_acct = _ensure_account_exists(con, to_account_code)
+        if from_acct == to_acct:
+            raise ValueError("from_account_code and to_account_code must be different.")
+        vid = _ensure_vendor_exists(con, vendor_id)
+
+        orig_lines = con.execute(
+            """
+            SELECT COALESCE(SUM(debit_cents), 0) AS dr, COALESCE(SUM(credit_cents), 0) AS cr
+            FROM journal_lines
+            WHERE entry_id = ? AND account_code = ?
+            """,
+            (orig_id, from_acct),
+        ).fetchone()
+        orig_dr = int(orig_lines["dr"])
+        orig_cr = int(orig_lines["cr"])
+        if orig_dr == 0 and orig_cr == 0:
+            raise ValueError(
+                f"Journal entry #{orig_id} has no lines on account '{from_acct}'."
+            )
+
+        if explicit_side is not None:
+            resolved_side = explicit_side
+            if resolved_side == "DR" and amt > orig_dr:
+                raise ValueError(
+                    f"Cannot reclass {amt} debit cents from '{from_acct}' on entry #{orig_id} "
+                    f"(only {orig_dr} debit cents posted)."
+                )
+            if resolved_side == "CR" and amt > orig_cr:
+                raise ValueError(
+                    f"Cannot reclass {amt} credit cents from '{from_acct}' on entry #{orig_id} "
+                    f"(only {orig_cr} credit cents posted)."
+                )
+        else:
+            if orig_dr > 0 and orig_cr == 0:
+                resolved_side = "DR"
+                if amt > orig_dr:
+                    raise ValueError(
+                        f"Cannot reclass {amt} cents from '{from_acct}' on entry #{orig_id} "
+                        f"(only {orig_dr} debit cents posted)."
+                    )
+            elif orig_cr > 0 and orig_dr == 0:
+                resolved_side = "CR"
+                if amt > orig_cr:
+                    raise ValueError(
+                        f"Cannot reclass {amt} cents from '{from_acct}' on entry #{orig_id} "
+                        f"(only {orig_cr} credit cents posted)."
+                    )
+            else:
+                raise ValueError(
+                    f"Entry #{orig_id} has both debit and credit lines on '{from_acct}'; "
+                    "pass side_to_move='DR' or 'CR'."
+                )
+
+        if resolved_side == "DR":
+            norm_lines = [
+                {
+                    "account_code": to_acct,
+                    "debit_cents": amt,
+                    "credit_cents": 0,
+                    "memo": f"Reclass from {from_acct} (entry #{orig_id}): {reason_clean}",
+                },
+                {
+                    "account_code": from_acct,
+                    "debit_cents": 0,
+                    "credit_cents": amt,
+                    "memo": f"Reclass to {to_acct} (entry #{orig_id}): {reason_clean}",
+                },
+            ]
+        else:
+            norm_lines = [
+                {
+                    "account_code": from_acct,
+                    "debit_cents": amt,
+                    "credit_cents": 0,
+                    "memo": f"Reclass to {to_acct} (entry #{orig_id}): {reason_clean}",
+                },
+                {
+                    "account_code": to_acct,
+                    "debit_cents": 0,
+                    "credit_cents": amt,
+                    "memo": f"Reclass from {from_acct} (entry #{orig_id}): {reason_clean}",
+                },
+            ]
+
+        ref = f"RECLASS:{orig_id}"
+        desc = f"RECLASS #{orig_id} ({from_acct} -> {to_acct}): {reason_clean}"
+        je_res = _insert_entry_tx(
+            con,
+            entry_date=rdate,
+            fund_code=orig_je["fund_code"],
+            description=desc,
+            norm_lines=norm_lines,
+            dr_sum=amt,
+            reference=ref,
+        )
+        new_entry_id = int(je_res["entry_id"])
+        now = _utc_now_iso()
+
+        orig_links = con.execute(
+            """
+            SELECT bank_txn_id, source_document_id, vendor_id
+            FROM entry_links
+            WHERE entry_id = ?
+            ORDER BY id ASC
+            """,
+            (orig_id,),
+        ).fetchall()
+
+        if orig_links:
+            seen_bank_txns: set[int] = set()
+            for lk in orig_links:
+                link_vid = vid if vid is not None else lk["vendor_id"]
+                con.execute(
+                    """
+                    INSERT INTO entry_links(
+                        entry_id, bank_txn_id, source_document_id, vendor_id, link_type, created_at
+                    ) VALUES (?, ?, ?, ?, 'reclass', ?)
+                    """,
+                    (new_entry_id, lk["bank_txn_id"], lk["source_document_id"], link_vid, now),
+                )
+                if lk["bank_txn_id"] is not None and int(lk["bank_txn_id"]) not in seen_bank_txns:
+                    bt_id = int(lk["bank_txn_id"])
+                    seen_bank_txns.add(bt_id)
+                    _log_review_event(
+                        con,
+                        bt_id,
+                        actor_clean,
+                        "reclass",
+                        {"entry_id": orig_id, "account_code": from_acct},
+                        {
+                            "reclass_entry_id": new_entry_id,
+                            "from_account_code": from_acct,
+                            "to_account_code": to_acct,
+                            "amount_cents": amt,
+                            "side_moved": resolved_side,
+                            "reason": reason_clean,
+                        },
+                        now,
+                    )
+        else:
+            con.execute(
+                """
+                INSERT INTO entry_links(
+                    entry_id, bank_txn_id, source_document_id, vendor_id, link_type, created_at
+                ) VALUES (?, NULL, NULL, ?, 'reclass', ?)
+                """,
+                (new_entry_id, vid, now),
+            )
+
+        con.execute("COMMIT")
+        in_tx = False
+        return {
+            "reclass_entry_id": new_entry_id,
+            "original_entry_id": orig_id,
+            "from_account_code": from_acct,
+            "to_account_code": to_acct,
+            "side_moved": resolved_side,
+            "amount_cents": amt,
+            "reclass_date": rdate,
+            "reference": ref,
+            "reason": reason_clean,
+            "entry": je_res,
+        }
+    except Exception:
+        _safe_rollback(con, in_tx)
+        raise
+    finally:
+        con.close()
+
+
+def reverse_and_reopen_txn(
+    slug: str,
+    bank_txn_id: int,
+    *,
+    reversal_date: str,
+    reason: str,
+    actor: str = "cpa",
+    data_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """
+    Reverse the posted journal entry for `bank_txn_id` via `ledger.reverse_entry`,
+    then atomically reopen ALL `txn_review` rows sharing that `posted_entry_id`
+    (including both legs of a paired transfer) back to `status='needs_review'`
+    and record append-only `review_events` + `entry_links`.
+    """
+    bid = _validate_int_not_bool(bank_txn_id, "bank_txn_id")
+    rdate = validate_iso_date(reversal_date, "reversal_date")
+    reason_clean = str(reason).strip()
+    if not reason_clean:
+        raise ValueError("reason is required when reversing and reopening a posted transaction.")
+    actor_clean = _clean_actor(actor)
+
+    paths = resolve_workspace_paths(slug, data_dir=data_dir)
+    con_ro = open_workspace_ledger_ro(slug, data_dir=data_dir)
+    try:
+        if not has_smb_schema(con_ro):
+            raise ValueError(f"Workspace '{slug}' does not have SMB sidecar schema initialized.")
+        row = con_ro.execute(
+            "SELECT status, posted_entry_id FROM txn_review WHERE bank_txn_id = ?",
+            (bid,),
+        ).fetchone()
+        if row is None:
+            raise ValueError(f"bank_txn #{bid} not found.")
+        if row["status"] != "posted" or row["posted_entry_id"] is None:
+            raise ValueError(
+                f"bank_txn #{bid} is not posted (status={row['status']!r}); nothing to reverse."
+            )
+        posted_entry_id = int(row["posted_entry_id"])
+    finally:
+        con_ro.close()
+
+    # Step 1: Post tamper-evident reversing entry (commits & unlocks txn_review trigger)
+    rev_res = reverse_entry(
+        paths.books_db,
+        entry_id=posted_entry_id,
+        reversal_date=rdate,
+        reason=reason_clean,
+    )
+    rev_entry_id = int(rev_res["entry_id"])
+
+    # Step 2: Reopen all txn_review rows that were posted by posted_entry_id
+    con = open_workspace_ledger(slug, data_dir=data_dir)
+    in_tx = False
+    try:
+        con.execute("BEGIN IMMEDIATE")
+        in_tx = True
+        ensure_smb_schema(con)
+
+        linked_rows = con.execute(
+            """
+            SELECT bt.id AS bank_txn_id, bt.batch_id, bt.bank_account_id, bt.txn_date,
+                   bt.raw_description, bt.norm_payee, bt.signed_cents, bt.fingerprint,
+                   ba.account_code AS bank_account_code, ba.kind AS bank_kind,
+                   ib.source_document_id,
+                   tr.status, tr.target_account_code, tr.vendor_id, tr.splits_json,
+                   tr.paired_bank_txn_id, tr.suggestion_source, tr.confidence, tr.reason,
+                   tr.guardrail_flags_json, tr.de_minimis_flag, tr.client_question,
+                   tr.client_answer, tr.posted_entry_id, tr.updated_at
+            FROM txn_review tr
+            JOIN bank_txns bt ON bt.id = tr.bank_txn_id
+            JOIN bank_accounts ba ON ba.id = bt.bank_account_id
+            JOIN import_batches ib ON ib.id = bt.batch_id
+            WHERE tr.posted_entry_id = ?
+            ORDER BY bt.id ASC
+            """,
+            (posted_entry_id,),
+        ).fetchall()
+
+        now = _utc_now_iso()
+        reopened_ids: List[int] = []
+        for r in linked_rows:
+            rid = int(r["bank_txn_id"])
+            before = _review_snapshot(r)
+            con.execute(
+                """
+                UPDATE txn_review
+                SET status = 'needs_review',
+                    posted_entry_id = NULL,
+                    reason = ?,
+                    updated_at = ?
+                WHERE bank_txn_id = ?
+                """,
+                (f"Reopened after reversal #{rev_entry_id}: {reason_clean}", now, rid),
+            )
+            after = _review_snapshot(_fetch_txn_and_review(con, rid))
+            _log_review_event(con, rid, actor_clean, "reverse_and_reopen", before, after, now)
+            con.execute(
+                """
+                INSERT INTO entry_links(
+                    entry_id, bank_txn_id, source_document_id, vendor_id, link_type, created_at
+                ) VALUES (?, ?, ?, ?, 'reversal', ?)
+                """,
+                (rev_entry_id, rid, r["source_document_id"], r["vendor_id"], now),
+            )
+            reopened_ids.append(rid)
+
+        con.execute("COMMIT")
+        in_tx = False
+        return {
+            "reversal_entry_id": rev_entry_id,
+            "reversed_entry_id": posted_entry_id,
+            "reopened_bank_txn_ids": reopened_ids,
+            "reversal_date": rdate,
+            "reason": reason_clean,
+            "reversal_entry": rev_res,
+        }
+    except Exception:
+        _safe_rollback(con, in_tx)
+        raise
+    finally:
+        con.close()

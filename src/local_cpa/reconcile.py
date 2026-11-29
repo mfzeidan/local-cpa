@@ -1,0 +1,611 @@
+"""
+Statement reconciliation & immutable sign-off for LocalCPA v0.3+.
+
+Non-negotiable accounting invariants:
+- Zero floating-point math on money (100% exact integer cents).
+- Zero reconciliation plugs: `finalize_reconciliation` refuses unless
+  `variance_cents == 0`, `unposted_txn_count == 0`, and `verify_chain()["valid"] == True`.
+- Asset vs. Credit-Card Liability balance conventions match `workspaces.add_bank_account`:
+    * `checking` / `savings` (`ASSET`): `SUM(debit_cents - credit_cents)` for `entry_date <= as_of`
+    * `credit_card` (`LIABILITY`): `SUM(credit_cents - debit_cents)` for `entry_date <= as_of`
+- Reconciled rows in `recon_statements` are permanently frozen by SQLite triggers and bind
+  the verified ledger `head_hash` at sign-off.
+"""
+from __future__ import annotations
+
+import datetime
+import sqlite3
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from .ledger import (
+    _safe_rollback,
+    _utc_now_iso,
+    validate_iso_date,
+    verify_chain,
+)
+from .schema_smb import ensure_smb_schema, has_smb_schema
+from .workspaces import (
+    open_workspace_ledger,
+    open_workspace_ledger_ro,
+    resolve_workspace_paths,
+)
+
+
+def _validate_int_not_bool(val: Any, field: str) -> int:
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise ValueError(f"{field} must be an integer (exact cents), got {val!r}")
+    return val
+
+
+def _day_before(iso_date: str) -> str:
+    return (datetime.date.fromisoformat(iso_date) - datetime.timedelta(days=1)).isoformat()
+
+
+def _fetch_bank_account(con: sqlite3.Connection, bank_account_id: int) -> sqlite3.Row:
+    row = con.execute(
+        """
+        SELECT b.id, b.account_code, a.name AS account_name, b.institution, b.last4, b.kind
+        FROM bank_accounts b
+        JOIN accounts a ON a.code = b.account_code
+        WHERE b.id = ?
+        """,
+        (bank_account_id,),
+    ).fetchone()
+    if row is None:
+        raise ValueError(f"bank_account_id {bank_account_id} not found.")
+    return row
+
+
+def _validate_batch_for_account(
+    con: sqlite3.Connection, batch_id: Optional[int], bank_account_id: int
+) -> Optional[int]:
+    if batch_id is None:
+        return None
+    bid = _validate_int_not_bool(batch_id, "batch_id")
+    row = con.execute(
+        "SELECT id, bank_account_id FROM import_batches WHERE id = ?",
+        (bid,),
+    ).fetchone()
+    if row is None:
+        raise ValueError(f"import_batch #{bid} not found.")
+    if int(row["bank_account_id"]) != bank_account_id:
+        raise ValueError(
+            f"import_batch #{bid} belongs to bank_account #{row['bank_account_id']}, "
+            f"not bank_account #{bank_account_id}."
+        )
+    return bid
+
+
+def _gl_balance_cents(
+    con: sqlite3.Connection, account_code: str, kind: str, as_of_date: str
+) -> int:
+    row = con.execute(
+        """
+        SELECT COALESCE(SUM(jl.debit_cents), 0) AS dr,
+               COALESCE(SUM(jl.credit_cents), 0) AS cr
+        FROM journal_lines jl
+        JOIN journal_entries je ON je.id = jl.entry_id
+        WHERE jl.account_code = ? AND je.entry_date <= ?
+        """,
+        (account_code, as_of_date),
+    ).fetchone()
+    dr = int(row["dr"])
+    cr = int(row["cr"])
+    if kind == "credit_card":
+        return cr - dr
+    return dr - cr
+
+
+def _compute_metrics_on_con(
+    con: sqlite3.Connection,
+    bank_account_id: int,
+    *,
+    p_start: str,
+    p_end: str,
+    opening_cents: int,
+    closing_cents: int,
+    batch_id: Optional[int],
+    chain_valid: bool,
+    head_hash: str,
+    chain_error: str = "",
+) -> Dict[str, Any]:
+    bank_row = _fetch_bank_account(con, bank_account_id)
+    valid_batch_id = _validate_batch_for_account(con, batch_id, bank_account_id)
+
+    account_code = str(bank_row["account_code"])
+    kind = str(bank_row["kind"])
+
+    gl_opening_cents = _gl_balance_cents(con, account_code, kind, _day_before(p_start))
+    gl_closing_cents = _gl_balance_cents(con, account_code, kind, p_end)
+
+    period_row = con.execute(
+        """
+        SELECT COALESCE(SUM(jl.debit_cents), 0) AS dr,
+               COALESCE(SUM(jl.credit_cents), 0) AS cr
+        FROM journal_lines jl
+        JOIN journal_entries je ON je.id = jl.entry_id
+        WHERE jl.account_code = ?
+          AND je.entry_date >= ?
+          AND je.entry_date <= ?
+        """,
+        (account_code, p_start, p_end),
+    ).fetchone()
+    period_dr = int(period_row["dr"])
+    period_cr = int(period_row["cr"])
+
+    txn_counts = con.execute(
+        """
+        SELECT COUNT(*) AS total_cnt,
+               COALESCE(SUM(CASE WHEN tr.status = 'posted' THEN 1 ELSE 0 END), 0) AS posted_cnt,
+               COALESCE(SUM(CASE WHEN tr.status = 'excluded_dup' THEN 1 ELSE 0 END), 0) AS excluded_cnt,
+               COALESCE(SUM(CASE WHEN COALESCE(tr.status, 'needs_review') NOT IN ('posted', 'excluded_dup') THEN 1 ELSE 0 END), 0) AS unposted_cnt
+        FROM bank_txns bt
+        LEFT JOIN txn_review tr ON tr.bank_txn_id = bt.id
+        WHERE bt.bank_account_id = ?
+          AND bt.txn_date >= ?
+          AND bt.txn_date <= ?
+        """,
+        (bank_account_id, p_start, p_end),
+    ).fetchone()
+
+    total_txn_count = int(txn_counts["total_cnt"])
+    posted_txn_count = int(txn_counts["posted_cnt"])
+    excluded_dup_count = int(txn_counts["excluded_cnt"])
+    unposted_txn_count = int(txn_counts["unposted_cnt"])
+
+    opening_variance_cents = opening_cents - gl_opening_cents
+    variance_cents = closing_cents - gl_closing_cents
+
+    blocking_reasons: List[str] = []
+    if not chain_valid:
+        blocking_reasons.append(
+            f"Ledger hash chain verification failed: {chain_error or 'invalid chain'}"
+        )
+    if unposted_txn_count > 0:
+        blocking_reasons.append(
+            f"{unposted_txn_count} unposted bank transaction(s) remain in period {p_start}..{p_end}."
+        )
+    if variance_cents != 0:
+        blocking_reasons.append(
+            f"Reconciliation variance is {variance_cents} cents "
+            f"(statement closing={closing_cents}, GL closing={gl_closing_cents}); zero plugs allowed."
+        )
+
+    can_reconcile = (
+        variance_cents == 0 and unposted_txn_count == 0 and chain_valid
+    )
+
+    return {
+        "bank_account_id": bank_account_id,
+        "account_code": account_code,
+        "account_name": bank_row["account_name"],
+        "institution": bank_row["institution"],
+        "last4": bank_row["last4"],
+        "kind": kind,
+        "batch_id": valid_batch_id,
+        "period_start": p_start,
+        "period_end": p_end,
+        "opening_cents": opening_cents,
+        "closing_cents": closing_cents,
+        "gl_opening_cents": gl_opening_cents,
+        "gl_closing_cents": gl_closing_cents,
+        "opening_variance_cents": opening_variance_cents,
+        "variance_cents": variance_cents,
+        "period_debit_cents": period_dr,
+        "period_credit_cents": period_cr,
+        "total_txn_count": total_txn_count,
+        "posted_txn_count": posted_txn_count,
+        "excluded_dup_count": excluded_dup_count,
+        "unposted_txn_count": unposted_txn_count,
+        "chain_valid": chain_valid,
+        "head_hash": head_hash,
+        "can_reconcile": can_reconcile,
+        "blocking_reasons": blocking_reasons,
+    }
+
+
+def _validate_recon_inputs(
+    bank_account_id: int,
+    period_start: str,
+    period_end: str,
+    opening_cents: int,
+    closing_cents: int,
+) -> tuple[int, str, str, int, int]:
+    ba_id = _validate_int_not_bool(bank_account_id, "bank_account_id")
+    p_start = validate_iso_date(period_start, "period_start")
+    p_end = validate_iso_date(period_end, "period_end")
+    if p_start > p_end:
+        raise ValueError(
+            f"period_start ({p_start}) must be on or before period_end ({p_end})."
+        )
+    o_cents = _validate_int_not_bool(opening_cents, "opening_cents")
+    c_cents = _validate_int_not_bool(closing_cents, "closing_cents")
+    return ba_id, p_start, p_end, o_cents, c_cents
+
+
+def compute_reconciliation(
+    slug: str,
+    bank_account_id: int,
+    *,
+    period_start: str,
+    period_end: str,
+    opening_cents: int,
+    closing_cents: int,
+    batch_id: Optional[int] = None,
+    data_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """
+    Read-only reconciliation check comparing statement balances against GL balances
+    and confirming every statement row in `[period_start, period_end]` is posted or
+    explicitly excluded, with a verified ledger hash chain.
+    """
+    ba_id, p_start, p_end, o_cents, c_cents = _validate_recon_inputs(
+        bank_account_id, period_start, period_end, opening_cents, closing_cents
+    )
+    paths = resolve_workspace_paths(slug, data_dir=data_dir)
+    chain = verify_chain(paths.books_db)
+    chain_valid = bool(chain.get("valid"))
+    head_hash = str(chain.get("head_hash", "GENESIS"))
+    chain_error = str(chain.get("error", ""))
+
+    con = open_workspace_ledger_ro(slug, data_dir=data_dir)
+    try:
+        if not has_smb_schema(con):
+            raise ValueError(f"Workspace '{slug}' does not have SMB sidecar schema initialized.")
+        return _compute_metrics_on_con(
+            con,
+            ba_id,
+            p_start=p_start,
+            p_end=p_end,
+            opening_cents=o_cents,
+            closing_cents=c_cents,
+            batch_id=batch_id,
+            chain_valid=chain_valid,
+            head_hash=head_hash,
+            chain_error=chain_error,
+        )
+    finally:
+        con.close()
+
+
+def save_draft_reconciliation(
+    slug: str,
+    bank_account_id: int,
+    *,
+    period_start: str,
+    period_end: str,
+    opening_cents: int,
+    closing_cents: int,
+    batch_id: Optional[int] = None,
+    reconciled_by: str = "cpa",
+    note: str = "",
+    data_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """
+    Save or update a draft reconciliation record in `recon_statements`.
+    Refuses if this `(bank_account_id, period_start, period_end)` is already finalized.
+    """
+    ba_id, p_start, p_end, o_cents, c_cents = _validate_recon_inputs(
+        bank_account_id, period_start, period_end, opening_cents, closing_cents
+    )
+    actor_clean = str(reconciled_by).strip() or "cpa"
+    note_clean = str(note).strip()
+
+    paths = resolve_workspace_paths(slug, data_dir=data_dir)
+    chain = verify_chain(paths.books_db)
+    chain_valid = bool(chain.get("valid"))
+    head_hash = str(chain.get("head_hash", "GENESIS"))
+    chain_error = str(chain.get("error", ""))
+
+    con = open_workspace_ledger(slug, data_dir=data_dir)
+    in_tx = False
+    try:
+        con.execute("BEGIN IMMEDIATE")
+        in_tx = True
+        ensure_smb_schema(con)
+
+        metrics = _compute_metrics_on_con(
+            con,
+            ba_id,
+            p_start=p_start,
+            p_end=p_end,
+            opening_cents=o_cents,
+            closing_cents=c_cents,
+            batch_id=batch_id,
+            chain_valid=chain_valid,
+            head_hash=head_hash,
+            chain_error=chain_error,
+        )
+
+        existing = con.execute(
+            """
+            SELECT id, status FROM recon_statements
+            WHERE bank_account_id = ? AND period_start = ? AND period_end = ?
+            """,
+            (ba_id, p_start, p_end),
+        ).fetchone()
+        if existing is not None and existing["status"] == "reconciled":
+            raise ValueError(
+                f"Reconciliation for bank_account #{ba_id} ({p_start}..{p_end}) is already reconciled and immutable."
+            )
+
+        if existing is not None:
+            recon_id = int(existing["id"])
+            con.execute(
+                """
+                UPDATE recon_statements
+                SET batch_id = ?,
+                    opening_cents = ?,
+                    closing_cents = ?,
+                    gl_closing_cents = ?,
+                    variance_cents = ?,
+                    status = 'draft',
+                    head_hash = ?,
+                    reconciled_by = ?,
+                    note = ?,
+                    reconciled_at = ''
+                WHERE id = ?
+                """,
+                (
+                    metrics["batch_id"],
+                    o_cents,
+                    c_cents,
+                    metrics["gl_closing_cents"],
+                    metrics["variance_cents"],
+                    head_hash,
+                    actor_clean,
+                    note_clean,
+                    recon_id,
+                ),
+            )
+        else:
+            cur = con.execute(
+                """
+                INSERT INTO recon_statements(
+                    bank_account_id, batch_id, period_start, period_end,
+                    opening_cents, closing_cents, gl_closing_cents, variance_cents,
+                    status, head_hash, reconciled_by, note, reconciled_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'draft', ?, ?, ?, '')
+                """,
+                (
+                    ba_id,
+                    metrics["batch_id"],
+                    p_start,
+                    p_end,
+                    o_cents,
+                    c_cents,
+                    metrics["gl_closing_cents"],
+                    metrics["variance_cents"],
+                    head_hash,
+                    actor_clean,
+                    note_clean,
+                ),
+            )
+            recon_id = int(cur.lastrowid)
+
+        con.execute("COMMIT")
+        in_tx = False
+        return {
+            "id": recon_id,
+            "status": "draft",
+            "reconciled_by": actor_clean,
+            "note": note_clean,
+            "reconciled_at": "",
+            **metrics,
+        }
+    except Exception:
+        _safe_rollback(con, in_tx)
+        raise
+    finally:
+        con.close()
+
+
+def finalize_reconciliation(
+    slug: str,
+    bank_account_id: int,
+    *,
+    period_start: str,
+    period_end: str,
+    opening_cents: int,
+    closing_cents: int,
+    batch_id: Optional[int] = None,
+    reconciled_by: str = "cpa",
+    note: str = "",
+    data_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """
+    Finalize and permanently freeze a statement reconciliation in `recon_statements`
+    (`status='reconciled'`, bound to verified ledger `head_hash`).
+
+    Refuses with `ValueError` unless `can_reconcile` is True (zero variance, zero
+    unposted transactions in period, and valid hash chain — zero plugs allowed).
+    """
+    ba_id, p_start, p_end, o_cents, c_cents = _validate_recon_inputs(
+        bank_account_id, period_start, period_end, opening_cents, closing_cents
+    )
+    actor_clean = str(reconciled_by).strip() or "cpa"
+    note_clean = str(note).strip()
+
+    paths = resolve_workspace_paths(slug, data_dir=data_dir)
+    chain = verify_chain(paths.books_db)
+    chain_valid = bool(chain.get("valid"))
+    head_hash = str(chain.get("head_hash", "GENESIS"))
+    chain_error = str(chain.get("error", ""))
+
+    con = open_workspace_ledger(slug, data_dir=data_dir)
+    in_tx = False
+    try:
+        con.execute("BEGIN IMMEDIATE")
+        in_tx = True
+        ensure_smb_schema(con)
+
+        # Re-check latest journal head hash inside the write lock so no concurrent post slipped in
+        latest = con.execute(
+            "SELECT entry_hash FROM journal_entries ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        locked_head = latest["entry_hash"][:16] if latest is not None else "GENESIS"
+        if locked_head != head_hash:
+            raise ValueError(
+                "Ledger changed during reconciliation verification; retry finalize_reconciliation."
+            )
+
+        metrics = _compute_metrics_on_con(
+            con,
+            ba_id,
+            p_start=p_start,
+            p_end=p_end,
+            opening_cents=o_cents,
+            closing_cents=c_cents,
+            batch_id=batch_id,
+            chain_valid=chain_valid,
+            head_hash=head_hash,
+            chain_error=chain_error,
+        )
+
+        if not metrics["can_reconcile"]:
+            raise ValueError(
+                "Cannot finalize reconciliation: " + "; ".join(metrics["blocking_reasons"])
+            )
+
+        existing = con.execute(
+            """
+            SELECT id, status FROM recon_statements
+            WHERE bank_account_id = ? AND period_start = ? AND period_end = ?
+            """,
+            (ba_id, p_start, p_end),
+        ).fetchone()
+        if existing is not None and existing["status"] == "reconciled":
+            raise ValueError(
+                f"Reconciliation for bank_account #{ba_id} ({p_start}..{p_end}) is already reconciled and immutable."
+            )
+
+        now = _utc_now_iso()
+        if existing is not None:
+            recon_id = int(existing["id"])
+            con.execute(
+                """
+                UPDATE recon_statements
+                SET batch_id = ?,
+                    opening_cents = ?,
+                    closing_cents = ?,
+                    gl_closing_cents = ?,
+                    variance_cents = 0,
+                    status = 'reconciled',
+                    head_hash = ?,
+                    reconciled_by = ?,
+                    note = ?,
+                    reconciled_at = ?
+                WHERE id = ?
+                """,
+                (
+                    metrics["batch_id"],
+                    o_cents,
+                    c_cents,
+                    metrics["gl_closing_cents"],
+                    head_hash,
+                    actor_clean,
+                    note_clean,
+                    now,
+                    recon_id,
+                ),
+            )
+        else:
+            cur = con.execute(
+                """
+                INSERT INTO recon_statements(
+                    bank_account_id, batch_id, period_start, period_end,
+                    opening_cents, closing_cents, gl_closing_cents, variance_cents,
+                    status, head_hash, reconciled_by, note, reconciled_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 'reconciled', ?, ?, ?, ?)
+                """,
+                (
+                    ba_id,
+                    metrics["batch_id"],
+                    p_start,
+                    p_end,
+                    o_cents,
+                    c_cents,
+                    metrics["gl_closing_cents"],
+                    head_hash,
+                    actor_clean,
+                    note_clean,
+                    now,
+                ),
+            )
+            recon_id = int(cur.lastrowid)
+
+        con.execute("COMMIT")
+        in_tx = False
+        return {
+            "id": recon_id,
+            "status": "reconciled",
+            "reconciled_by": actor_clean,
+            "note": note_clean,
+            "reconciled_at": now,
+            **metrics,
+        }
+    except Exception:
+        _safe_rollback(con, in_tx)
+        raise
+    finally:
+        con.close()
+
+
+def list_reconciliations(
+    slug: str,
+    bank_account_id: Optional[int] = None,
+    data_dir: Optional[Path] = None,
+) -> List[Dict[str, Any]]:
+    """List saved draft and finalized reconciliations for a workspace (read-only)."""
+    acct_filter: Optional[int] = None
+    if bank_account_id is not None:
+        acct_filter = _validate_int_not_bool(bank_account_id, "bank_account_id")
+
+    con = open_workspace_ledger_ro(slug, data_dir=data_dir)
+    try:
+        if not has_smb_schema(con):
+            return []
+        sql = """
+            SELECT rs.id, rs.bank_account_id, ba.account_code, a.name AS account_name,
+                   ba.institution, ba.last4, ba.kind,
+                   rs.batch_id, rs.period_start, rs.period_end,
+                   rs.opening_cents, rs.closing_cents, rs.gl_closing_cents,
+                   rs.variance_cents, rs.status, rs.head_hash,
+                   rs.reconciled_by, rs.note, rs.reconciled_at
+            FROM recon_statements rs
+            JOIN bank_accounts ba ON ba.id = rs.bank_account_id
+            JOIN accounts a ON a.code = ba.account_code
+        """
+        params: List[Any] = []
+        if acct_filter is not None:
+            sql += " WHERE rs.bank_account_id = ?"
+            params.append(acct_filter)
+        sql += " ORDER BY rs.period_end DESC, rs.period_start DESC, rs.id DESC"
+        rows = con.execute(sql, params).fetchall()
+        return [
+            {
+                "id": int(r["id"]),
+                "bank_account_id": int(r["bank_account_id"]),
+                "account_code": r["account_code"],
+                "account_name": r["account_name"],
+                "institution": r["institution"],
+                "last4": r["last4"],
+                "kind": r["kind"],
+                "batch_id": r["batch_id"],
+                "period_start": r["period_start"],
+                "period_end": r["period_end"],
+                "opening_cents": int(r["opening_cents"]),
+                "closing_cents": int(r["closing_cents"]),
+                "gl_closing_cents": int(r["gl_closing_cents"]),
+                "variance_cents": int(r["variance_cents"]),
+                "status": r["status"],
+                "head_hash": r["head_hash"],
+                "reconciled_by": r["reconciled_by"],
+                "note": r["note"],
+                "reconciled_at": r["reconciled_at"],
+            }
+            for r in rows
+        ]
+    finally:
+        con.close()
