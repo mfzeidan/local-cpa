@@ -609,9 +609,14 @@ def calc_tax1040(
     itemized_other: Any = 0,
     salt_paid: Any = 0,
     qbi_deduction: Any = 0,
+    mortgage_interest: Optional[Any] = None,
+    mortgage_acquisition_debt: Optional[Any] = None,
+    strict_scope: Any = False,
+    irs_form_rounding: Any = False,
 ) -> Dict[str, Any]:
     """
-    2025/2026 Federal Form 1040 ORDINARY INCOME bracket tax, standard vs. itemized deduction, and SALT cap.
+    2025/2026 Federal Form 1040 ORDINARY INCOME bracket tax, standard vs. itemized deduction, SALT cap,
+    and IRC § 163(h)(3)(F) mortgage acquisition debt proration.
     Requires either `taxable_income` or `agi`. Does NOT compute LTCG/qualified dividend rates, AMT, NIIT, SE tax, credits, or state tax.
     """
     if taxable_income is None and agi is None:
@@ -620,6 +625,49 @@ def calc_tax1040(
     st = status.lower().strip()
     if year not in ORD_BRACKETS or st not in ORD_BRACKETS[year]:
         raise ValueError(f"Unsupported year={year} / status={status}")
+
+    use_strict_scope = to_bool(strict_scope)
+    use_irs_round = to_bool(irs_form_rounding)
+
+    scope_limitations = (
+        "Computes federal ordinary-income bracket tax, standard vs. itemized deduction, SALT cap, "
+        "and IRC § 163(h)(3)(F) mortgage interest cap only. "
+        "Excludes the 2026 OBBBA 35%-bracket itemized-deduction benefit cap for 37%-bracket filers (IRC § 68), "
+        "preferential LTCG/qualified dividend rates, AMT, NIIT (3.8%), Additional Medicare (0.9%), "
+        "Schedule SE self-employment tax, tax credits (CTC/EITC), and state/local taxes."
+    )
+
+    # IRC § 163(h)(3)(F): Home mortgage acquisition debt cap ($750,000; $375,000 MFS)
+    allowed_mortgage_interest = Decimal("0.00")
+    mortgage_debt_cap = Decimal("375000.00") if st == "mfs" else Decimal("750000.00")
+    mortgage_prorated = False
+    if mortgage_interest is not None:
+        mort_int = r2(D(mortgage_interest))
+        if mort_int < Decimal("0.00"):
+            raise ValueError("mortgage_interest cannot be negative")
+        if mort_int > Decimal("0.00"):
+            if mortgage_acquisition_debt is None:
+                return {
+                    "status": "NEEDS_FACTS",
+                    "missing_facts": ["mortgage_acquisition_debt"],
+                    "standard": f"IRC § 163(h)(3)(F) ({year}, {st.upper()})",
+                    "acquisition_debt_limit": float(mortgage_debt_cap),
+                    "mortgage_interest": float(mort_int),
+                    "error": (
+                        "NEEDS_FACTS: Supply mortgage_acquisition_debt (average mortgage principal balance) "
+                        "to verify the IRC § 163(h)(3)(F) $750,000 ($375,000 MFS) acquisition debt cap "
+                        "before deducting mortgage interest."
+                    ),
+                    "scope_limitations": scope_limitations,
+                }
+            debt = r2(D(mortgage_acquisition_debt))
+            if debt <= Decimal("0.00"):
+                raise ValueError("mortgage_acquisition_debt must be > 0 when mortgage_interest > 0")
+            if debt > mortgage_debt_cap:
+                allowed_mortgage_interest = r2(mort_int * (mortgage_debt_cap / debt))
+                mortgage_prorated = True
+            else:
+                allowed_mortgage_interest = mort_int
 
     std_ded = STD_DED[year][st]
     salt_allowed = Decimal("0")
@@ -640,7 +688,7 @@ def calc_tax1040(
         excess = max(Decimal("0"), agi_d - phase_thresh)
         eff_salt_cap = max(floor_cap, base_cap - r2(excess * Decimal("0.30")))
         salt_allowed = min(D(salt_paid), eff_salt_cap)
-        tot_itemized = r2(D(itemized_other) + salt_allowed)
+        tot_itemized = r2(D(itemized_other) + salt_allowed + allowed_mortgage_interest)
         if tot_itemized > std_ded:
             deduction_used = tot_itemized
             ded_type = "itemized"
@@ -649,43 +697,116 @@ def calc_tax1040(
             ded_type = "standard"
         ti = max(Decimal("0"), r2(agi_d - deduction_used - D(qbi_deduction)))
 
+    # TY2026+ OBBBA IRC § 68 35%-cap itemized-deduction limitation (2/37ths haircut for 37%-bracket filers)
+    thresh_37 = D(ORD_BRACKETS[year][st][-2][0])
+    irc_68_warning: Optional[str] = None
+    irc_68_estimated_haircut: Optional[Decimal] = None
+    irc_68_estimated_tax_impact: Optional[Decimal] = None
+    if year >= 2026 and ded_type == "itemized":
+        pre_itemized_ti = max(Decimal("0.00"), r2(D(agi) - D(qbi_deduction)))
+        if ti > thresh_37 or pre_itemized_ti > thresh_37:
+            ti_in_37_pre_cap = max(Decimal("0.00"), pre_itemized_ti - thresh_37)
+            itemized_in_37 = min(deduction_used, ti_in_37_pre_cap)
+            irc_68_estimated_haircut = r2((Decimal("2") / Decimal("37")) * itemized_in_37)
+            irc_68_estimated_tax_impact = r2(itemized_in_37 * Decimal("0.02"))
+            irc_68_warning = (
+                f"TY{year} OBBBA IRC § 68 applies: itemized deductions ({fmt_money(deduction_used)}) "
+                f"for a 37%-bracket filer (above {fmt_money(thresh_37)} {st.upper()}) are reduced by 2/37ths "
+                f"(35% benefit cap; est. deduction haircut {fmt_money(irc_68_estimated_haircut)}, "
+                f"est. tax understatement {fmt_money(irc_68_estimated_tax_impact)}). "
+                "Verify final Form 1040 tax with full IRC § 68 limitation worksheet."
+            )
+            if use_strict_scope:
+                return {
+                    "status": "OUT_OF_SCOPE",
+                    "standard": f"IRC § 68 OBBBA 35%-Cap Itemized Limitation ({year}, {st.upper()})",
+                    "taxable_income_pre_irc_68": float(ti),
+                    "itemized_deductions": float(deduction_used),
+                    "bracket_37_threshold": float(thresh_37),
+                    "irc_68_estimated_haircut": float(irc_68_estimated_haircut),
+                    "irc_68_estimated_tax_impact": float(irc_68_estimated_tax_impact),
+                    "irc_68_obbba_warning": irc_68_warning,
+                    "error": f"OUT_OF_SCOPE: {irc_68_warning}",
+                    "scope_limitations": scope_limitations,
+                }
+
+    # Optional IRS Form 1040 Tax Table (IRC § 3) midpoint lookup for 0 < taxable_income < $100,000
+    tax_table_midpoint: Optional[Decimal] = None
+    tax_comp_method = "exact_brackets"
+    if use_irs_round:
+        if ti == Decimal("0"):
+            eval_ti = Decimal("0")
+            tax_comp_method = "irs_tax_table_irc_sec_3"
+        elif ti < Decimal("100000"):
+            tax_comp_method = "irs_tax_table_irc_sec_3"
+            if ti < Decimal("5"):
+                tax_table_midpoint = Decimal("0")
+            elif ti < Decimal("15"):
+                tax_table_midpoint = Decimal("10")
+            elif ti < Decimal("25"):
+                tax_table_midpoint = Decimal("20")
+            elif ti < Decimal("3000"):
+                tax_table_midpoint = Decimal(int(ti // Decimal("25")) * 25) + Decimal("12.50")
+            else:
+                tax_table_midpoint = Decimal(int(ti // Decimal("50")) * 50 + 25)
+            eval_ti = tax_table_midpoint
+        else:
+            tax_comp_method = "irs_tax_computation_worksheet"
+            eval_ti = ti
+    else:
+        eval_ti = ti
+
     tax = Decimal("0")
+    raw_tax = Decimal("0")
     prev = Decimal("0")
     marginal = Decimal("0")
     layers = []
     for upper_s, rate_s in ORD_BRACKETS[year][st]:
         upper = D(upper_s)
         rate = D(rate_s)
-        if ti <= prev:
+        if eval_ti <= prev:
             break
-        slice_amt = min(ti, upper) - prev
-        layer_tax = r2(slice_amt * rate)
+        slice_amt = min(eval_ti, upper) - prev
+        exact_layer = slice_amt * rate
+        layer_tax = r2(exact_layer)
+        raw_tax += exact_layer
         tax += layer_tax
         marginal = rate
         layers.append({"rate": f"{rate*100:.0f}%", "income_in_bracket": float(r2(slice_amt)), "tax": float(layer_tax)})
         prev = upper
 
-    tax = r2(tax)
+    if use_irs_round and Decimal("0") < ti < Decimal("100000"):
+        tax = raw_tax.quantize(Decimal("1"), rounding=ROUND_HALF_UP).quantize(CENT)
+    else:
+        tax = r2(tax)
     eff_rate = r2((tax / ti) * Decimal("100")) if ti > 0 else Decimal("0")
-    return {
+    out: Dict[str, Any] = {
         "standard": f"IRC § 1 / Form 1040 Ordinary Tax ({year}, {st.upper()})",
         "table_vintage": "IRS Rev. Proc. 2024-40 / 2025-32 & OBBBA 2025-2026 statutory tables",
-        "scope_limitations": (
-            "Computes federal ordinary-income bracket tax, standard vs. itemized deduction, and SALT cap only. "
-            "Excludes the 2026 OBBBA 35%-bracket itemized-deduction benefit cap for 37%-bracket filers (IRC § 68), "
-            "preferential LTCG/qualified dividend rates, AMT, NIIT (3.8%), Additional Medicare (0.9%), "
-            "Schedule SE self-employment tax, tax credits (CTC/EITC), and state/local taxes."
-        ),
+        "scope_limitations": scope_limitations,
         "taxable_income": float(ti),
         "deduction_type": ded_type,
         "deduction_used": float(deduction_used),
         "salt_allowed": float(salt_allowed),
+        "allowed_mortgage_interest": float(allowed_mortgage_interest),
+        "irs_form_rounding": use_irs_round,
+        "tax_computation_method": tax_comp_method,
         "ordinary_income_tax": float(tax),
         "formatted_ordinary_tax": fmt_money(tax),
         "marginal_rate": f"{marginal*100:.0f}%",
         "effective_rate": f"{eff_rate:.2f}%",
         "brackets": layers,
     }
+    if mortgage_interest is not None:
+        out["mortgage_debt_cap"] = float(mortgage_debt_cap)
+        out["mortgage_interest_prorated"] = mortgage_prorated
+    if tax_table_midpoint is not None:
+        out["tax_table_midpoint"] = float(tax_table_midpoint)
+    if irc_68_warning is not None:
+        out["irc_68_obbba_warning"] = irc_68_warning
+        out["irc_68_estimated_haircut"] = float(irc_68_estimated_haircut)  # type: ignore[arg-type]
+        out["irc_68_estimated_tax_impact"] = float(irc_68_estimated_tax_impact)  # type: ignore[arg-type]
+    return out
 
 
 # ---------------- Institutional Technical GAAP & Single Audit Calculators ----------------
@@ -1218,7 +1339,7 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     },
     {
         "name": "calc_tax1040",
-        "description": "2025/2026 Form 1040 federal ORDINARY income bracket tax, standard vs. itemized deduction & SALT cap (excludes LTCG/AMT/NIIT/SE tax/credits/state tax). Requires taxable_income or agi.",
+        "description": "2025/2026 Form 1040 federal ORDINARY income bracket tax, standard vs. itemized deduction, SALT cap, IRC § 163(h)(3)(F) mortgage debt cap, TY2026 IRC § 68 guard, and optional IRS Tax Table rounding (< $100k). Requires taxable_income or agi.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1229,6 +1350,24 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 "itemized_other": {"type": "number"},
                 "salt_paid": {"type": "number"},
                 "qbi_deduction": {"type": "number"},
+                "mortgage_interest": {
+                    "type": "number",
+                    "description": "Home mortgage interest paid (IRC § 163(h)(3)(F)). Requires mortgage_acquisition_debt when > 0.",
+                },
+                "mortgage_acquisition_debt": {
+                    "type": "number",
+                    "description": "Average home acquisition debt balance to verify the $750,000 ($375,000 MFS) statutory cap.",
+                },
+                "strict_scope": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "When true, returns OUT_OF_SCOPE instead of an understated quote if TY2026+ OBBBA IRC § 68 applies.",
+                },
+                "irs_form_rounding": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "When true, applies IRS Form 1040 Tax Table ($50/$25 midpoints rounded to $1) for taxable income < $100,000.",
+                },
             },
         },
     },
