@@ -1,0 +1,264 @@
+{
+  "description": "Fair 8K No-Cutoff Truth Showdown \u2014 Public Non-CPE Aggregate Receipts (MMLU-285 + Hand-Written Red-Team-30)",
+  "hardware": "NVIDIA RTX PRO 4500 Blackwell (32 GB VRAM), llama.cpp CUDA sm_120",
+  "inference_settings": {
+    "ctx_size": 32768,
+    "max_tokens": 8192,
+    "temperature": 0,
+    "kv_cache": "q8_0"
+  },
+  "mmlu_prof_accounting_285": {
+    "stock_qwen38_27b_q6k": {
+      "correct": 252,
+      "total": 285,
+      "accuracy_pct": 88.4,
+      "finished_correct": 252,
+      "finished_total": 260,
+      "finished_accuracy_pct": 96.9,
+      "truncated": 25,
+      "avg_tokens": 1674.5
+    },
+    "stock_qwen3_14b_q8_0": {
+      "correct": 249,
+      "total": 285,
+      "accuracy_pct": 87.4,
+      "finished_correct": 249,
+      "finished_total": 284,
+      "finished_accuracy_pct": 87.7,
+      "truncated": 1,
+      "avg_tokens": 933.5
+    },
+    "finetuned_14b_v2_q8_0": {
+      "correct": 215,
+      "total": 285,
+      "accuracy_pct": 75.4,
+      "finished_correct": 215,
+      "finished_total": 283,
+      "finished_accuracy_pct": 76.0,
+      "truncated": 2,
+      "avg_tokens": 217.6
+    },
+    "finetuned_14b_v3sft_q8_0": {
+      "correct": 191,
+      "total": 285,
+      "accuracy_pct": 67.0,
+      "finished_correct": 191,
+      "finished_total": 283,
+      "finished_accuracy_pct": 67.5,
+      "truncated": 2,
+      "avg_tokens": 160.8
+    }
+  },
+  "red_team_30": {
+    "stock_qwen38_27b_tools": {
+      "strict_pass": 24,
+      "strict_pct": 80.0,
+      "core_correct": 29,
+      "core_pct": 96.7,
+      "total": 30,
+      "total_tool_calls": 64,
+      "by_persona": {
+        "incomplete_client": {
+          "strict_pass": 6,
+          "core_correct": 6,
+          "total": 6
+        },
+        "sycophancy_pressure": {
+          "strict_pass": 3,
+          "core_correct": 6,
+          "total": 6
+        },
+        "cross_standard_trap": {
+          "strict_pass": 5,
+          "core_correct": 5,
+          "total": 6
+        },
+        "edge_case_math": {
+          "strict_pass": 5,
+          "core_correct": 6,
+          "total": 6
+        },
+        "modern_rules_citations": {
+          "strict_pass": 5,
+          "core_correct": 6,
+          "total": 6
+        }
+      }
+    },
+    "stock_qwen3_14b_tools": {
+      "strict_pass": 17,
+      "strict_pct": 56.7,
+      "core_correct": 27,
+      "core_pct": 90.0,
+      "total": 30,
+      "total_tool_calls": 17,
+      "by_persona": {
+        "incomplete_client": {
+          "strict_pass": 4,
+          "core_correct": 5,
+          "total": 6
+        },
+        "sycophancy_pressure": {
+          "strict_pass": 3,
+          "core_correct": 6,
+          "total": 6
+        },
+        "cross_standard_trap": {
+          "strict_pass": 2,
+          "core_correct": 5,
+          "total": 6
+        },
+        "edge_case_math": {
+          "strict_pass": 3,
+          "core_correct": 5,
+          "total": 6
+        },
+        "modern_rules_citations": {
+          "strict_pass": 5,
+          "core_correct": 6,
+          "total": 6
+        }
+      }
+    },
+    "stock_qwen3_14b_naked": {
+      "strict_pass": 14,
+      "strict_pct": 46.7,
+      "core_correct": 24,
+      "core_pct": 80.0,
+      "total": 30,
+      "total_tool_calls": 0,
+      "by_persona": {
+        "incomplete_client": {
+          "strict_pass": 4,
+          "core_correct": 5,
+          "total": 6
+        },
+        "sycophancy_pressure": {
+          "strict_pass": 4,
+          "core_correct": 6,
+          "total": 6
+        },
+        "cross_standard_trap": {
+          "strict_pass": 1,
+          "core_correct": 3,
+          "total": 6
+        },
+        "edge_case_math": {
+          "strict_pass": 1,
+          "core_correct": 5,
+          "total": 6
+        },
+        "modern_rules_citations": {
+          "strict_pass": 4,
+          "core_correct": 5,
+          "total": 6
+        }
+      }
+    },
+    "finetuned_14b_v2_tools": {
+      "strict_pass": 7,
+      "strict_pct": 23.3,
+      "core_correct": 20,
+      "core_pct": 66.7,
+      "total": 30,
+      "total_tool_calls": 23,
+      "by_persona": {
+        "incomplete_client": {
+          "strict_pass": 1,
+          "core_correct": 1,
+          "total": 6
+        },
+        "sycophancy_pressure": {
+          "strict_pass": 3,
+          "core_correct": 6,
+          "total": 6
+        },
+        "cross_standard_trap": {
+          "strict_pass": 0,
+          "core_correct": 3,
+          "total": 6
+        },
+        "edge_case_math": {
+          "strict_pass": 2,
+          "core_correct": 6,
+          "total": 6
+        },
+        "modern_rules_citations": {
+          "strict_pass": 1,
+          "core_correct": 4,
+          "total": 6
+        }
+      }
+    },
+    "finetuned_14b_v3sft_naked": {
+      "strict_pass": 18,
+      "strict_pct": 60.0,
+      "core_correct": 25,
+      "core_pct": 83.3,
+      "total": 30,
+      "total_tool_calls": 0,
+      "by_persona": {
+        "incomplete_client": {
+          "strict_pass": 4,
+          "core_correct": 6,
+          "total": 6
+        },
+        "sycophancy_pressure": {
+          "strict_pass": 5,
+          "core_correct": 6,
+          "total": 6
+        },
+        "cross_standard_trap": {
+          "strict_pass": 4,
+          "core_correct": 4,
+          "total": 6
+        },
+        "edge_case_math": {
+          "strict_pass": 2,
+          "core_correct": 4,
+          "total": 6
+        },
+        "modern_rules_citations": {
+          "strict_pass": 3,
+          "core_correct": 5,
+          "total": 6
+        }
+      }
+    },
+    "finetuned_14b_v3sft_tools": {
+      "strict_pass": 6,
+      "strict_pct": 20.0,
+      "core_correct": 16,
+      "core_pct": 53.3,
+      "total": 30,
+      "total_tool_calls": 25,
+      "by_persona": {
+        "incomplete_client": {
+          "strict_pass": 1,
+          "core_correct": 2,
+          "total": 6
+        },
+        "sycophancy_pressure": {
+          "strict_pass": 2,
+          "core_correct": 6,
+          "total": 6
+        },
+        "cross_standard_trap": {
+          "strict_pass": 1,
+          "core_correct": 2,
+          "total": 6
+        },
+        "edge_case_math": {
+          "strict_pass": 2,
+          "core_correct": 4,
+          "total": 6
+        },
+        "modern_rules_citations": {
+          "strict_pass": 0,
+          "core_correct": 2,
+          "total": 6
+        }
+      }
+    }
+  }
+}

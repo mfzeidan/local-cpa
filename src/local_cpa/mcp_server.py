@@ -16,6 +16,7 @@ from typing import Any, Dict, List, Optional
 
 from . import __version__, get_data_dir, get_default_ledger_path, get_default_rag_db_path
 from .calc import TOOL_DEFINITIONS as CALC_TOOLS, dispatch_calc, to_bool
+from .intake import INTAKE_TOOL_DEFINITIONS, audit_bank_csv, audit_gl_anomalies
 from .ledger import (
     budget_vs_actual,
     encumber,
@@ -236,7 +237,7 @@ LEDGER_AND_RAG_TOOLS: List[Dict[str, Any]] = [
     },
 ]
 
-MCP_TOOLS: List[Dict[str, Any]] = CALC_TOOLS + LEDGER_AND_RAG_TOOLS
+MCP_TOOLS: List[Dict[str, Any]] = CALC_TOOLS + LEDGER_AND_RAG_TOOLS + INTAKE_TOOL_DEFINITIONS
 _CALC_NAMES = {t["name"] for t in CALC_TOOLS}
 
 
@@ -384,6 +385,22 @@ def handle_tool_call(
             return {"hits": hits, "count": len(hits)}
         if name == "rag_stats":
             return rag_stats(rdb)
+
+    if name == "audit_bank_csv":
+        return audit_bank_csv(
+            csv_text=args["csv_text"],
+            opening_balance=args.get("opening_balance"),
+            closing_balance=args.get("closing_balance"),
+            large_round_threshold=args.get("large_round_threshold", 1000),
+        )
+    if name == "audit_gl_anomalies":
+        csv_text = args.get("csv_text")
+        db = None if csv_text is not None else resolve_confined_db_path(args.get("db_path"), base_ledger, allow_unconfined=allow_unconfined_paths)
+        return audit_gl_anomalies(
+            db_path=db,
+            csv_text=csv_text,
+            round_dollar_threshold=args.get("round_dollar_threshold", 1000),
+        )
 
     return {"error": f"Unknown tool: {name}"}
 

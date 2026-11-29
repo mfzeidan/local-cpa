@@ -1452,9 +1452,15 @@ def dispatch_calc(op: str, params: Dict[str, Any]) -> Dict[str, Any]:
         "asc606_ssp": lambda p: calc_asc606_ssp(**p),
         "je_check": lambda p: check_journal_entry(p["lines"]),
     }
+    ops.update(EXTRA_OPS)
     if norm_op not in ops:
         return {"error": f"Unknown calculator op: {op}"}
     try:
         return ops[norm_op](params)
     except Exception as exc:
         return {"error": str(exc)}
+
+
+from .calc_extra import EXTRA_OPS, EXTRA_TOOL_DEFINITIONS  # noqa: E402
+
+TOOL_DEFINITIONS.extend(EXTRA_TOOL_DEFINITIONS)

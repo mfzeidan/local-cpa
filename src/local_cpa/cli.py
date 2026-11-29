@@ -9,6 +9,7 @@ from pathlib import Path
 from . import __version__, get_default_ledger_path, get_default_rag_db_path
 from .calc import TOOL_DEFINITIONS, dispatch_calc
 from .corpus import fetch_public_corpus
+from .intake import audit_bank_csv, audit_gl_anomalies
 from .ledger import (
     budget_vs_actual,
     encumber,
@@ -158,6 +159,20 @@ def main() -> None:
 
     rag_sub.add_parser("stats", help="Show local RAG index stats")
 
+    # --- audit ---
+    p_aud = sub.add_parser("audit", help="Zero-trust bank statement CSV tie-out & AU-C 240 GL anomaly scanning")
+    aud_sub = p_aud.add_subparsers(dest="aud_cmd", required=True)
+    sp = aud_sub.add_parser("bank-csv", help="Tie out a bank CSV statement and list exceptions")
+    sp.add_argument("csv_file", type=Path)
+    sp.add_argument("--opening", default=None)
+    sp.add_argument("--closing", default=None)
+    sp.add_argument("--round-threshold", default="1000")
+
+    sp = aud_sub.add_parser("gl", help="Run AU-C 240 Journal Entry Testing on a LocalCPA ledger or GL CSV")
+    sp.add_argument("--db", type=Path, default=get_default_ledger_path())
+    sp.add_argument("--csv-file", type=Path, default=None)
+    sp.add_argument("--round-threshold", default="1000")
+
     args = p.parse_args()
 
     if args.group == "web":
@@ -245,6 +260,19 @@ def main() -> None:
             res = rag_stats(args.db)
         else:
             sys.exit(2)
+        print(json.dumps(res, indent=2))
+        return
+
+    if args.group == "audit":
+        if args.aud_cmd == "bank-csv":
+            txt = args.csv_file.expanduser().read_text(encoding="utf-8-sig")
+            res = audit_bank_csv(txt, opening_balance=args.opening, closing_balance=args.closing, large_round_threshold=args.round_threshold)
+        else:
+            if args.csv_file:
+                txt = args.csv_file.expanduser().read_text(encoding="utf-8-sig")
+                res = audit_gl_anomalies(csv_text=txt, round_dollar_threshold=args.round_threshold)
+            else:
+                res = audit_gl_anomalies(db_path=args.db, round_dollar_threshold=args.round_threshold)
         print(json.dumps(res, indent=2))
 
 

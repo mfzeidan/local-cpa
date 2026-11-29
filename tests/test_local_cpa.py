@@ -252,15 +252,102 @@ class TestCalculatorsAndEdgeCases(unittest.TestCase):
         with self.assertRaises(ValueError):
             calc_asc606_ssp(90000, [{"name": "Bad", "ssp": 100, "pct_complete": 25}])
 
-    def test_check_je_and_17_tools(self):
+    def test_check_je_and_23_tools(self):
         bad = check_journal_entry([
             {"side": "DR", "account": "Allowance for Credit Losses", "amount": 5000},
             {"side": "CR", "account": "Credit Loss Expense", "amount": 4000},
         ])
         self.assertFalse(bad["balanced"])
         self.assertGreaterEqual(len(bad["warnings"]), 2)
-        self.assertEqual(len(TOOL_DEFINITIONS), 17)
+        self.assertEqual(len(TOOL_DEFINITIONS), 23)
         self.assertEqual(dispatch_calc("calc_expr", {"expr": "2 + 2"})["rounded_2"], 4.0)
+
+    def test_schedule_se_cap_gains_and_qbi_199a(self):
+        from local_cpa.calc_extra import calc_cap_gains, calc_qbi_199a, calc_schedule_se
+
+        # Schedule SE: 2026 Single, $140,000 net profit, $80,000 W-2 SS wages (cap $184,500 -> $104,500 remaining)
+        # net SE = 140,000 * 0.9235 = 129,290.00; OASDI = 104,500 * 0.124 = 12,958.00; Med = 129,290 * 0.029 = 3,749.41
+        # Total SE = 16,707.41; 50% deduction = 8,353.71; Addl Med on (80,000+129,290 - 200,000) = 9,290 * 0.009 = 83.61
+        se = calc_schedule_se(140000, w2_ss_wages=80000, year=2026, status="single")
+        self.assertEqual(se["net_se_earnings_9235"], 129290.00)
+        self.assertEqual(se["oasdi_tax_12_4pct"], 12958.00)
+        self.assertEqual(se["medicare_tax_2_9pct"], 3749.41)
+        self.assertEqual(se["total_se_tax"], 16707.41)
+        self.assertEqual(se["deductible_half_se_tax"], 8353.71)
+        self.assertEqual(se["additional_medicare_tax_8959"], 83.61)
+
+        # Capital gains + NIIT: 2026 MFJ, ord TI $90,000, LTCG $60,000, MAGI $280,000
+        # 0% room = 98,900 - 90,000 = 8,900; 15% on 51,100 = 7,665.00; NIIT = min(60,000, 30,000) * 0.038 = 1,140.00
+        cg = calc_cap_gains(90000, 60000, year=2026, status="mfj", magi=280000)
+        self.assertEqual(cg["preferential_tax"], 7665.00)
+        self.assertEqual(cg["niit_tax_3_8pct"], 1140.00)
+        self.assertEqual(cg["total_cap_gains_and_niit"], 8805.00)
+
+        # QBI § 199A (2026 Single OBBBA $201,750 threshold, $75,000 widened phase-in)
+        # Below threshold: full 20%
+        q_low = calc_qbi_199a(100000, 150000, year=2026, status="single")
+        self.assertEqual(q_low["qbi_deduction"], 20000.0)
+        # Above SSTB ceiling ($276,750): $0
+        q_sstb_hi = calc_qbi_199a(200000, 300000, w2_wages=100000, is_sstb=True, year=2026, status="single")
+        self.assertEqual(q_sstb_hi["qbi_deduction"], 0.0)
+        # Above non-SSTB ceiling: limited to 50% W-2 = $50k > 25% W-2 + 2.5% UBIA
+        q_non_hi = calc_qbi_199a(400000, 350000, w2_wages=100000, ubia=0, is_sstb=False, year=2026, status="single")
+        self.assertEqual(q_non_hi["qbi_deduction"], 50000.0)
+
+    def test_audit_sample_inventory_and_payroll(self):
+        from local_cpa.calc_extra import calc_audit_sample, calc_inventory, calc_payroll_je
+
+        # MUS: $2.5M BV, $125k TM, 95% confidence (RF=3.0) -> n=60, J=$41,666.67
+        mus = calc_audit_sample(2500000, 125000, 95, findings=[{"book_value": 10000, "audit_value": 8000}])
+        self.assertEqual(mus["sample_size"], 60)
+        self.assertEqual(mus["evaluation"]["conclusion"], "REJECT_POPULATION_EXCEEDS_TOLERABLE")
+
+        # ASC 330 FIFO + LCNRV write-down
+        inv = calc_inventory(layers=[{"units": 100, "unit_cost": 40}, {"units": 150, "unit_cost": 50}], units_sold=140, method="fifo", nrv_per_unit=48)
+        self.assertEqual(inv["cogs"], 6000.0)  # 100*40 + 40*50
+        self.assertEqual(inv["ending_inventory_cost"], 5500.0)  # 110*50
+        self.assertEqual(inv["lcnrv_writedown"], 220.0)  # 110*(50-48)
+        self.assertTrue(inv["je_check"]["balanced"])
+
+        # Payroll & Employer Tax balanced JEs
+        pr = calc_payroll_je(gross_wages=5000, federal_withholding=650, state_withholding=200, ytd_wages_prior=2000, suta_rate="2.7%", year=2026)
+        self.assertEqual(pr["employee_fica"], 382.50)  # 310 SS + 72.50 Med
+        self.assertEqual(pr["net_pay"], 3767.50)
+        self.assertEqual(pr["employer_futa"], 30.00)  # 5000 * 0.006 (under 7000 cap)
+        self.assertTrue(pr["payroll_je_check"]["balanced"])
+        self.assertTrue(pr["employer_tax_je_check"]["balanced"])
+
+    def test_zero_trust_bank_csv_and_auc240_gl_anomalies(self):
+        from local_cpa.intake import audit_bank_csv, audit_gl_anomalies
+
+        csv_ok = (
+            "Date,Description,Amount\n"
+            "2026-07-01,Customer Deposit,5000.00\n"
+            "2026-07-02,Office Rent,-2000.00\n"
+            "2026-07-02,Office Rent,-2000.00\n"
+        )
+        res_ok = audit_bank_csv(csv_ok, opening_balance=10000, closing_balance=11000)
+        self.assertTrue(res_ok["tie_out"]["reconciled"])
+        types = {e["type"] for e in res_ok["exceptions"]}
+        self.assertIn("possible_duplicate", types)
+        self.assertIn("large_round_dollar", types)
+
+        res_bad = audit_bank_csv(csv_ok, opening_balance=10000, closing_balance=12500)
+        self.assertFalse(res_bad["tie_out"]["reconciled"])
+        self.assertFalse(res_bad["ready_for_draft_posting"])
+
+        # AU-C 240 GL anomaly scan (weekend posting + round-thousand + unbalanced entry)
+        gl_csv = (
+            "entry_id,entry_date,account_code,description,debit,credit\n"
+            "1,2026-07-04,1000,Saturday deposit,5000.00,0.00\n"
+            "1,2026-07-04,4000,Saturday deposit,0.00,5000.00\n"
+            "2,2026-07-06,5100,Unbalanced entry,1000.00,0.00\n"
+            "2,2026-07-06,1000,Unbalanced entry,0.00,900.00\n"
+        )
+        gl_res = audit_gl_anomalies(csv_text=gl_csv)
+        self.assertEqual(len(gl_res["unbalanced_entries"]), 1)
+        self.assertEqual(len(gl_res["weekend_postings"]), 1)
+        self.assertGreaterEqual(gl_res["round_dollar_count"], 3)
 
 
 class TestHardenedLedger(unittest.TestCase):
@@ -476,7 +563,7 @@ class TestMCPAndSecurity(unittest.TestCase):
         self.assertEqual(lines[1]["error"]["code"], -32600)
         self.assertEqual(lines[2]["error"]["code"], -32600)
         self.assertEqual(lines[3]["result"], {})
-        self.assertEqual(len(lines[4]["result"]["tools"]), 30)
+        self.assertEqual(len(lines[4]["result"]["tools"]), 38)
 
     def test_web_security_csrf_host_origin_redirect_proxy_and_bind(self):
         # Low finding: refuse non-loopback bind without explicit flag

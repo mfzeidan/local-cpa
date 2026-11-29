@@ -7,12 +7,12 @@
 [![License](https://img.shields.io/badge/License-Apache_2.0-0f4c81.svg)](./LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776ab.svg)](./pyproject.toml)
 [![Dependencies](https://img.shields.io/badge/Dependencies-Zero_(stdlib)-065f46.svg)](./pyproject.toml)
-[![MCP](https://img.shields.io/badge/MCP-30_Typed_Tools-111827.svg)](./src/local_cpa/mcp_server.py)
+[![MCP](https://img.shields.io/badge/MCP-38_Typed_Tools-111827.svg)](./src/local_cpa/mcp_server.py)
 [![Privacy](https://img.shields.io/badge/Privacy-100%25_Local_%7C_IRC_7216_Friendly-065f46.svg)](#privacy--security-architecture)
 
-*Keep the math out of the AI's head. Let an untouched local LLM read, classify, explain, and draft — while exact `Decimal` calculators, an immutable hash-chained ledger, and cited public-domain rules guarantee every tie-out.*
+*Keep the math out of the AI's head. Let an untouched local LLM read, classify, explain, and draft — while exact `Decimal` calculators, a tamper-evident hash-chained ledger, and cited public-domain rules guarantee every tie-out.*
 
-[Quickstart](#quickstart-3-easy-ways-to-use-localcpa) · [30 Tools](#whats-included-30-deterministic-tools) · [Benchmarks](#why-local-tools-beat-fine-tuning-fair-8k-benchmarks) · [Local LLM Setup](#recommended-local-models-100-offline) · [Privacy](#privacy--security-architecture) · [Roadmap](#roadmap)
+[Quickstart](#quickstart-3-easy-ways-to-use-localcpa) · [38 Tools](#whats-included-38-deterministic-tools) · [Benchmarks](#why-local-tools-beat-fine-tuning-reproducible-benchmarks) · [Local LLM Setup](#recommended-local-models-100-offline) · [Privacy](#privacy--security-architecture) · [Roadmap](#roadmap)
 
 </div>
 
@@ -31,9 +31,9 @@ CPAs, controllers, internal auditors, and municipal finance directors face two h
 flowchart LR
     U["CPA / Controller / Auditor"] --> UI["Browser UI (local-cpa web)<br/>or MCP Client (Claude / Cursor / omp)"]
     UI --> LLM["Untouched Local LLM<br/>Qwen3-14B / Qwen3.8-27B<br/>(127.0.0.1 only)"]
-    LLM <-->|30 Typed Tools| MCP["LocalCPA Engine (Zero Cloud Egress)"]
-    MCP --> C["17 Exact Decimal Calculators<br/>US GAAP · GASB · Single Audit · 1040"]
-    MCP --> L["Immutable NoCRUD SQLite Ledger<br/>Integer Cents · SHA-256 Chain · Encumbrances"]
+    LLM <-->|38 Typed Tools| MCP["LocalCPA Engine (Zero Cloud Egress)"]
+    MCP --> C["23 Exact Decimal Calculators<br/>US GAAP · GASB · Single Audit · Tax · Audit MUS"]
+    MCP --> L["Append-Only SQLite Ledger & Audit Intake<br/>Integer Cents · Hash Chain · Encumbrances · CSV/JET"]
     MCP --> R["Local Hybrid Standards RAG<br/>BM25 + Bigram TF-IDF RRF"]
     L --> W["Git-Diffable Workpapers<br/>Beancount · CSV · Markdown TB"]
 ```
@@ -59,7 +59,7 @@ local-cpa web
 ```
 
 Opens **`http://127.0.0.1:8742`** locally with **zero external CDN calls** (works even with Wi-Fi turned off):
-- **Calculators tab:** Point-and-click all 17 exact-`Decimal` US GAAP, GASB, Single Audit, and Form 1040 calculators with balanced journal entry tie-outs.
+- **Calculators tab:** Point-and-click all 23 exact-`Decimal` US GAAP, GASB, Single Audit, Audit MUS, Inventory, Payroll, and Federal Tax calculators with balanced journal entry tie-outs.
 - **Immutable Ledger tab:** Initialize Commercial GAAP or GASB Municipal books, post balanced entries, verify the SHA-256 audit hash chain, and export **Beancount**, **CSV**, or **Markdown Trial Balance** workpapers in one click.
 - **Standards Search tab:** Local Hybrid BM25 + TF-IDF search over public-domain OMB `2 CFR Part 200`, SEC SABs, and IRS Publications.
 - **Private Local AI Chat tab:** Auto-detects `llama.cpp`, `Ollama`, or `LM Studio` strictly on `127.0.0.1` and runs automatic multi-turn deterministic tool calls with full JSON proof traces.
@@ -67,7 +67,7 @@ Opens **`http://127.0.0.1:8742`** locally with **zero external CDN calls** (work
 ### Option 2 — 1-Command MCP Setup *(Claude Desktop, Cursor, `omp`, or Any MCP Client)*
 
 ```bash
-# Auto-detects path, backs up your existing config (.bak), and wires all 30 MCP tools:
+# Auto-detects path, backs up your existing config (.bak), and wires all 38 MCP tools:
 local-cpa setup --client claude   # supported: claude | cursor | omp | print
 
 # Verify installation, hash chain, RAG index, and running local LLM servers:
@@ -103,26 +103,27 @@ local-cpa rag search "2 CFR 200.501 Single Audit threshold"
 
 ---
 
-## Why Local Tools Beat Fine-Tuning *(Companion Research Evaluation)*
+## Why Local Tools Beat Fine-Tuning (Reproducible Benchmarks)
 
-> **Note on Reproducibility:** The table below summarizes our companion internal Fair `8K` evaluation run comparing untouched open-weight models against our own fine-tunes on an RTX PRO 4500 Blackwell GPU. Standalone reproducible benchmark scripts (`benchmarks/`) and external public benchmark runs (`TaxCalcBench`, `FinancialAuditBench`, `GASB-Bench`) are scheduled for **v0.2.0–v0.3.0** (not yet bundled in this repo).
+> **Reproduce It Yourself:** All 30 original adversarial CPA/GASB/Tax traps and exact JSON receipts are bundled in [`benchmarks/red_team_30.py`](./benchmarks/red_team_30.py), [`benchmarks/README.md`](./benchmarks/README.md), and [`benchmarks/results/fair_8k_public_summary.json`](./benchmarks/results/fair_8k_public_summary.json).
+
+Before building LocalCPA, we tested whether fine-tuning a 14B accounting model beat pairing an untouched open-weight model with deterministic tools under a fair `8,192`-token thinking cap (RTX PRO 4500 Blackwell, `llama.cpp`):
 
 | Benchmark | Stock `Qwen3.8-27B` + LocalCPA Tools | Stock `Qwen3-14B` + LocalCPA Tools | Fine-Tuned `14B v2` *(SFT+GRPO)* | Fine-Tuned `14B v3-SFT` *(12.3k rows)* |
 |---|---|---|---|---|
 | **MMLU Prof. Accounting** *(285 unseen CPA Qs)* | **`88.4%`** *(`96.9%` on finished Qs!)* | **`87.4%`** *(only `1` cutoff!)* | `75.4%` *(-12.0 pts)* | `67.0%` *(-20.4 pts)* |
 | **Hand-Written Red-Team-30** *(Core / Strict)* | **`96.7%` (`29/30`) / `80.0%` (`24/30`)** | **`90.0%` (`27/30`) / `56.7%` (`17/30`)** | `66.7%` / `23.3%` | `53.3%` / `20.0%` |
-| **Offline Real-World CPE-390** *(Open Hybrid)* | *(In progress)* | **`91.3%` (`356/390`)** | `90.5%` (`353/390`) | `86.7%` (`338/390`) |
 
 **What this proved:**
-- Heavy template fine-tuning **eroded general CPA reasoning** (`87.4% → 67.0%`) and caused the model to **fabricate missing inputs** just to call tools.
+- **Heavy template fine-tuning eroded general CPA reasoning (`87.4% → 67.0%`) and caused the model to fabricate missing inputs just to call tools** (crashing `v3-SFT` from `18/30` naked down to `6/30` with tools).
 - Untouched **Stock `Qwen3.8-27B` + LocalCPA tools** scored **`6/6 (100%)`** on missing-info traps (refusing to guess!) and **`29/30 (96.7%)`** core-correct on adversarial CPA traps.
-- Keeping the intelligence in **model-agnostic deterministic tools** means you never have to retrain when tax brackets change or when a stronger open-weight model drops next month.
+- Keeping the math in **model-agnostic deterministic tools** means you never have to retrain when IRS tables update or a stronger open-weight model drops next month.
 
 ---
 
-## What's Included (30 Deterministic Tools)
+## What's Included (38 Deterministic Tools)
 
-### Technical US GAAP Calculators (`8` tools)
+### Technical US GAAP & Bookkeeping Calculators (`10` tools)
 | Tool | Standard | What It Computes |
 |---|---|---|
 | `calc_lease` | **ASC 842 / GASB 87** | Ordinary & annuity-due Lease Liability, ROU Asset, amortization schedule & balanced commencement JE |
@@ -130,9 +131,11 @@ local-cpa rag search "2 CFR 200.501 Single Audit threshold"
 | `calc_asc230` | **ASC 230** | Indirect-method Net Cash Provided by Operating Activities |
 | `calc_cecl` | **ASC 326 (CECL)** | AR aging expected loss schedule, required allowance & Credit Loss Expense / Recovery JE |
 | `calc_asc805_ppa` | **ASC 805** | M&A Purchase Price Allocation, Goodwill vs. Bargain Purchase Gain (strictly expenses acquisition fees per `805-10-25-23`) |
-| `calc_asc740_tax` | **ASC 740** | Book-to-Tax reconciliation, Current & Deferred Tax (`DTA`/`DTL`), ETR tie-out & JE |
+| `calc_asc740_tax` | **ASC 740** | Book-to-Tax reconciliation, NOL DTAs, originating & reversing temporary diffs, valuation allowance & balanced JE |
 | `calc_asc606_ssp` | **ASC 606** | Standalone Selling Price (SSP) allocation & recognized vs. contract liability (deferred revenue) JE |
 | `calc_depreciation` | **ASC 360** | GAAP Straight-Line, Double-Declining Balance (with salvage floor), SYD & Units-of-Production schedules + JE |
+| `calc_inventory` | **ASC 330** | Periodic FIFO, LIFO & Weighted-Average COGS, Ending Inventory & LCNRV write-down JE |
+| `calc_payroll_je` | **IRC §§ 3101/3111/3301** | Gross-to-Net Employee Payroll & Employer FICA/FUTA/SUTA Accrual with two balanced JEs |
 
 ### GASB / Governmental Fund Accounting & Single Audit (`4` tools)
 | Tool | Standard | What It Computes |
@@ -142,12 +145,22 @@ local-cpa rag search "2 CFR 200.501 Single Audit threshold"
 | `calc_gasb_tax` | **GASB 33** | 60-day modified-accrual property tax Revenue, Unavailable Deferred Inflows & balanced General Fund JE |
 | `calc_single_audit` | **OMB `2 CFR Part 200`** | 2024 Revision `$1,000,000` audit threshold (`§ 200.501`), Type A/B classification (`§ 200.518`), and `20%`/`40%` coverage check |
 
-### Federal Tax, Audit Tie-Outs & Expression Evaluator (`5` tools)
+### Federal Tax Calculators (`5` tools — Verified 2025 & 2026 IRS Tables)
 | Tool | Standard | What It Computes |
 |---|---|---|
-| `calc_tax1040` | **IRC § 1 / Form 1040** | 2025 & 2026 **ordinary-income bracket tax**, standard vs. itemized deduction & OBBBA SALT cap *(excludes LTCG/AMT/NIIT/SE tax/credits/state tax)* |
+| `calc_tax1040` | **IRC § 1 / Form 1040** | 2025 & 2026 **ordinary-income bracket tax**, standard vs. itemized deduction & OBBBA SALT cap |
+| `calc_schedule_se` | **IRS Schedule SE / Form 8959** | `92.35%` net SE earnings, `12.4%` OASDI (up to `$176.1k`/`$184.5k` cap), `2.9%` Medicare, 50% SE deduction & `0.9%` Additional Medicare |
+| `calc_cap_gains` | **IRC § 1(h) / Form 8960** | 2025 & 2026 `0% / 15% / 20%` LTCG & qualified dividend stacking worksheet + `3.8%` NIIT |
+| `calc_qbi_199a` | **IRC § 199A** | 2025 & 2026 OBBBA QBI deduction (`$75k`/`$150k` widened phase-in), W-2/UBIA limit, SSTB phaseout & `20%` TI cap |
 | `calc_macrs` | **IRS Pub. 946 / IRC § 168** | Exact Table A-1..A-5 Half-Year (`3..20 yr`) & Mid-Quarter (`5/7 yr`, Q1–Q4) depreciation |
+
+### Audit Tie-Outs, Anomaly Detection & Expression Evaluator (`6` tools)
+| Tool | Standard | What It Computes |
+|---|---|---|
 | `calc_bank_recon` | **AU-C 500** | Bank-to-book cash reconciliation tie-out & balanced book adjusting JE |
+| `calc_audit_sample` | **AU-C 530 (MUS)** | Monetary Unit Sampling sample size, interval, tainting projection & Upper Misstatement Limit (`ACCEPT`/`REJECT`) |
+| `audit_bank_csv` | **AU-C 500 Zero-Trust** | Bank/card CSV parser with exact `opening + deposits - withdrawals == closing` tie-out & duplicate/round-dollar exception queue |
+| `audit_gl_anomalies` | **AU-C 240 (JET)** | Journal Entry Testing over LocalCPA ledgers or GL CSVs: unbalanced entries, weekend postings, round-thousands, duplicates & Benford's Law chi-square |
 | `check_je` | **Double-Entry Guard** | Exact `Dr == Cr` validation plus contra-asset & expense normal-balance anomaly warnings |
 | `calc_expr` | **Exact Decimal AST** | Safe arithmetic evaluator supporting `pv_annuity`, `pv_factor`, `pv_lump`, `fv_lump`, `pmt_amort` (zero `eval()`) |
 

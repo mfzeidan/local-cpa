@@ -83,6 +83,12 @@ CALC_EXAMPLES: Dict[str, Dict[str, Any]] = {
     "calc_cecl": {"buckets": [{"amount": 150000, "rate": 0.01}, {"amount": 40000, "rate": 0.05}], "unadj_bal": 1200, "unadj_side": "credit"},
     "calc_asc230": {"net_income": 210000, "depr": 45000, "gain_sale": 12000, "loss_sale": 3000, "ar_delta": 18000, "ap_delta": 9000},
     "calc_depreciation": {"cost": 100000, "salvage": 10000, "useful_life": 5, "method": "ddb", "year": 1},
+    "calc_schedule_se": {"net_schedule_c_profit": 140000, "w2_ss_wages": 80000, "year": 2026, "status": "single"},
+    "calc_cap_gains": {"ordinary_taxable_income": 90000, "preferential_income": 60000, "year": 2026, "status": "mfj", "magi": 280000},
+    "calc_qbi_199a": {"qbi": 180000, "taxable_income_before_qbi": 230000, "w2_wages": 60000, "ubia": 100000, "is_sstb": False, "year": 2026, "status": "single"},
+    "calc_audit_sample": {"book_value": 2500000, "tolerable_misstatement": 125000, "confidence_level": 95, "findings": [{"book_value": 10000, "audit_value": 8500}]},
+    "calc_inventory": {"layers": [{"units": 100, "unit_cost": 40}, {"units": 150, "unit_cost": 50}], "units_sold": 140, "method": "fifo", "nrv_per_unit": 48},
+    "calc_payroll_je": {"gross_wages": 5000, "federal_withholding": 650, "state_withholding": 200, "ytd_wages_prior": 2000, "suta_rate": "2.7%", "year": 2026},
     "check_je": {
         "lines": [
             {"side": "DR", "account": "Right-of-Use Lease Asset", "amount": 250000},
@@ -289,7 +295,7 @@ HTML_PAGE_TEMPLATE = """<!DOCTYPE html>
 </header>
 
 <nav>
-  <button class="active" data-tab="calc">1. Calculators (17)</button>
+  <button class="active" data-tab="calc">1. Calculators (23)</button>
   <button data-tab="ledger">2. Append-Only Ledger &amp; GASB</button>
   <button data-tab="rag">3. Standards Search</button>
   <button data-tab="chat">4. Private Local AI Chat</button>
