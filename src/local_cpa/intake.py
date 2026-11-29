@@ -12,13 +12,14 @@ from __future__ import annotations
 
 import csv
 import datetime
+import hashlib
 import io
 import math
 import re
 from collections import Counter
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from .ledger import open_ledger_ro
 from .primitives import D, fmt_money, r2, strict_int
@@ -130,13 +131,14 @@ def audit_bank_csv(
     closing_balance: Optional[Any] = None,
     large_round_threshold: Any = 1000,
     max_exceptions: int = 200,
+    known_fingerprints: Optional[Iterable[str]] = None,
 ) -> Dict[str, Any]:
     """
     Parse a bank or credit-card CSV with zero-trust Decimal math tie-outs and build a human-review exception queue.
     Auto-detects Date, Description/Payee, and either separate Debit/Credit columns (checked first so
     'Debit Amount'/'Credit Amount' are never misread as a single signed Amount) or a single signed Amount column.
-    `ready_for_draft_posting` is True ONLY when an opening+closing tie-out reconciles to $0.00 AND
-    there are zero blocking exceptions (parse errors, blank amounts, invalid dates, or duplicates).
+    Separates within-statement repeat charges (`duplicate_ordinal` > 1, advisory when `opening + Σ == closing`
+    ties out to $0.00) from cross-batch duplicates (`cross_batch_duplicate` against `known_fingerprints`, blocking).
     """
     if not csv_text or not csv_text.strip():
         raise ValueError("csv_text is empty")
@@ -173,12 +175,14 @@ def audit_bank_csv(
             f"Could not detect required columns (need Date + Amount OR Debit/Credit). Found headers: {headers}"
         )
 
+    known_fp_set = {str(fp).strip() for fp in (known_fingerprints or ()) if str(fp).strip()}
     round_thresh = r2(D(large_round_threshold))
     total_deposits = Decimal("0.00")
     total_withdrawals = Decimal("0.00")
     rows_parsed = 0
     exceptions: List[Dict[str, Any]] = []
     seen_sigs: Dict[Tuple[str, str, str], int] = {}
+    sig_counts: Dict[Tuple[str, str, str], int] = {}
     transactions: List[Dict[str, Any]] = []
 
     for row_num, row in enumerate(reader, start=2):
@@ -250,12 +254,29 @@ def audit_bank_csv(
             total_withdrawals += abs(amt)
 
         iso_dt = parsed_dt.isoformat() if parsed_dt else raw_date
-        sig = (iso_dt, str(amt), " ".join(desc.lower().split()))
-        if sig in seen_sigs:
+        norm_desc = " ".join(desc.lower().split())
+        sig = (iso_dt, str(amt), norm_desc)
+        dup_ordinal = sig_counts.get(sig, 0) + 1
+        sig_counts[sig] = dup_ordinal
+        amt_cents = int((amt * Decimal("100")).to_integral_exact())
+        fp = hashlib.sha256(f"{iso_dt}|{amt_cents}|{norm_desc}|{dup_ordinal}".encode("utf-8")).hexdigest()
+
+        if fp in known_fp_set:
+            exceptions.append({
+                "row": row_num,
+                "type": "cross_batch_duplicate",
+                "duplicate_ordinal": dup_ordinal,
+                "fingerprint": fp,
+                "detail": f"Matches previously imported transaction fingerprint: {iso_dt} {fmt_money(amt)} '{desc[:50]}'",
+            })
+        elif sig in seen_sigs:
             exceptions.append({
                 "row": row_num,
                 "type": "possible_duplicate",
-                "detail": f"Matches row {seen_sigs[sig]}: {iso_dt} {fmt_money(amt)} '{desc[:50]}'",
+                "duplicate_ordinal": dup_ordinal,
+                "within_statement_repeat": True,
+                "fingerprint": fp,
+                "detail": f"Matches row {seen_sigs[sig]} (ordinal #{dup_ordinal}): {iso_dt} {fmt_money(amt)} '{desc[:50]}'",
             })
         else:
             seen_sigs[sig] = row_num
@@ -273,6 +294,8 @@ def audit_bank_csv(
             "date": iso_dt,
             "description": desc,
             "amount": float(amt),
+            "duplicate_ordinal": dup_ordinal,
+            "fingerprint": fp,
         })
 
     net_change = r2(total_deposits - total_withdrawals)
@@ -305,10 +328,12 @@ def audit_bank_csv(
         "parse_error",
         "blank_amount",
         "invalid_date",
-        "possible_duplicate",
+        "cross_batch_duplicate",
         "both_debit_and_credit",
         "balance_tie_out_mismatch",
     }
+    if not (tie_out["checked"] and tie_out["reconciled"]):
+        blocking_types.add("possible_duplicate")
     blockers: List[str] = []
     if rows_parsed == 0:
         blockers.append("No valid transaction rows parsed.")

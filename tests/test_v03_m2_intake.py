@@ -872,6 +872,36 @@ class TestSmbIntake(unittest.TestCase):
         finally:
             con.close()
 
+    def test_13_audit_bank_csv_within_statement_repeat_vs_cross_batch_duplicate(self):
+        from local_cpa.intake import audit_bank_csv
+
+        repeat_csv = (
+            "Date,Description,Amount\n"
+            "2026-03-10,CITY PARKING METER,-15.00\n"
+            "2026-03-10,CITY PARKING METER,-15.00\n"
+            "2026-03-12,CLIENT DEPOSIT,500.00\n"
+        )
+        # Opening 1000 - 15 - 15 + 500 = 1470.00 -> ties out to $0.00, so same-day repeat does NOT deadlock!
+        res = audit_bank_csv(repeat_csv, opening_balance="1000.00", closing_balance="1470.00")
+        self.assertTrue(res["tie_out"]["reconciled"])
+        self.assertTrue(res["ready_for_draft_posting"])
+        self.assertEqual([t["duplicate_ordinal"] for t in res["sample_transactions"]], [1, 2, 1])
+        dup_excs = [e for e in res["exceptions"] if e["type"] == "possible_duplicate"]
+        self.assertEqual(len(dup_excs), 1)
+        self.assertTrue(dup_excs[0]["within_statement_repeat"])
+        self.assertEqual(dup_excs[0]["duplicate_ordinal"], 2)
+
+        # Cross-batch duplicate against known_fingerprints MUST still block ready_for_draft_posting!
+        known = [res["sample_transactions"][0]["fingerprint"]]
+        res_cross = audit_bank_csv(
+            repeat_csv,
+            opening_balance="1000.00",
+            closing_balance="1470.00",
+            known_fingerprints=known,
+        )
+        self.assertFalse(res_cross["ready_for_draft_posting"])
+        self.assertIn("cross_batch_duplicate", {e["type"] for e in res_cross["exceptions"]})
+
 
 if __name__ == "__main__":
     unittest.main()
