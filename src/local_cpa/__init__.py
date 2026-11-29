@@ -4,7 +4,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 
 def get_data_dir() -> Path:
@@ -13,6 +13,16 @@ def get_data_dir() -> Path:
     if raw:
         return Path(raw).expanduser()
     return Path.home() / ".local-cpa"
+
+
+def get_books_dir() -> Path:
+    """Return the root directory containing per-client workspace folders."""
+    return get_data_dir() / "books"
+
+
+def get_firm_db_path() -> Path:
+    """Return the firm-wide shared SQLite database path (workspaces registry & shared rules)."""
+    return get_data_dir() / "firm" / "firm.sqlite"
 
 
 def get_default_ledger_path() -> Path:

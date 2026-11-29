@@ -44,6 +44,7 @@ ACCOUNT_TYPES = {
     "EQUITY": "CR",
     "FUND_BALANCE": "CR",
     "REVENUE": "CR",
+    "CONTRA_REVENUE": "DR",
     "OFS": "CR",
     "EXPENSE": "DR",
     "EXPENDITURE": "DR",
@@ -66,7 +67,7 @@ CREATE TABLE IF NOT EXISTS funds (
     code TEXT PRIMARY KEY,
     name TEXT NOT NULL,
     fund_type TEXT NOT NULL CHECK (fund_type IN ('governmental', 'proprietary', 'fiduciary', 'commercial')),
-    basis TEXT NOT NULL CHECK (basis IN ('modified_accrual', 'full_accrual'))
+    basis TEXT NOT NULL CHECK (basis IN ('cash', 'tax', 'modified_accrual', 'full_accrual'))
 );
 
 CREATE TABLE IF NOT EXISTS accounts (
@@ -240,6 +241,55 @@ GASB_ACCOUNTS = [
     ("6030", "Budgetary Fund Balance", "BUDGET_CR", "budgetary"),
     ("6110", "Encumbrances", "BUDGET_DR", "encumbrance"),
     ("6120", "Budgetary Fund Balance - Reserved for Encumbrances", "BUDGET_CR", "encumbrance"),
+]
+
+SCHEDULE_C_FUNDS = [("MAIN", "Schedule C Operating Entity", "commercial", "cash")]
+SCHEDULE_C_ACCOUNTS = [
+    # Assets & Liabilities
+    ("1010", "Operating Checking", "ASSET", "operating"),
+    ("1020", "Business Savings", "ASSET", "operating"),
+    ("1099", "Transfers Clearing", "ASSET", "operating"),
+    ("2110", "Business Credit Card", "LIABILITY", "operating"),
+    ("2200", "Payroll Liabilities", "LIABILITY", "operating"),
+    ("2500", "Loans Payable", "LIABILITY", "long_term_debt"),
+    # Equity (normal_side CR so debits cleanly reduce equity)
+    ("3000", "Opening Balance Equity", "EQUITY", "equity"),
+    ("3100", "Owner Contributions", "EQUITY", "equity"),
+    ("3200", "Owner Draws & Personal", "EQUITY", "equity"),
+    ("3300", "Owner Estimated Taxes Paid", "EQUITY", "equity"),
+    # Income (Schedule C Part I)
+    ("4010", "Gross Receipts or Sales", "REVENUE", "operating"),
+    ("4020", "Returns and Allowances", "CONTRA_REVENUE", "operating"),
+    ("4090", "Other Business Income", "REVENUE", "operating"),
+    # Cost of Goods Sold (Schedule C Part III)
+    ("5010", "Cost of Goods Purchased", "EXPENSE", "operating"),
+    ("5020", "Materials and Supplies - COGS", "EXPENSE", "operating"),
+    # Schedule C Part II & Part V Expenses
+    ("6080", "Advertising", "EXPENSE", "operating"),
+    ("6090", "Car & Truck Expenses", "EXPENSE", "operating"),
+    ("6100", "Commissions & Fees", "EXPENSE", "operating"),
+    ("6110", "Contract Labor", "EXPENSE", "operating"),
+    ("6130", "Depreciation", "EXPENSE", "depreciation"),
+    ("6140", "Employee Benefit Programs", "EXPENSE", "operating"),
+    ("6150", "Business Insurance", "EXPENSE", "operating"),
+    ("6161", "Mortgage Interest", "EXPENSE", "operating"),
+    ("6162", "Other Business Interest", "EXPENSE", "operating"),
+    ("6170", "Legal & Professional Services", "EXPENSE", "operating"),
+    ("6180", "Office Expense", "EXPENSE", "operating"),
+    ("6201", "Equipment & Vehicle Rent", "EXPENSE", "operating"),
+    ("6202", "Office & Property Rent", "EXPENSE", "operating"),
+    ("6210", "Repairs & Maintenance", "EXPENSE", "operating"),
+    ("6220", "Supplies", "EXPENSE", "operating"),
+    ("6230", "Taxes & Licenses", "EXPENSE", "operating"),
+    ("6241", "Travel", "EXPENSE", "operating"),
+    ("6242", "Business Meals - 50% Limit", "EXPENSE", "operating"),
+    ("6250", "Utilities", "EXPENSE", "operating"),
+    ("6260", "Wages", "EXPENSE", "operating"),
+    ("6271", "Software & Cloud Subscriptions", "EXPENSE", "operating"),
+    ("6272", "Merchant & Bank Processing Fees", "EXPENSE", "operating"),
+    ("6273", "Postage & Shipping", "EXPENSE", "operating"),
+    ("6274", "Dues & Continuing Education", "EXPENSE", "operating"),
+    ("6990", "Nondeductible Penalties & Fines", "EXPENSE", "operating"),
 ]
 
 
@@ -571,9 +621,15 @@ def _insert_entry_tx(
 def init_ledger(db_path: Optional[Path] = None, template: str = "gasb-municipal") -> Dict[str, Any]:
     path = Path(db_path) if db_path else get_default_ledger_path()
     con = open_ledger(path)
-    is_gasb = template.lower().startswith("gasb")
-    funds = GASB_FUNDS if is_gasb else COMMERCIAL_FUNDS
-    accts = GASB_ACCOUNTS if is_gasb else COMMERCIAL_ACCOUNTS
+    tpl = template.strip().lower()
+    is_gasb = tpl.startswith("gasb")
+    is_sched_c = tpl in {"schedule-c-cash", "schedule-c"}
+    if is_gasb:
+        funds, accts = GASB_FUNDS, GASB_ACCOUNTS
+    elif is_sched_c:
+        funds, accts = SCHEDULE_C_FUNDS, SCHEDULE_C_ACCOUNTS
+    else:
+        funds, accts = COMMERCIAL_FUNDS, COMMERCIAL_ACCOUNTS
     in_tx = False
     try:
         con.execute("BEGIN IMMEDIATE")
@@ -589,6 +645,10 @@ def init_ledger(db_path: Optional[Path] = None, template: str = "gasb-municipal"
                 "INSERT OR IGNORE INTO accounts(code, name, acct_type, normal_side, gasb34_class) VALUES (?, ?, ?, ?, ?)",
                 (code, name, atype, ACCOUNT_TYPES[atype], gclass),
             )
+        if is_sched_c:
+            from .schema_smb import ensure_smb_schema
+
+            ensure_smb_schema(con, seed_schedule_c_tax_map=True)
         con.execute("COMMIT")
         in_tx = False
         n_funds = con.execute("SELECT COUNT(*) FROM funds").fetchone()[0]
@@ -1126,7 +1186,7 @@ def _beancount_root(acct_type: str) -> str:
         return "Liabilities"
     if acct_type in ("EQUITY", "FUND_BALANCE"):
         return "Equity"
-    if acct_type in ("REVENUE", "OFS"):
+    if acct_type in ("REVENUE", "CONTRA_REVENUE", "OFS"):
         return "Income"
     return "Expenses"
 
