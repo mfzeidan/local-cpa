@@ -160,12 +160,17 @@ def run_local_llm_chat(
     rag_path: Optional[Path] = None,
     allow_ledger_writes: bool = False,
     max_turns: int = 4,
+    max_tokens: int = 4096,
+    system_prompt: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Run a proxy-free, redirect-blocked, loopback-only multi-turn tool-calling chat."""
     assert_strict_loopback_url(base_url)
 
     endpoint = base_url.rstrip("/") + "/chat/completions"
-    messages: List[Dict[str, Any]] = [{"role": "system", "content": load_system_prompt()}]
+    sys_prompt = load_system_prompt() if system_prompt is None else system_prompt
+    messages: List[Dict[str, Any]] = []
+    if sys_prompt:
+        messages.append({"role": "system", "content": sys_prompt})
     for h in (history or [])[-8:]:
         if h.get("role") in ("user", "assistant") and isinstance(h.get("content"), str):
             messages.append({"role": h["role"], "content": h["content"]})
@@ -181,7 +186,7 @@ def run_local_llm_chat(
             "messages": messages,
             "tools": tools,
             "temperature": 0,
-            "max_tokens": 4096,
+            "max_tokens": max_tokens,
         }
         req = urllib.request.Request(
             endpoint,
@@ -207,13 +212,16 @@ def run_local_llm_chat(
             # Strip model-supplied db_path in web chat so chat strictly uses the server's configured workspace DBs
             if isinstance(parsed_args, dict):
                 parsed_args.pop("db_path", None)
-            result = handle_tool_call(
-                fn,
-                parsed_args,
-                allow_ledger_writes=allow_ledger_writes,
-                default_ledger_path=ledger_path,
-                default_rag_path=rag_path,
-            )
+            try:
+                result = handle_tool_call(
+                    fn,
+                    parsed_args,
+                    allow_ledger_writes=allow_ledger_writes,
+                    default_ledger_path=ledger_path,
+                    default_rag_path=rag_path,
+                )
+            except Exception as exc:
+                result = {"error": f"{type(exc).__name__}: {exc}"}
             tool_trace.append({"tool": fn, "args": parsed_args, "result": result})
             messages.append({"role": "tool", "tool_call_id": tc.get("id", fn), "content": json.dumps(result)})
 

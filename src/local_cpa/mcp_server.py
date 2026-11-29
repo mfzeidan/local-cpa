@@ -387,20 +387,30 @@ def handle_tool_call(
             return rag_stats(rdb)
 
     if name == "audit_bank_csv":
-        return audit_bank_csv(
-            csv_text=args["csv_text"],
-            opening_balance=args.get("opening_balance"),
-            closing_balance=args.get("closing_balance"),
-            large_round_threshold=args.get("large_round_threshold", 1000),
-        )
+        try:
+            if "csv_text" not in args:
+                return {"error": "Missing required argument: 'csv_text'."}
+            return audit_bank_csv(
+                csv_text=args["csv_text"],
+                opening_balance=args.get("opening_balance"),
+                closing_balance=args.get("closing_balance"),
+                large_round_threshold=args.get("large_round_threshold", 1000),
+                max_exceptions=args.get("max_exceptions", 200),
+            )
+        except Exception as exc:
+            return {"error": f"{type(exc).__name__}: {exc}"}
     if name == "audit_gl_anomalies":
         csv_text = args.get("csv_text")
         db = None if csv_text is not None else resolve_confined_db_path(args.get("db_path"), base_ledger, allow_unconfined=allow_unconfined_paths)
-        return audit_gl_anomalies(
-            db_path=db,
-            csv_text=csv_text,
-            round_dollar_threshold=args.get("round_dollar_threshold", 1000),
-        )
+        try:
+            return audit_gl_anomalies(
+                db_path=db,
+                csv_text=csv_text,
+                round_dollar_threshold=args.get("round_dollar_threshold", 1000),
+                max_exceptions=args.get("max_exceptions", 200),
+            )
+        except Exception as exc:
+            return {"error": f"{type(exc).__name__}: {exc}"}
 
     return {"error": f"Unknown tool: {name}"}
 

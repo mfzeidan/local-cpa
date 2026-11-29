@@ -105,19 +105,33 @@ local-cpa rag search "2 CFR 200.501 Single Audit threshold"
 
 ## Why Local Tools Beat Fine-Tuning (Reproducible Benchmarks)
 
-> **Reproduce It Yourself:** All 30 original adversarial CPA/GASB/Tax traps and exact JSON receipts are bundled in [`benchmarks/red_team_30.py`](./benchmarks/red_team_30.py), [`benchmarks/README.md`](./benchmarks/README.md), and [`benchmarks/results/fair_8k_public_summary.json`](./benchmarks/results/fair_8k_public_summary.json).
+> **Reproduce It Yourself:** All 30 original adversarial CPA/GASB/Tax traps and archived JSON receipts are bundled in [`benchmarks/red_team_30.py`](./benchmarks/red_team_30.py), [`benchmarks/README.md`](./benchmarks/README.md), and [`benchmarks/results/fair_8k_public_summary.json`](./benchmarks/results/fair_8k_public_summary.json).
 
-Before building LocalCPA, we tested whether fine-tuning a 14B accounting model beat pairing an untouched open-weight model with deterministic tools under a fair `8,192`-token thinking cap (RTX PRO 4500 Blackwell, `llama.cpp`):
+Before building LocalCPA, we evaluated untouched open-weight models (`Qwen3-14B`, `Qwen3.8-27B`) against our own domain fine-tunes (`v2`, `v3-SFT`) under an `8,192`-token output budget (RTX PRO 4500 Blackwell, `llama.cpp`):
 
-| Benchmark | Stock `Qwen3.8-27B` + LocalCPA Tools | Stock `Qwen3-14B` + LocalCPA Tools | Fine-Tuned `14B v2` *(SFT+GRPO)* | Fine-Tuned `14B v3-SFT` *(12.3k rows)* |
-|---|---|---|---|---|
-| **MMLU Prof. Accounting** *(285 unseen CPA Qs)* | **`88.4%`** *(`96.9%` on finished Qs!)* | **`87.4%`** *(only `1` cutoff!)* | `75.4%` *(-12.0 pts)* | `67.0%` *(-20.4 pts)* |
-| **Hand-Written Red-Team-30** *(Core / Strict)* | **`96.7%` (`29/30`) / `80.0%` (`24/30`)** | **`90.0%` (`27/30`) / `56.7%` (`17/30`)** | `66.7%` / `23.3%` | `53.3%` / `20.0%` |
+**1. Base-Model Reasoning — MMLU Professional Accounting (`N = 285` unseen CPA Qs, zero tools):**
 
-**What this proved:**
-- **Heavy template fine-tuning eroded general CPA reasoning (`87.4% → 67.0%`) and caused the model to fabricate missing inputs just to call tools** (crashing `v3-SFT` from `18/30` naked down to `6/30` with tools).
-- Untouched **Stock `Qwen3.8-27B` + LocalCPA tools** scored **`6/6 (100%)`** on missing-info traps (refusing to guess!) and **`29/30 (96.7%)`** core-correct on adversarial CPA traps.
-- Keeping the math in **model-agnostic deterministic tools** means you never have to retrain when IRS tables update or a stronger open-weight model drops next month.
+| Base Model *(Zero Tools)* | Overall Accuracy | Finished Qs | Cutoffs *(Hit 8K)* |
+|---|---:|---:|---:|
+| **Stock `Qwen3.8-27B` (`Q6_K`)** | **`88.4%`** (`252/285`) | `96.9%` (`252/260`) | `25` |
+| **Stock `Qwen3-14B` (`Q8_0`)** | **`87.4%`** (`249/285`) | `87.7%` (`249/284`) | **`1`** |
+| Fine-Tuned `14B v2` *(SFT + GRPO)* | `75.4%` (`215/285`) | `76.0%` (`215/283`) | `2` |
+| Fine-Tuned `14B v3-SFT` *(12.3k rows)* | `67.0%` (`191/285`) | `67.5%` (`191/283`) | `2` |
+
+**2. Directional Adversarial Stress Test — Hand-Written Red-Team-30 (`N = 30`):**
+
+| Model & Mode | Core-Correct (`N=30`) | Strict Pass (`N=30`) |
+|---|---:|---:|
+| Stock `Qwen3.8-27B` (`Q6_K`) + LocalCPA Tools & Prompt | `29/30` (`96.7%`) | `24/30` (`80.0%`) |
+| Stock `Qwen3-14B` (`Q8_0`) + LocalCPA Tools & Prompt | `27/30` (`90.0%`) | `17/30` (`56.7%`) |
+| Stock `Qwen3-14B` (`Q8_0`) Naked *(no prompt/tools)* | `24/30` (`80.0%`) | `14/30` (`46.7%`) |
+| Fine-Tuned `14B v2` *(SFT + GRPO)* + Tools & Prompt | `20/30` (`66.7%`) | `7/30` (`23.3%`) |
+| Fine-Tuned `14B v3-SFT` *(12.3k rows)* + Tools & Prompt | `16/30` (`53.3%`) | `6/30` (`20.0%`) |
+
+**What this showed (and honest caveats):**
+- **Heavy template fine-tuning eroded broad CPA reasoning (`87.4% → 67.0%` on MMLU-285) and taught the model to fabricate missing inputs just to call tools** (dropping `v3-SFT` to `6/30` strict on Red-Team-30).
+- Keeping calculations in **model-agnostic deterministic tools** lets you adopt stronger stock models and update IRS/OMB tables without retraining.
+- *Methodological note:* Red-Team-30 (`N = 30`) is a directional stress test (not statistically powered for small deltas like `27/30` vs. `24/30`, `p = 0.47`). In the archived runs above, tools mode also included the LocalCPA system prompt (which previously listed missing-input examples) at `4K` tokens while naked mode used no prompt at `8K` tokens; `benchmarks/red_team_30.py` and `cpa_system_prompt.md` have now been updated to use an identical generic system prompt and `8K` budget in both `--naked` and `--with-tools` modes (see [`benchmarks/README.md`](./benchmarks/README.md)).
 
 ---
 
@@ -134,8 +148,8 @@ Before building LocalCPA, we tested whether fine-tuning a 14B accounting model b
 | `calc_asc740_tax` | **ASC 740** | Book-to-Tax reconciliation, NOL DTAs, originating & reversing temporary diffs, valuation allowance & balanced JE |
 | `calc_asc606_ssp` | **ASC 606** | Standalone Selling Price (SSP) allocation & recognized vs. contract liability (deferred revenue) JE |
 | `calc_depreciation` | **ASC 360** | GAAP Straight-Line, Double-Declining Balance (with salvage floor), SYD & Units-of-Production schedules + JE |
-| `calc_inventory` | **ASC 330** | Periodic FIFO, LIFO & Weighted-Average COGS, Ending Inventory & LCNRV write-down JE |
-| `calc_payroll_je` | **IRC §§ 3101/3111/3301** | Gross-to-Net Employee Payroll & Employer FICA/FUTA/SUTA Accrual with two balanced JEs |
+| `calc_inventory` | **ASC 330** | Periodic FIFO/WA (LCNRV) & LIFO (Lower of Cost or Market [LCM]) COGS, Ending Inventory & write-down JE |
+| `calc_payroll_je` | **IRC §§ 3101/3102(f)/3111/3301** | Gross-to-Net Employee Payroll (incl. `0.9%` Addl Medicare > `$200k` YTD) & Employer FICA/FUTA/SUTA JEs |
 
 ### GASB / Governmental Fund Accounting & Single Audit (`4` tools)
 | Tool | Standard | What It Computes |
@@ -176,10 +190,10 @@ Before building LocalCPA, we tested whether fine-tuning a 14B accounting model b
 
 ## Recommended Local Models (100% Offline)
 
-| Hardware Tier | Recommended Stock Model | Launch Script | Why It Works |
+| Hardware Tier | Recommended Stock Model | Launch Script | Observed Trade-Offs (Base Model, `8K` Cap) |
 |---|---|---|---|
-| **16–24 GB VRAM** or **Apple Silicon 16–32 GB** | `Qwen3-14B` (`Q8_0`) | [`configs/start_local_llama.sh`](./configs/start_local_llama.sh) | Fast, `87.4%` MMLU-285, `91.3%` Open CPE-390, virtually zero cutoffs (`1/285`) |
-| **32+ GB VRAM** or **Apple Silicon 64+ GB** | `Qwen3.8-27B` (`Q6_K`) | [`configs/start_local_llama.sh`](./configs/start_local_llama.sh) | **`96.9%`** finished MMLU-285, **`96.7%`** Red-Team-30 w/ tools, `6/6` missing-info restraint |
+| **16–24 GB VRAM** or **Apple Silicon 16–32 GB** | `Qwen3-14B` (`Q8_0`) | [`configs/start_local_llama.sh`](./configs/start_local_llama.sh) | Fast, `87.4%` overall MMLU-285, virtually zero cutoffs (`1/285`) |
+| **32+ GB VRAM** or **Apple Silicon 64+ GB** | `Qwen3.8-27B` (`Q6_K`) | [`configs/start_local_llama.sh`](./configs/start_local_llama.sh) | `88.4%` overall MMLU-285 (`25` cutoffs at `8K`; `96.9%` on 260 finished Qs), `29/30` archived Red-Team-30 core |
 
 > **Tip:** Always run with `--n-predict 8192`, `--reasoning-preserve`, and `q8_0` KV cache (`-ctk q8_0 -ctv q8_0`). Tight `1K–2K` output caps artificially cut off reasoning models mid-thought.
 
