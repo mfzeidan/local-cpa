@@ -78,9 +78,9 @@ def fetch_public_corpus(
     if t2_date:
         docs.extend([
             ("gasb", f"omb_2cfr200_subpart_f_audit_{t2_date}.html",
-             f"https://www.ecfr.gov/api/renderer/v1/content/enhanced/{t2_date}/title-2?chapter=II&subchapter=A&part=200&subpart=F"),
+             f"https://www.ecfr.gov/api/renderer/v1/content/enhanced/{t2_date}/title-2?part=200&subpart=F"),
             ("gasb", f"omb_2cfr200_subpart_e_cost_principles_{t2_date}.html",
-             f"https://www.ecfr.gov/api/renderer/v1/content/enhanced/{t2_date}/title-2?chapter=II&subchapter=A&part=200&subpart=E"),
+             f"https://www.ecfr.gov/api/renderer/v1/content/enhanced/{t2_date}/title-2?part=200&subpart=E"),
         ])
 
     fetched = []

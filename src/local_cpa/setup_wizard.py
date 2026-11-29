@@ -19,7 +19,8 @@ from .rag import rag_stats
 
 def _probe_http(url: str, timeout: float = 1.5) -> bool:
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as r:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(url, timeout=timeout) as r:
             return 200 <= r.status < 300
     except Exception:
         return False

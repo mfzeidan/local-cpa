@@ -1,21 +1,21 @@
 """
 LocalCPA Zero-Dependency Stdio MCP Server (JSON-RPC 2.0, MCP 2024-11-05).
-Exposes:
-  - 17 dedicated typed deterministic Python Decimal GAAP / GASB / Single Audit / Tax calculators
-  - 11 immutable NoCRUD SQLite double-entry ledger, GASB encumbrance, and workpaper export tools
-  - 2 local Hybrid BM25 + Bigram TF-IDF RRF standards RAG tools
-  - Built-in CPA system prompt via MCP prompts/list & prompts/get
-100% local, zero cloud egress, zero external dependencies.
+- 17 dedicated typed deterministic Python Decimal GAAP / GASB / Single Audit / Tax calculators
+- 11 append-only SQLite double-entry ledger, GASB encumbrance, and workpaper export tools
+- 2 local Hybrid BM25 + Bigram TF-IDF RRF standards RAG tools
+- Built-in CPA system prompt via MCP prompts/list & prompts/get
+- Strict path confinement (all db_path arguments confined inside LOCAL_CPA_HOME)
+- Hardened JSON-RPC 2.0 framing (handles malformed frames, ping, and silent notifications cleanly)
 """
 from __future__ import annotations
 
 import json
 import sys
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
-from . import __version__, get_default_ledger_path, get_default_rag_db_path
-from .calc import TOOL_DEFINITIONS as CALC_TOOLS, dispatch_calc
+from . import __version__, get_data_dir, get_default_ledger_path, get_default_rag_db_path
+from .calc import TOOL_DEFINITIONS as CALC_TOOLS, dispatch_calc, to_bool
 from .ledger import (
     budget_vs_actual,
     encumber,
@@ -35,21 +35,30 @@ from .rag import rag_stats, search_index
 
 SERVER_INFO = {"name": "local-cpa", "version": __version__}
 
+LEDGER_WRITE_TOOLS = {
+    "ledger_init",
+    "ledger_post",
+    "ledger_reverse",
+    "ledger_post_budget",
+    "ledger_encumber",
+    "ledger_liquidate_encumbrance",
+}
+
 LEDGER_AND_RAG_TOOLS: List[Dict[str, Any]] = [
     {
         "name": "ledger_init",
-        "description": "Initialize an immutable NoCRUD SQLite double-entry ledger with Commercial US GAAP ('commercial') or GASB Municipal Fund Accounting ('gasb-municipal') chart of accounts.",
+        "description": "Initialize an append-only SQLite double-entry ledger with Commercial US GAAP ('commercial') or GASB Municipal Fund Accounting ('gasb-municipal') chart of accounts.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "template": {"type": "string", "enum": ["gasb-municipal", "commercial"], "default": "gasb-municipal"},
-                "db_path": {"type": "string", "description": "Optional custom path to SQLite ledger file"},
+                "db_path": {"type": "string", "description": "Optional filename/path strictly inside LOCAL_CPA_HOME"},
             },
         },
     },
     {
         "name": "ledger_post",
-        "description": "Post an atomic, balanced, SHA-256 hash-chained journal entry to the immutable ledger. Unbalanced entries are rejected.",
+        "description": "Post an atomic, balanced, hash-chained journal entry to the append-only ledger. Unbalanced entries or invalid YYYY-MM-DD dates are rejected.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -79,7 +88,7 @@ LEDGER_AND_RAG_TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "ledger_reverse",
-        "description": "Post an immutable reversing journal entry for a prior entry_id (never updates or deletes history).",
+        "description": "Post a single-use reversing journal entry for a prior entry_id (never updates or deletes history; each entry can only be reversed once).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -93,7 +102,7 @@ LEDGER_AND_RAG_TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "ledger_trial_balance",
-        "description": "Generate a Trial Balance from the immutable ledger (optionally filtered by fund_code and as_of date).",
+        "description": "Generate a Trial Balance from the ledger (read-only; optionally filtered by fund_code and as_of YYYY-MM-DD).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -106,7 +115,7 @@ LEDGER_AND_RAG_TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "ledger_verify_chain",
-        "description": "Cryptographically verify the entire SHA-256 hash chain and double-entry balance of every entry in the ledger.",
+        "description": "Verify the hash chain and double-entry balance of every entry in an existing ledger (read-only).",
         "inputSchema": {
             "type": "object",
             "properties": {"db_path": {"type": "string"}},
@@ -114,12 +123,14 @@ LEDGER_AND_RAG_TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "ledger_gasb34_bridge",
-        "description": "Compute the GASB 34 reconciliation from Governmental Funds Net Change in Fund Balances to Government-Wide Change in Net Position directly from posted ledger entries.",
+        "description": "Compute the GASB 34 reconciliation from Governmental Funds Net Change in Fund Balances to Government-Wide Change in Net Position directly from posted ledger entries (read-only).",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "depreciation": {"type": "number", "default": 0.0},
                 "prior_unavail_inflow": {"type": "number", "default": 0.0},
+                "start_date": {"type": "string"},
+                "end_date": {"type": "string"},
                 "db_path": {"type": "string"},
             },
         },
@@ -158,7 +169,7 @@ LEDGER_AND_RAG_TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "ledger_liquidate_encumbrance",
-        "description": "Liquidate a GASB PO encumbrance at its original encumbered amount and record the actual expenditure at the invoice amount.",
+        "description": "Atomically liquidate an existing GASB PO encumbrance and record the actual expenditure. Rejects unencumbered POs or over-liquidation.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -177,18 +188,20 @@ LEDGER_AND_RAG_TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "ledger_budget_vs_actual",
-        "description": "Generate a GASB Budget-vs-Actual schedule showing Adopted Appropriations, Actual Expenditures, Outstanding Encumbrances, and Available Unencumbered Balance.",
+        "description": "Generate a GASB Budget-vs-Actual schedule (optionally bounded by start_date / end_date YYYY-MM-DD; read-only).",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "fund_code": {"type": "string", "default": "GF"},
+                "start_date": {"type": "string"},
+                "end_date": {"type": "string"},
                 "db_path": {"type": "string"},
             },
         },
     },
     {
         "name": "ledger_export",
-        "description": "Export the immutable ledger as Git-diffable Beancount plain-text ('beancount'), audit-ready General Ledger CSV ('csv'), or Markdown Trial Balance ('markdown').",
+        "description": "Export the ledger as Git-diffable Beancount ('beancount'), formula-safe CSV ('csv'), or Markdown Trial Balance ('markdown') (read-only).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -234,101 +247,143 @@ def load_system_prompt() -> str:
     return "You are LocalCPA, a rigorous local accounting assistant. Offload all calculations to deterministic tools."
 
 
-def _ledger_db(args: Dict[str, Any]) -> Path:
-    return Path(args["db_path"]).expanduser() if args.get("db_path") else get_default_ledger_path()
+def resolve_confined_db_path(raw: Optional[str], default_path: Path, allow_unconfined: bool = False) -> Path:
+    """
+    Confine any model/client-supplied db_path strictly inside LOCAL_CPA_HOME.
+    Prevents arbitrary directory/file creation or path traversal outside the LocalCPA workspace.
+    """
+    if not raw:
+        return default_path
+    root = get_data_dir().resolve()
+    cand = Path(raw).expanduser()
+    if not cand.is_absolute():
+        cand = (root / cand).resolve()
+    else:
+        cand = cand.resolve()
+    if not allow_unconfined:
+        try:
+            cand.relative_to(root)
+        except ValueError as exc:
+            raise ValueError(
+                f"Access denied: db_path '{raw}' must stay inside LOCAL_CPA_HOME ({root})."
+            ) from exc
+    return cand
 
 
-def _rag_db(args: Dict[str, Any]) -> Path:
-    return Path(args["db_path"]).expanduser() if args.get("db_path") else get_default_rag_db_path()
+def handle_tool_call(
+    name: str,
+    args: Dict[str, Any],
+    *,
+    allow_ledger_writes: bool = True,
+    allow_unconfined_paths: bool = False,
+    default_ledger_path: Optional[Path] = None,
+    default_rag_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    if not isinstance(args, dict):
+        return {"error": "Tool arguments must be a JSON object."}
 
-
-def handle_tool_call(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
     if name in _CALC_NAMES or name == "acct_calc":
         return dispatch_calc(name, args)
 
-    if name == "ledger_init":
-        return init_ledger(_ledger_db(args), template=args.get("template", "gasb-municipal"))
-    if name == "ledger_post":
-        return post_entry(
-            _ledger_db(args),
-            args["entry_date"],
-            args["fund_code"],
-            args["description"],
-            args["lines"],
-            reference=args.get("reference", ""),
-        )
-    if name == "ledger_reverse":
-        return reverse_entry(_ledger_db(args), int(args["entry_id"]), args["reversal_date"], args.get("reason", "Correction"))
-    if name == "ledger_trial_balance":
-        return trial_balance(
-            _ledger_db(args),
-            fund_code=args.get("fund_code"),
-            as_of=args.get("as_of"),
-            include_budgetary=bool(args.get("include_budgetary", False)),
-        )
-    if name == "ledger_verify_chain":
-        return verify_chain(_ledger_db(args))
-    if name == "ledger_gasb34_bridge":
-        return gasb34_bridge_from_ledger(
-            _ledger_db(args),
-            depreciation=float(args.get("depreciation", 0.0)),
-            prior_unavail_inflow=float(args.get("prior_unavail_inflow", 0.0)),
-        )
-    if name == "ledger_post_budget":
-        return post_budget(
-            _ledger_db(args),
-            args["entry_date"],
-            args.get("fund_code", "GF"),
-            args["estimated_revenues"],
-            args["appropriations"],
-            reference=args.get("reference", "ADOPTED-BUDGET"),
-        )
-    if name == "ledger_encumber":
-        return encumber(
-            _ledger_db(args),
-            args["entry_date"],
-            args.get("fund_code", "GF"),
-            args["amount"],
-            args["po_number"],
-            args["description"],
-        )
-    if name == "ledger_liquidate_encumbrance":
-        return liquidate_encumbrance(
-            _ledger_db(args),
-            args["entry_date"],
-            args.get("fund_code", "GF"),
-            args["encumbered_amount"],
-            args["actual_amount"],
-            args["expenditure_account"],
-            args["po_number"],
-            args["description"],
-            payable_or_cash_account=args.get("payable_or_cash_account", "2010"),
-        )
-    if name == "ledger_budget_vs_actual":
-        return budget_vs_actual(_ledger_db(args), fund_code=args.get("fund_code", "GF"))
-    if name == "ledger_export":
-        fmt = str(args.get("format", "beancount")).lower()
-        db = _ledger_db(args)
-        fc = args.get("fund_code")
-        if fmt == "beancount":
-            return {"format": "beancount", "content": export_beancount(db, fund_code=fc)}
-        if fmt == "csv":
-            return {"format": "csv", "content": export_csv(db, fund_code=fc)}
-        if fmt == "markdown":
-            return {"format": "markdown", "content": export_trial_balance_md(db, fund_code=fc, as_of=args.get("as_of"))}
-        return {"error": f"Unsupported export format: {fmt}"}
+    if not allow_ledger_writes and name in LEDGER_WRITE_TOOLS:
+        return {"error": f"Tool '{name}' is blocked in read-only chat mode. Enable ledger writes explicitly to post."}
 
-    if name == "rag_search":
-        hits = search_index(
-            query=args["query"],
-            db_path=_rag_db(args),
-            top_k=int(args.get("top_k", 6)),
-            domain=args.get("domain", "all"),
-            hybrid=True,
-        )
-        return {"hits": hits, "count": len(hits)}
-    if name == "rag_stats":
-        return rag_stats(_rag_db(args))
+    base_ledger = default_ledger_path or get_default_ledger_path()
+    base_rag = default_rag_path or get_default_rag_db_path()
+
+    if name.startswith("ledger_"):
+        db = resolve_confined_db_path(args.get("db_path"), base_ledger, allow_unconfined=allow_unconfined_paths)
+        if name == "ledger_init":
+            return init_ledger(db, template=args.get("template", "gasb-municipal"))
+        if name == "ledger_post":
+            return post_entry(
+                db,
+                args["entry_date"],
+                args["fund_code"],
+                args["description"],
+                args["lines"],
+                reference=args.get("reference", ""),
+            )
+        if name == "ledger_reverse":
+            return reverse_entry(db, int(args["entry_id"]), args["reversal_date"], args.get("reason", "Correction"))
+        if name == "ledger_trial_balance":
+            return trial_balance(
+                db,
+                fund_code=args.get("fund_code"),
+                as_of=args.get("as_of"),
+                include_budgetary=to_bool(args.get("include_budgetary", False)),
+            )
+        if name == "ledger_verify_chain":
+            return verify_chain(db)
+        if name == "ledger_gasb34_bridge":
+            return gasb34_bridge_from_ledger(
+                db,
+                depreciation=float(args.get("depreciation", 0.0)),
+                prior_unavail_inflow=float(args.get("prior_unavail_inflow", 0.0)),
+                start_date=args.get("start_date"),
+                end_date=args.get("end_date"),
+            )
+        if name == "ledger_post_budget":
+            return post_budget(
+                db,
+                args["entry_date"],
+                args.get("fund_code", "GF"),
+                args["estimated_revenues"],
+                args["appropriations"],
+                reference=args.get("reference", "ADOPTED-BUDGET"),
+            )
+        if name == "ledger_encumber":
+            return encumber(
+                db,
+                args["entry_date"],
+                args.get("fund_code", "GF"),
+                args["amount"],
+                args["po_number"],
+                args["description"],
+            )
+        if name == "ledger_liquidate_encumbrance":
+            return liquidate_encumbrance(
+                db,
+                args["entry_date"],
+                args.get("fund_code", "GF"),
+                args["encumbered_amount"],
+                args["actual_amount"],
+                args["expenditure_account"],
+                args["po_number"],
+                args["description"],
+                payable_or_cash_account=args.get("payable_or_cash_account", "2010"),
+            )
+        if name == "ledger_budget_vs_actual":
+            return budget_vs_actual(
+                db,
+                fund_code=args.get("fund_code", "GF"),
+                start_date=args.get("start_date"),
+                end_date=args.get("end_date"),
+            )
+        if name == "ledger_export":
+            fmt = str(args.get("format", "beancount")).lower()
+            fc = args.get("fund_code")
+            if fmt == "beancount":
+                return {"format": "beancount", "content": export_beancount(db, fund_code=fc)}
+            if fmt == "csv":
+                return {"format": "csv", "content": export_csv(db, fund_code=fc)}
+            if fmt == "markdown":
+                return {"format": "markdown", "content": export_trial_balance_md(db, fund_code=fc, as_of=args.get("as_of"))}
+            return {"error": f"Unsupported export format: {fmt}"}
+
+    if name.startswith("rag_"):
+        rdb = resolve_confined_db_path(args.get("db_path"), base_rag, allow_unconfined=allow_unconfined_paths)
+        if name == "rag_search":
+            hits = search_index(
+                query=args["query"],
+                db_path=rdb,
+                top_k=int(args.get("top_k", 6)),
+                domain=args.get("domain", "all"),
+                hybrid=True,
+            )
+            return {"hits": hits, "count": len(hits)}
+        if name == "rag_stats":
+            return rag_stats(rdb)
 
     return {"error": f"Unknown tool: {name}"}
 
@@ -336,6 +391,94 @@ def handle_tool_call(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
 def _send(msg: Dict[str, Any]) -> None:
     sys.stdout.write(json.dumps(msg) + "\n")
     sys.stdout.flush()
+
+
+def handle_jsonrpc_message(req: Any) -> Optional[Dict[str, Any]]:
+    """Process one parsed JSON-RPC 2.0 frame. Returns response dict, or None for notifications."""
+    if not isinstance(req, dict):
+        return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request: expected JSON object"}}
+
+    has_id = "id" in req and req["id"] is not None
+    req_id = req.get("id")
+    method = req.get("method")
+    if not isinstance(method, str) or not method:
+        if has_id:
+            return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32600, "message": "Invalid Request: missing method"}}
+        return None
+
+    # JSON-RPC 2.0 notifications (no id, or notifications/*) MUST NOT receive a response
+    if not has_id or method.startswith("notifications/"):
+        return None
+
+    params = req.get("params")
+    if params is None:
+        params = {}
+    elif not isinstance(params, dict):
+        return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": "Invalid params: expected JSON object"}}
+
+    if method == "initialize":
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {"tools": {}, "prompts": {}},
+                "serverInfo": SERVER_INFO,
+            },
+        }
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {}}
+    if method == "tools/list":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": MCP_TOOLS}}
+    if method == "prompts/list":
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "prompts": [
+                    {
+                        "name": "cpa_workbench_prompt",
+                        "description": "Battle-tested LocalCPA system prompt enforcing zero mental math, mandatory JE tie-outs, authoritative citations, and strict missing-data abstention.",
+                    }
+                ]
+            },
+        }
+    if method == "prompts/get":
+        if params.get("name") == "cpa_workbench_prompt":
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "description": "LocalCPA system prompt",
+                    "messages": [{"role": "user", "content": {"type": "text", "text": load_system_prompt()}}],
+                },
+            }
+        return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": "Unknown prompt"}}
+    if method == "tools/call":
+        tname = params.get("name", "")
+        targs = params.get("arguments") or {}
+        try:
+            res = handle_tool_call(tname, targs)
+            is_err = isinstance(res, dict) and "error" in res
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "content": [{"type": "text", "text": json.dumps(res, indent=2)}],
+                    "isError": is_err,
+                },
+            }
+        except Exception as exc:
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "content": [{"type": "text", "text": json.dumps({"error": str(exc)})}],
+                    "isError": True,
+                },
+            }
+
+    return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Method not found: {method}"}}
 
 
 def main() -> None:
@@ -346,80 +489,11 @@ def main() -> None:
         try:
             req = json.loads(line)
         except json.JSONDecodeError:
+            _send({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}})
             continue
-        req_id = req.get("id")
-        method = req.get("method", "")
-        params = req.get("params") or {}
-
-        if method == "initialize":
-            _send({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": {
-                    "protocolVersion": "2024-11-05",
-                    "capabilities": {"tools": {}, "prompts": {}},
-                    "serverInfo": SERVER_INFO,
-                },
-            })
-        elif method == "notifications/initialized":
-            continue
-        elif method == "tools/list":
-            _send({"jsonrpc": "2.0", "id": req_id, "result": {"tools": MCP_TOOLS}})
-        elif method == "prompts/list":
-            _send({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": {
-                    "prompts": [
-                        {
-                            "name": "cpa_workbench_prompt",
-                            "description": "Battle-tested LocalCPA system prompt enforcing zero mental math, mandatory JE tie-outs, authoritative citations, and strict missing-data abstention.",
-                        }
-                    ]
-                },
-            })
-        elif method == "prompts/get":
-            if params.get("name") == "cpa_workbench_prompt":
-                _send({
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "description": "LocalCPA system prompt",
-                        "messages": [
-                            {
-                                "role": "user",
-                                "content": {"type": "text", "text": load_system_prompt()},
-                            }
-                        ],
-                    },
-                })
-            else:
-                _send({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": "Unknown prompt"}})
-        elif method == "tools/call":
-            tname = params.get("name", "")
-            targs = params.get("arguments") or {}
-            try:
-                res = handle_tool_call(tname, targs)
-                is_err = isinstance(res, dict) and "error" in res
-                _send({
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "content": [{"type": "text", "text": json.dumps(res, indent=2)}],
-                        "isError": is_err,
-                    },
-                })
-            except Exception as exc:
-                _send({
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "content": [{"type": "text", "text": json.dumps({"error": str(exc)})}],
-                        "isError": True,
-                    },
-                })
-        elif req_id is not None:
-            _send({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Method not found: {method}"}})
+        resp = handle_jsonrpc_message(req)
+        if resp is not None:
+            _send(resp)
 
 
 if __name__ == "__main__":

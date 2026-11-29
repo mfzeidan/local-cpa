@@ -64,17 +64,17 @@ Opens **`http://127.0.0.1:8742`** locally with **zero external CDN calls** (work
 - **Standards Search tab:** Local Hybrid BM25 + TF-IDF search over public-domain OMB `2 CFR Part 200`, SEC SABs, and IRS Publications.
 - **Private Local AI Chat tab:** Auto-detects `llama.cpp`, `Ollama`, or `LM Studio` strictly on `127.0.0.1` and runs automatic multi-turn deterministic tool calls with full JSON proof traces.
 
-### Option 2 — 1-Command MCP Setup *(Claude Desktop, Cursor, `omp`, `OpenCode`)*
+### Option 2 — 1-Command MCP Setup *(Claude Desktop, Cursor, `omp`, or Any MCP Client)*
 
 ```bash
 # Auto-detects path, backs up your existing config (.bak), and wires all 30 MCP tools:
-local-cpa setup --client claude   # or: cursor | omp | print
+local-cpa setup --client claude   # supported: claude | cursor | omp | print
 
 # Verify installation, hash chain, RAG index, and running local LLM servers:
 local-cpa doctor
 ```
 
-LocalCPA also exposes its battle-tested CPA system prompt (`cpa_workbench_prompt`) directly via MCP `prompts/get` — enforcing zero mental math, mandatory `check_je` tie-outs, authoritative citations, and strict missing-data abstention.
+LocalCPA also exposes its battle-tested CPA system prompt (`cpa_workbench_prompt`) directly via MCP `prompts/get` — enforcing zero mental math, mandatory `check_je` tie-outs, authoritative citations, and strict missing-data abstention. *(Use `--client print` for any other MCP-compatible client.)*
 
 ### Option 3 — Scriptable CLI *(Month-End Pipelines & Audit Automation)*
 
@@ -103,9 +103,9 @@ local-cpa rag search "2 CFR 200.501 Single Audit threshold"
 
 ---
 
-## Why Local Tools Beat Fine-Tuning (Fair `8K` Benchmarks)
+## Why Local Tools Beat Fine-Tuning *(Companion Research Evaluation)*
 
-Before building LocalCPA, we ran a controlled **Fair `8K` No-Cutoff Truth Showdown** comparing untouched stock open-weight models (`Qwen3-14B`, `Qwen3.8-27B`) against our own domain fine-tunes (`v2`, `v3-SFT`) under an unrestricted 8,192-token thinking budget with strict side-checked journal entry verifiers:
+> **Note on Reproducibility:** The table below summarizes our companion internal Fair `8K` evaluation run comparing untouched open-weight models against our own fine-tunes on an RTX PRO 4500 Blackwell GPU. Standalone reproducible benchmark scripts (`benchmarks/`) and external public benchmark runs (`TaxCalcBench`, `FinancialAuditBench`, `GASB-Bench`) are scheduled for **v0.2.0–v0.3.0** (not yet bundled in this repo).
 
 | Benchmark | Stock `Qwen3.8-27B` + LocalCPA Tools | Stock `Qwen3-14B` + LocalCPA Tools | Fine-Tuned `14B v2` *(SFT+GRPO)* | Fine-Tuned `14B v3-SFT` *(12.3k rows)* |
 |---|---|---|---|---|
@@ -145,7 +145,7 @@ Before building LocalCPA, we ran a controlled **Fair `8K` No-Cutoff Truth Showdo
 ### Federal Tax, Audit Tie-Outs & Expression Evaluator (`5` tools)
 | Tool | Standard | What It Computes |
 |---|---|---|
-| `calc_tax1040` | **IRC § 1 / Form 1040** | 2025 & 2026 brackets, standard vs. itemized deductions & OBBBA SALT cap/phaseout |
+| `calc_tax1040` | **IRC § 1 / Form 1040** | 2025 & 2026 **ordinary-income bracket tax**, standard vs. itemized deduction & OBBBA SALT cap *(excludes LTCG/AMT/NIIT/SE tax/credits/state tax)* |
 | `calc_macrs` | **IRS Pub. 946 / IRC § 168** | Exact Table A-1..A-5 Half-Year (`3..20 yr`) & Mid-Quarter (`5/7 yr`, Q1–Q4) depreciation |
 | `calc_bank_recon` | **AU-C 500** | Bank-to-book cash reconciliation tie-out & balanced book adjusting JE |
 | `check_je` | **Double-Entry Guard** | Exact `Dr == Cr` validation plus contra-asset & expense normal-balance anomaly warnings |
@@ -174,18 +174,19 @@ Before building LocalCPA, we ran a controlled **Fair `8K` No-Cutoff Truth Showdo
 
 ## Privacy & Security Architecture
 
-- **Zero Cloud Egress:** Every calculator, SQLite ledger operation, RAG search, and browser tab executes 100% locally.
-- **Strict Loopback LLM Guard:** `local-cpa web`'s `/api/chat` proxy strictly rejects any non-loopback endpoint (`127.0.0.1` / `localhost` / `::1` only), preventing accidental data leakage to external APIs.
-- **NoCRUD Audit Immutability:** SQLite `BEFORE UPDATE` and `BEFORE DELETE` triggers make `journal_entries` and `journal_lines` strictly append-only; corrections require reversing entries and every entry is chained via SHA-256.
-- **Clean Public-Domain Corpus (`17 U.S.C. § 105`):** `local-cpa rag fetch-public` fetches *only* official US Government publications (live dated eCFR `2 CFR Part 200`, SEC SABs, IRS Publications). Zero copyrighted third-party standards or exam banks.
+- **Zero Cloud Egress & Strict Web UI Hardening:** Every calculator, SQLite ledger operation, RAG search, and browser tab executes locally. `local-cpa web` binds strictly to `127.0.0.1` (refusing non-loopback hosts without `--allow-remote-unsafe`), requires a per-session random `X-LocalCPA-Token`, validates `Host` and `Origin` headers (blocking CSRF and DNS rebinding), requires `Content-Type: application/json`, and keeps AI chat **read-only by default** (ledger writes require explicit opt-in).
+- **Proxy-Free, Redirect-Blocked Loopback LLM Guard:** `local-cpa web`'s `/api/chat` client verifies DNS resolution stays strictly on loopback IPs (`127.0.0.1` / `::1`), bypasses `http_proxy` / `https_proxy` environment variables (`ProxyHandler({})`), and blocks all HTTP redirects.
+- **Confined MCP Paths & Read-Only Queries:** MCP `db_path` arguments are confined strictly inside `LOCAL_CPA_HOME` (`~/.local-cpa`), and read-only ledger tools open SQLite in `mode=ro` so unrelated databases are never altered.
+- **Tamper-Evident Append-Only Ledger:** SQLite `BEFORE UPDATE` / `BEFORE DELETE` triggers with `PRAGMA recursive_triggers = ON` (blocking both plain updates/deletes and `INSERT OR REPLACE`), `BEGIN IMMEDIATE` + `UNIQUE(prev_hash)` concurrency safety, and SHA-256 hash chaining (or keyed **HMAC-SHA256** when `LOCAL_CPA_HMAC_KEY` is set) cover every entry and line. Note that an unkeyed local SQLite file can always be rewritten by someone with direct filesystem access — use `LOCAL_CPA_HMAC_KEY` and Git-committed Beancount exports for external tamper detection.
+- **Clean Public-Domain Corpus (`17 U.S.C. § 105`):** `local-cpa rag fetch-public` fetches *only* official US Government publications (live dated eCFR `2 CFR Part 200` Subparts E & F, SEC SABs, IRS Publications). Zero copyrighted third-party standards or exam banks.
 
 ---
 
 ## Roadmap
 
-- [x] **v0.1.0:** 17 exact-`Decimal` US GAAP / GASB / Single Audit / Tax calculators, immutable NoCRUD SQLite ledger with GASB encumbrances & Beancount/CSV/Markdown exports, Hybrid RAG, 30-tool MCP server, `local-cpa setup` / `doctor`, and zero-dependency offline browser UI (`local-cpa web`).
-- [ ] **v0.2.0 — Local PDF-to-Workpaper Intake:** `pdfplumber` + IBM `Docling` bank statement & invoice parser with zero-trust math tie-outs (`opening + deposits - withdrawals == closing`), clickable PDF bounding-box citations, and a confidence-gated human-review exception queue.
-- [ ] **v0.3.0 — Open GASB & Audit Benchmark:** The first public-domain governmental fund-accounting & Single Audit LLM benchmark built on official open municipal ledgers (`MA CTHRU`, `DataSF`, `Checkbook L.A.`, `GSA FAC`) + evaluations on `TaxCalcBench` and `FinancialAuditBench`.
+- [x] **v0.1.0:** 17 exact-`Decimal` US GAAP / GASB / Single Audit / Tax calculators (strict decimal-or-percent rate parsing), tamper-evident append-only SQLite ledger with GASB encumbrances & formula-safe CSV/Beancount/Markdown exports, Hybrid RAG, 30-tool hardened MCP server, `local-cpa setup` / `doctor`, and security-hardened offline browser UI (`local-cpa web`).
+- [ ] **v0.2.0 — Reproducible Benchmarks, Full 1040 Engine & Local PDF Intake:** Add reproducible `benchmarks/` scripts, expand `calc_tax1040` with Schedule SE / LTCG / NIIT / credits for `TaxCalcBench`, and add local `pdfplumber` + IBM `Docling` bank-statement & invoice parsing with zero-trust tie-outs and human-review exception queues.
+- [ ] **v0.3.0 — Open GASB & Audit Benchmark (`GASB-Bench`):** Publish the first public-domain governmental fund-accounting & Single Audit LLM benchmark built on official open municipal ledgers (`MA CTHRU`, `DataSF`, `Checkbook L.A.`, `GSA FAC`) alongside `FinancialAuditBench`.
 
 ---
 
@@ -195,6 +196,10 @@ Have a feature request, accounting edge case, or new calculator idea? Open a **G
 
 ---
 
-## Professional & Legal Disclaimer
+## Professional, Tax & Legal Disclaimer
 
-**LocalCPA is open-source software built *for* CPAs, auditors, governmental finance officers, and accounting teams — it is NOT a licensed CPA firm and does NOT provide accounting, tax, audit, attestation, or legal advice.** All schedules, reconciliations, and draft journal entries must be independently reviewed and approved by a qualified professional. Licensed under the [Apache License 2.0](./LICENSE).
+**LocalCPA is open-source software built *for* CPAs, auditors, governmental finance officers, and accounting teams — it is NOT a licensed CPA firm and does NOT provide accounting, tax, audit, attestation, or legal advice.**
+
+- **Tax Calculator Scope (`calc_tax1040`):** Uses hardcoded **2025 & 2026** IRS statutory ordinary-income brackets, standard deductions, and OBBBA SALT cap rules. It computes **federal ordinary-income bracket tax only** and explicitly omits preferential capital-gain/qualified-dividend rates, AMT, Net Investment Income Tax (3.8%), Additional Medicare Tax (0.9%), Schedule SE self-employment tax, refundable/nonrefundable tax credits, and state/local taxes.
+- **Rate Conventions:** All calculators require unambiguous decimal fractions in `[0, 1]` (e.g., `0.01` for 1%, `0.06` for 6%) or explicit percent strings (e.g., `"1%"`, `"6%"`).
+- All schedules, reconciliations, tax estimates, and draft journal entries must be independently reviewed and approved by a qualified professional before reliance or filing. Licensed under the [Apache License 2.0](./LICENSE).

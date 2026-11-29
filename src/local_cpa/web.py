@@ -1,22 +1,32 @@
 """
 LocalCPA Zero-Dependency Local Browser Workbench (`local-cpa web`).
 - Pure Python stdlib (`http.server` + `urllib`) — zero npm, zero CDN, works 100% air-gapped/offline
-- Strictly binds to 127.0.0.1 (IRC § 7216 privacy by default)
-- 4 tabs: Deterministic Calculators (17), Immutable Ledger + GASB Budgets & Exports, Hybrid Standards RAG, Private Local LLM Chat with automatic tool-calling
+- Strictly binds to 127.0.0.1 unless --allow-remote-unsafe is explicitly passed
+- Security hardened:
+  * Per-session random token required (`X-LocalCPA-Token`) on all `/api/*` endpoints (blocks CSRF & unauthorized local calls)
+  * Strict `Host` header allowlist (blocks DNS rebinding)
+  * Strict `Origin` header check + `Content-Type: application/json` enforcement on all POSTs
+  * Proxy-bypassing (`ProxyHandler({})`), redirect-blocking, IP-verified loopback opener for `/api/chat`
+  * Chat tool-calling defaults to read-only (`allow_ledger_writes=False`) unless explicitly opted in
 """
 from __future__ import annotations
 
+import hmac
+import ipaddress
 import json
+import secrets
+import socket
+import sys
 import urllib.parse
 import urllib.request
 import webbrowser
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
 from . import __version__, get_default_ledger_path, get_default_rag_db_path
-from .calc import TOOL_DEFINITIONS as CALC_TOOLS, dispatch_calc
+from .calc import TOOL_DEFINITIONS as CALC_TOOLS, dispatch_calc, to_bool
 from .ledger import (
     budget_vs_actual,
     encumber,
@@ -30,7 +40,7 @@ from .ledger import (
     trial_balance,
     verify_chain,
 )
-from .mcp_server import MCP_TOOLS, handle_tool_call, load_system_prompt
+from .mcp_server import LEDGER_WRITE_TOOLS, MCP_TOOLS, handle_tool_call, load_system_prompt
 from .rag import rag_stats, search_index
 from .setup_wizard import detect_local_llm_endpoints
 
@@ -61,8 +71,8 @@ CALC_EXAMPLES: Dict[str, Dict[str, Any]] = {
     "calc_asc606_ssp": {
         "transaction_price": 90000,
         "obligations": [
-            {"name": "Software License", "ssp": 60000, "pct_complete": 100},
-            {"name": "12-Month Support", "ssp": 40000, "pct_complete": 25},
+            {"name": "Software License", "ssp": 60000, "pct_complete": 1.0},
+            {"name": "12-Month Support", "ssp": 40000, "pct_complete": 0.25},
         ],
     },
     "calc_tax1040": {"agi": 240000, "year": 2026, "status": "mfj", "itemized_other": 18000, "salt_paid": 32000},
@@ -79,19 +89,48 @@ CALC_EXAMPLES: Dict[str, Dict[str, Any]] = {
             {"side": "CR", "account": "Lease Liability", "amount": 250000},
         ]
     },
-    "calc_expr": {"expr": "pv_annuity(50,000, 0.06, 5)"},
+    "calc_expr": {"expr": "pv_annuity($50,000, 0.06, 5)"},
 }
 
 
-def _is_loopback_url(url: str) -> bool:
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        raise ValueError(f"Privacy guard blocked HTTP {code} redirect to '{newurl}'.")
+
+
+def _build_strict_loopback_opener() -> urllib.request.OpenerDirector:
+    """Return an opener that ignores http_proxy/https_proxy/ALL_PROXY and blocks all redirects."""
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
+
+
+def is_loopback_host(host: str) -> bool:
+    h = (host or "").strip().lower().strip("[]")
+    if h == "localhost":
+        return True
     try:
-        parsed = urllib.parse.urlparse(url)
-        return parsed.scheme in ("http", "https") and parsed.hostname in ("127.0.0.1", "localhost", "::1")
-    except Exception:
+        return ipaddress.ip_address(h).is_loopback
+    except ValueError:
         return False
 
 
-def _openai_tool_schemas() -> List[Dict[str, Any]]:
+def assert_strict_loopback_url(url: str) -> None:
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError("Privacy guard: invalid local LLM URL.")
+    if not is_loopback_host(parsed.hostname):
+        raise ValueError("Privacy guard: LocalCPA chat only connects to loopback hosts (127.0.0.1 / localhost / ::1).")
+    # Verify DNS resolution stays strictly on loopback addresses
+    try:
+        infos = socket.getaddrinfo(parsed.hostname, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise ValueError(f"Could not resolve local host '{parsed.hostname}': {exc}") from exc
+    for info in infos:
+        addr = info[4][0]
+        if not ipaddress.ip_address(addr).is_loopback:
+            raise ValueError(f"Privacy guard: host '{parsed.hostname}' resolved to non-loopback IP '{addr}'.")
+
+
+def _openai_tool_schemas(allow_ledger_writes: bool) -> List[Dict[str, Any]]:
     return [
         {
             "type": "function",
@@ -102,6 +141,7 @@ def _openai_tool_schemas() -> List[Dict[str, Any]]:
             },
         }
         for t in MCP_TOOLS
+        if allow_ledger_writes or t["name"] not in LEDGER_WRITE_TOOLS
     ]
 
 
@@ -112,11 +152,11 @@ def run_local_llm_chat(
     history: Optional[List[Dict[str, Any]]] = None,
     ledger_path: Optional[Path] = None,
     rag_path: Optional[Path] = None,
+    allow_ledger_writes: bool = False,
     max_turns: int = 4,
 ) -> Dict[str, Any]:
-    """Run a strictly-loopback multi-turn tool-calling chat against local llama.cpp / Ollama / LM Studio."""
-    if not _is_loopback_url(base_url):
-        raise ValueError("Privacy guard: LocalCPA chat only connects to loopback URLs (127.0.0.1 / localhost).")
+    """Run a proxy-free, redirect-blocked, loopback-only multi-turn tool-calling chat."""
+    assert_strict_loopback_url(base_url)
 
     endpoint = base_url.rstrip("/") + "/chat/completions"
     messages: List[Dict[str, Any]] = [{"role": "system", "content": load_system_prompt()}]
@@ -125,7 +165,8 @@ def run_local_llm_chat(
             messages.append({"role": h["role"], "content": h["content"]})
     messages.append({"role": "user", "content": user_message})
 
-    tools = _openai_tool_schemas()
+    tools = _openai_tool_schemas(allow_ledger_writes=allow_ledger_writes)
+    opener = _build_strict_loopback_opener()
     tool_trace: List[Dict[str, Any]] = []
 
     for _ in range(max_turns):
@@ -141,7 +182,7 @@ def run_local_llm_chat(
             data=json.dumps(payload).encode("utf-8"),
             headers={"Content-Type": "application/json"},
         )
-        with urllib.request.urlopen(req, timeout=180) as r:
+        with opener.open(req, timeout=180) as r:
             resp = json.loads(r.read().decode("utf-8"))
 
         msg = resp["choices"][0]["message"]
@@ -149,7 +190,6 @@ def run_local_llm_chat(
         if not tcalls:
             return {"reply": msg.get("content") or "", "tool_trace": tool_trace}
 
-        # Strip reasoning_content on assistant tool-call turns (prevents llama.cpp Jinja duplication)
         messages.append({"role": "assistant", "content": msg.get("content") or "", "tool_calls": tcalls})
         for tc in tcalls:
             fn = tc["function"]["name"]
@@ -158,18 +198,23 @@ def run_local_llm_chat(
                 parsed_args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
             except json.JSONDecodeError:
                 parsed_args = {}
-            if fn.startswith("ledger_") and ledger_path and "db_path" not in parsed_args:
-                parsed_args["db_path"] = str(ledger_path)
-            if fn.startswith("rag_") and rag_path and "db_path" not in parsed_args:
-                parsed_args["db_path"] = str(rag_path)
-            result = handle_tool_call(fn, parsed_args)
+            # Strip model-supplied db_path in web chat so chat strictly uses the server's configured workspace DBs
+            if isinstance(parsed_args, dict):
+                parsed_args.pop("db_path", None)
+            result = handle_tool_call(
+                fn,
+                parsed_args,
+                allow_ledger_writes=allow_ledger_writes,
+                default_ledger_path=ledger_path,
+                default_rag_path=rag_path,
+            )
             tool_trace.append({"tool": fn, "args": parsed_args, "result": result})
             messages.append({"role": "tool", "tool_call_id": tc.get("id", fn), "content": json.dumps(result)})
 
     return {"reply": "Reached maximum tool-call turns; inspect tool_trace above.", "tool_trace": tool_trace}
 
 
-HTML_PAGE = """<!DOCTYPE html>
+HTML_PAGE_TEMPLATE = """<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
@@ -179,8 +224,7 @@ HTML_PAGE = """<!DOCTYPE html>
   :root {
     --bg: #f6f7f9; --card: #ffffff; --ink: #111827; --muted: #4b5563;
     --line: #e5e7eb; --accent: #0f4c81; --accent2: #0b3a63;
-    --ok: #065f46; --ok-bg: #ecfdf5; --warn: #92400e; --warn-bg: #fffbeb;
-    --err: #991b1b; --err-bg: #fef2f2;
+    --ok: #065f46; --ok-bg: #ecfdf5; --err: #991b1b; --err-bg: #fef2f2;
     --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
     --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   }
@@ -246,18 +290,17 @@ HTML_PAGE = """<!DOCTYPE html>
 
 <nav>
   <button class="active" data-tab="calc">1. Calculators (17)</button>
-  <button data-tab="ledger">2. Immutable Ledger &amp; GASB</button>
+  <button data-tab="ledger">2. Append-Only Ledger &amp; GASB</button>
   <button data-tab="rag">3. Standards Search</button>
   <button data-tab="chat">4. Private Local AI Chat</button>
 </nav>
 
 <main>
-  <!-- TAB 1: CALCULATORS -->
   <section id="tab-calc" class="panel active">
     <div class="grid">
       <div class="card">
         <h2>Deterministic Python Decimal Calculator</h2>
-        <p class="hint">Exact 28-digit Decimal math with balanced journal entries. Select any standard below and edit inputs.</p>
+        <p class="hint">Exact 28-digit Decimal math with balanced journal entries. Pass rates as decimals (e.g. <code>0.06</code>) or explicit percent strings (e.g. <code>"6%"</code>).</p>
         <label for="calc-op">Calculator</label>
         <select id="calc-op"></select>
         <div id="calc-desc" class="hint"></div>
@@ -273,12 +316,11 @@ HTML_PAGE = """<!DOCTYPE html>
     </div>
   </section>
 
-  <!-- TAB 2: LEDGER -->
   <section id="tab-ledger" class="panel">
     <div class="grid">
       <div class="card">
-        <h2>Immutable NoCRUD SQLite Ledger</h2>
-        <p class="hint">Integer-cent arithmetic, SQLite triggers forbidding UPDATE/DELETE, SHA-256 hash chain, and GASB budgetary encumbrances.</p>
+        <h2>Append-Only SQLite Ledger</h2>
+        <p class="hint">Integer-cent arithmetic, NoCRUD SQLite triggers (with recursive_triggers=ON), hash chain, and GASB encumbrances.</p>
         <div>
           <button class="sec" onclick="ledgerInit('gasb-municipal')">Init GASB Municipal</button>
           <button class="sec" onclick="ledgerInit('commercial')">Init Commercial GAAP</button>
@@ -296,7 +338,7 @@ HTML_PAGE = """<!DOCTYPE html>
     {"account_code": "4010", "side": "CR", "amount": 250000}
   ]
 }</textarea>
-        <button class="primary" id="ledger-post-btn">Post Immutable Entry</button>
+        <button class="primary" id="ledger-post-btn">Post Entry</button>
       </div>
       <div class="card">
         <h2>Trial Balance &amp; Workpaper Exports</h2>
@@ -311,13 +353,12 @@ HTML_PAGE = """<!DOCTYPE html>
     </div>
   </section>
 
-  <!-- TAB 3: RAG -->
   <section id="tab-rag" class="panel">
     <div class="card">
       <h2>Local Hybrid Standards Search (BM25 + Bigram TF-IDF RRF)</h2>
       <div id="rag-stats" class="hint">Loading index status...</div>
       <div style="display:flex;gap:8px;flex-wrap:wrap;">
-        <input id="rag-q" style="flex:1;min-width:240px;" placeholder="e.g. 2 CFR 200.501 Single Audit threshold, GASB 96 training costs, IRC 168 MACRS..." />
+        <input id="rag-q" style="flex:1;min-width:240px;" placeholder="e.g. 2 CFR 200.501 Single Audit threshold, GASB 96 training costs..." />
         <select id="rag-dom" style="width:150px;">
           <option value="all">All Domains</option>
           <option value="fasb">FASB / SEC</option>
@@ -331,11 +372,10 @@ HTML_PAGE = """<!DOCTYPE html>
     </div>
   </section>
 
-  <!-- TAB 4: LOCAL AI CHAT -->
   <section id="tab-chat" class="panel">
     <div class="card">
-      <h2>Private Local LLM Chat (Loopback Only · Automatic Deterministic Tool-Calling)</h2>
-      <p class="hint">Connects strictly to <code>127.0.0.1</code> (<code>llama.cpp</code>, <code>Ollama</code>, or <code>LM Studio</code>). Recommended: Stock <code>Qwen3-14B Q8_0</code> or <code>Qwen3.8-27B Q6_K</code>.</p>
+      <h2>Private Local LLM Chat (Loopback Only · Read-Only by Default)</h2>
+      <p class="hint">Strictly connects to <code>127.0.0.1</code> / <code>localhost</code> (ignores HTTP proxies and blocks redirects). Ledger writes are disabled in chat unless explicitly enabled below.</p>
       <div class="grid" style="margin-bottom:10px;">
         <div>
           <label for="llm-url">Local Endpoint (127.0.0.1 only)</label>
@@ -346,6 +386,10 @@ HTML_PAGE = """<!DOCTYPE html>
           <input id="llm-model" value="qwen3" />
         </div>
       </div>
+      <label style="display:flex;align-items:center;gap:8px;cursor:pointer;margin-bottom:8px;">
+        <input type="checkbox" id="chat-allow-writes" style="width:auto;" />
+        Allow AI chat to post entries directly to the ledger (off by default — calculators &amp; read-only queries always work)
+      </label>
       <div id="llm-detected" class="hint"></div>
       <label for="chat-input">Ask an accounting, GASB, Single Audit, or tax question</label>
       <textarea id="chat-input" style="min-height:90px;font-family:var(--sans);" placeholder="e.g. Our city expended $30M in federal awards and is a low-risk auditee. What is our 2024 Single Audit Type A threshold and minimum coverage?"></textarea>
@@ -360,6 +404,7 @@ HTML_PAGE = """<!DOCTYPE html>
 </main>
 
 <script>
+const SESSION_TOKEN = "__LOCAL_CPA_TOKEN__";
 let CALC_META = {};
 let CHAT_HISTORY = [];
 
@@ -380,7 +425,13 @@ document.querySelectorAll("nav button").forEach(btn => {
 });
 
 async function api(path, body) {
-  const opts = body ? { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body) } : {};
+  const headers = { "X-LocalCPA-Token": SESSION_TOKEN };
+  const opts = { headers };
+  if (body !== undefined) {
+    opts.method = "POST";
+    headers["Content-Type"] = "application/json";
+    opts.body = JSON.stringify(body);
+  }
   const r = await fetch(path, opts);
   const data = await r.json();
   if (!r.ok) throw new Error(data.error || ("HTTP " + r.status));
@@ -473,10 +524,14 @@ document.getElementById("ledger-post-btn").addEventListener("click", async () =>
 });
 
 async function exportLedger(format) {
-  const res = await api("/api/ledger/export?format=" + encodeURIComponent(format));
-  const pre = document.getElementById("ledger-export-out");
-  pre.style.display = "block";
-  pre.textContent = res.content;
+  try {
+    const res = await api("/api/ledger/export?format=" + encodeURIComponent(format));
+    const pre = document.getElementById("ledger-export-out");
+    pre.style.display = "block";
+    pre.textContent = res.content;
+  } catch (e) {
+    alert("Export failed: " + e.message);
+  }
 }
 
 async function loadRagStats() {
@@ -521,6 +576,7 @@ document.getElementById("chat-send").addEventListener("click", async () => {
       model: document.getElementById("llm-model").value.trim(),
       message: msg,
       history: CHAT_HISTORY,
+      allow_ledger_writes: document.getElementById("chat-allow-writes").checked,
     });
     CHAT_HISTORY.push({ role: "user", content: msg }, { role: "assistant", content: res.reply });
     let html = '<div class="hit"><div class="hit-meta">Assistant Reply</div><div style="white-space:pre-wrap;">' + esc(res.reply) + '</div></div>';
@@ -540,18 +596,31 @@ initCalcTab();
 """
 
 
+class LocalCPAServer(ThreadingHTTPServer):
+    session_token: str = ""
+    allowed_hosts: set[str] = set()
+
+
 def create_server(
     host: str = "127.0.0.1",
     port: int = 8742,
     ledger_path: Optional[Path] = None,
     rag_path: Optional[Path] = None,
-) -> ThreadingHTTPServer:
+    allow_remote_unsafe: bool = False,
+) -> LocalCPAServer:
+    if not allow_remote_unsafe and not is_loopback_host(host):
+        raise ValueError(
+            f"Refusing to bind non-loopback address '{host}' without explicit --allow-remote-unsafe. "
+            "LocalCPA is designed for 127.0.0.1 loopback use."
+        )
+
     ldb = Path(ledger_path) if ledger_path else get_default_ledger_path()
     rdb = Path(rag_path) if rag_path else get_default_rag_db_path()
+    token = secrets.token_urlsafe(32)
 
     class LocalCPAHandler(BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args: Any) -> None:
-            return  # Keep terminal output quiet and clean
+            return
 
         def _send_json(self, payload: Any, status: int = HTTPStatus.OK) -> None:
             raw = json.dumps(payload).encode("utf-8")
@@ -559,30 +628,66 @@ def create_server(
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(raw)))
             self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write(raw)
 
+        def _check_host_and_origin(self) -> bool:
+            srv: LocalCPAServer = self.server  # type: ignore[assignment]
+            host_hdr = (self.headers.get("Host") or "").strip().lower()
+            if host_hdr not in srv.allowed_hosts:
+                self._send_json({"error": "Forbidden: invalid Host header"}, HTTPStatus.FORBIDDEN)
+                return False
+            origin = (self.headers.get("Origin") or "").strip().lower()
+            if origin:
+                allowed_origins = {f"http://{h}" for h in srv.allowed_hosts}
+                if origin not in allowed_origins:
+                    self._send_json({"error": "Forbidden: cross-origin request rejected"}, HTTPStatus.FORBIDDEN)
+                    return False
+            return True
+
+        def _check_token(self) -> bool:
+            srv: LocalCPAServer = self.server  # type: ignore[assignment]
+            got = (self.headers.get("X-LocalCPA-Token") or "").strip()
+            if not hmac.compare_digest(got, srv.session_token):
+                self._send_json({"error": "Forbidden: missing or invalid X-LocalCPA-Token"}, HTTPStatus.FORBIDDEN)
+                return False
+            return True
+
         def _read_json(self) -> Dict[str, Any]:
+            ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+            if ctype != "application/json":
+                raise PermissionError("Content-Type must be application/json")
             clen = int(self.headers.get("Content-Length", "0"))
             if clen <= 0 or clen > MAX_BODY_BYTES:
                 raise ValueError("Invalid or oversized request body")
             return json.loads(self.rfile.read(clen).decode("utf-8"))
 
         def do_GET(self) -> None:  # noqa: N802
+            if not self._check_host_and_origin():
+                return
             parsed = urllib.parse.urlparse(self.path)
             p = parsed.path
             qs = urllib.parse.parse_qs(parsed.query)
+            srv: LocalCPAServer = self.server  # type: ignore[assignment]
             try:
                 if p == "/":
-                    raw = HTML_PAGE.encode("utf-8")
+                    html = HTML_PAGE_TEMPLATE.replace("__LOCAL_CPA_TOKEN__", srv.session_token).encode("utf-8")
                     self.send_response(HTTPStatus.OK)
                     self.send_header("Content-Type", "text/html; charset=utf-8")
-                    self.send_header("Content-Length", str(len(raw)))
+                    self.send_header("Content-Length", str(len(html)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("X-Frame-Options", "DENY")
+                    self.send_header("Content-Security-Policy", "default-src 'self' 'unsafe-inline'; frame-ancestors 'none'")
                     self.end_headers()
-                    self.wfile.write(raw)
-                elif p == "/api/health":
+                    self.wfile.write(html)
+                    return
+                if p == "/api/health":
                     self._send_json({"ok": True, "name": "local-cpa", "version": __version__})
-                elif p == "/api/calc/list":
+                    return
+                if not self._check_token():
+                    return
+                if p == "/api/calc/list":
                     tools = [
                         {"name": t["name"], "description": t["description"], "example": CALC_EXAMPLES.get(t["name"], {})}
                         for t in CALC_TOOLS
@@ -612,6 +717,10 @@ def create_server(
                 self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
 
         def do_POST(self) -> None:  # noqa: N802
+            if not self._check_host_and_origin():
+                return
+            if not self._check_token():
+                return
             p = urllib.parse.urlparse(self.path).path
             try:
                 body = self._read_json()
@@ -641,10 +750,18 @@ def create_server(
                         encumber(ldb, body["entry_date"], body.get("fund_code", "GF"), body["amount"], body["po_number"], body["description"])
                     )
                 elif p == "/api/ledger/budget-vs-actual":
-                    self._send_json(budget_vs_actual(ldb, fund_code=body.get("fund_code", "GF")))
+                    self._send_json(
+                        budget_vs_actual(ldb, fund_code=body.get("fund_code", "GF"), start_date=body.get("start_date"), end_date=body.get("end_date"))
+                    )
                 elif p == "/api/ledger/gasb34-bridge":
                     self._send_json(
-                        gasb34_bridge_from_ledger(ldb, float(body.get("depreciation", 0.0)), float(body.get("prior_unavail_inflow", 0.0)))
+                        gasb34_bridge_from_ledger(
+                            ldb,
+                            float(body.get("depreciation", 0.0)),
+                            float(body.get("prior_unavail_inflow", 0.0)),
+                            start_date=body.get("start_date"),
+                            end_date=body.get("end_date"),
+                        )
                     )
                 elif p == "/api/rag/search":
                     hits = search_index(body["query"], db_path=rdb, top_k=int(body.get("top_k", 6)), domain=body.get("domain", "all"))
@@ -657,14 +774,27 @@ def create_server(
                         history=body.get("history"),
                         ledger_path=ldb,
                         rag_path=rdb,
+                        allow_ledger_writes=to_bool(body.get("allow_ledger_writes", False)),
                     )
                     self._send_json(res)
                 else:
                     self._send_json({"error": "Not found"}, HTTPStatus.NOT_FOUND)
+            except PermissionError as exc:
+                self._send_json({"error": str(exc)}, HTTPStatus.UNSUPPORTED_MEDIA_TYPE)
             except Exception as exc:
                 self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
 
-    return ThreadingHTTPServer((host, port), LocalCPAHandler)
+    srv = LocalCPAServer((host, port), LocalCPAHandler)
+    actual_port = srv.server_address[1]
+    srv.session_token = token
+    srv.allowed_hosts = {
+        f"127.0.0.1:{actual_port}",
+        f"localhost:{actual_port}",
+        f"[::1]:{actual_port}",
+    }
+    if allow_remote_unsafe and host not in ("0.0.0.0", "::"):
+        srv.allowed_hosts.add(f"{host.lower()}:{actual_port}")
+    return srv
 
 
 def serve_web(
@@ -673,8 +803,21 @@ def serve_web(
     open_browser: bool = True,
     ledger_path: Optional[Path] = None,
     rag_path: Optional[Path] = None,
+    allow_remote_unsafe: bool = False,
 ) -> None:
-    srv = create_server(host=host, port=port, ledger_path=ledger_path, rag_path=rag_path)
+    if allow_remote_unsafe and not is_loopback_host(host):
+        print(
+            f"WARNING: Binding LocalCPA web UI to non-loopback address {host}:{port}. "
+            "Do NOT expose LocalCPA to untrusted networks without TLS and authentication.",
+            file=sys.stderr,
+        )
+    srv = create_server(
+        host=host,
+        port=port,
+        ledger_path=ledger_path,
+        rag_path=rag_path,
+        allow_remote_unsafe=allow_remote_unsafe,
+    )
     url = f"http://{host}:{srv.server_address[1]}"
     print(f"LocalCPA Workbench running at {url} (100% local · Ctrl+C to stop)")
     if open_browser:

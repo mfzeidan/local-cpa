@@ -2,6 +2,7 @@
 LocalCPA Deterministic Accounting, GASB, US GAAP, Single Audit & Tax Calculator.
 - Exact Python Decimal arithmetic (28-digit precision, zero floating-point drift)
 - Zero external dependencies
+- Explicit decimal-or-percent rate parsing (never guesses whether bare `1` means 1% or 100%)
 - Dedicated typed OpenAI/MCP tool schemas + unified dispatcher
 """
 from __future__ import annotations
@@ -20,7 +21,45 @@ CENT = Decimal("0.01")
 def D(val: Any) -> Decimal:
     if isinstance(val, Decimal):
         return val
+    if isinstance(val, bool):
+        raise ValueError("Boolean is not a valid numeric value")
     return Decimal(str(val).replace("$", "").replace(",", "").strip())
+
+
+def to_bool(val: Any) -> bool:
+    """Parse strict booleans without Python's `bool('false') == True` trap."""
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, int) and val in (0, 1):
+        return bool(val)
+    if isinstance(val, str):
+        s = val.strip().lower()
+        if s in ("true", "1", "yes", "y"):
+            return True
+        if s in ("false", "0", "no", "n"):
+            return False
+    raise ValueError(f"Invalid boolean value: {val!r}. Pass true/false.")
+
+
+def parse_rate(val: Any, name: str = "rate", max_rate: Decimal = Decimal("1")) -> Decimal:
+    """
+    Parse an unambiguous rate or ratio:
+      - Decimal fraction in [0, max_rate], e.g. 0.06 for 6%, 0.01 for 1%, 1.0 for 100%
+      - Explicit percent string ending with '%', e.g. '6%' -> 0.06, '1%' -> 0.01, '25%' -> 0.25
+    Rejects bare numbers > max_rate so `1` (100%) vs `1` (1%) is NEVER silently guessed.
+    """
+    if isinstance(val, bool):
+        raise ValueError(f"{name} must be a decimal fraction or percent string, not bool")
+    if isinstance(val, str) and val.strip().endswith("%"):
+        raw = Decimal(val.strip()[:-1].replace(",", "").strip()) / Decimal("100")
+    else:
+        raw = D(val)
+    if raw < Decimal("0") or raw > max_rate:
+        raise ValueError(
+            f"Invalid or ambiguous {name}={val!r}. Pass a decimal fraction in [0, {max_rate}] "
+            f"(e.g. 0.01 for 1%, 0.06 for 6%) or an explicit percent string (e.g. '1%', '6%')."
+        )
+    return raw
 
 
 def r2(val: Decimal) -> Decimal:
@@ -119,8 +158,16 @@ _UNARY_OPS = {
 
 
 def eval_decimal_expr(expr: str) -> Dict[str, Any]:
-    """Evaluate a pure mathematical expression using exact Decimal arithmetic (safe AST walker)."""
-    clean = re.sub(r"(?<=\d),(?=\d{3}\b)", "", expr.strip().replace("$", ""))
+    """
+    Evaluate a pure mathematical expression using exact Decimal arithmetic (safe AST walker).
+    Only strips thousands-separator commas inside `$`-prefixed monetary literals (e.g. `$50,000`)
+    so function argument lists like `max(1,200)` or `min(100,200,300)` are NEVER corrupted.
+    """
+    clean = re.sub(
+        r"\$(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)",
+        lambda m: m.group(1).replace(",", ""),
+        expr.strip(),
+    )
 
     funcs = {
         "pv_annuity": lambda pmt, r, n, due=0: pv_annuity(D(pmt), D(r), int(n), bool(due)),
@@ -137,7 +184,7 @@ def eval_decimal_expr(expr: str) -> Dict[str, Any]:
     def _eval(node: ast.AST) -> Decimal:
         if isinstance(node, ast.Expression):
             return _eval(node.body)
-        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
             return Decimal(str(node.value))
         if isinstance(node, ast.UnaryOp) and type(node.op) in _UNARY_OPS:
             return _UNARY_OPS[type(node.op)](_eval(node.operand))
@@ -201,19 +248,22 @@ def calc_lease(
     pmt: Any,
     years: int,
     rate: Any,
-    due: bool = False,
+    due: Any = False,
     idc: Any = 0,
     incentive: Any = 0,
     std: str = "ASC 842",
-    schedule: bool = False,
+    schedule: Any = False,
 ) -> Dict[str, Any]:
+    years = int(years)
+    if years <= 0:
+        raise ValueError("years must be > 0")
+    is_due = to_bool(due)
+    want_sched = to_bool(schedule)
     p = D(pmt)
-    r = D(rate)
-    if r > Decimal("1"):
-        r = r / Decimal("100")
+    r = parse_rate(rate, name="rate")
     idc_d, inc_d = D(idc), D(incentive)
 
-    if due:
+    if is_due:
         rem_n = years - 1
         f = pv_factor(r, rem_n, due=False)
         liab = r2(p * f)
@@ -228,13 +278,14 @@ def calc_lease(
     je: List[Dict[str, Any]] = [{"side": "DR", "account": "Right-of-Use Lease Asset", "amount": float(rou)}]
     if cash_comm < 0:
         je.append({"side": "DR", "account": "Cash", "amount": float(abs(cash_comm))})
-    je.append({"side": "CR", "account": "Lease Liability", "amount": float(liab)})
+    if liab > 0:
+        je.append({"side": "CR", "account": "Lease Liability", "amount": float(liab)})
     if cash_comm > 0:
         je.append({"side": "CR", "account": "Cash", "amount": float(cash_comm)})
 
     out: Dict[str, Any] = {
         "standard": std,
-        "annuity_type": "annuity_due" if due else "ordinary_annuity",
+        "annuity_type": "annuity_due" if is_due else "ordinary_annuity",
         "pv_periods_in_liability": rem_n,
         "rate_decimal": str(r),
         "pv_factor": str(f.quantize(Decimal("0.000001"), rounding=ROUND_HALF_UP)),
@@ -245,7 +296,7 @@ def calc_lease(
         "journal_entry": je,
         "je_check": check_journal_entry(je),
     }
-    if schedule:
+    if want_sched:
         rows = []
         bal = liab
         for yr in range(1, rem_n + 1):
@@ -273,10 +324,11 @@ def calc_sbita(
     impl: Any = 0,
     training: Any = 0,
 ) -> Dict[str, Any]:
+    years = int(years)
+    if years <= 0:
+        raise ValueError("years must be > 0")
     p = D(pmt)
-    r = D(rate)
-    if r > Decimal("1"):
-        r = r / Decimal("100")
+    r = parse_rate(rate, name="rate")
     prelim_d, impl_d, train_d = D(prelim), D(impl), D(training)
 
     f = pv_factor(r, years, due=False)
@@ -315,15 +367,18 @@ def calc_bond(
     period: int = 1,
     issue_price: Optional[Any] = None,
 ) -> Dict[str, Any]:
+    years, freq, period = int(years), int(freq), int(period)
+    if years <= 0 or freq <= 0:
+        raise ValueError("years and freq must be > 0")
+    n = years * freq
+    if period < 1 or period > n:
+        raise ValueError(f"period {period} out of range 1..{n} (years * freq)")
+
     fv = D(face)
-    rs, rm = D(stated_rate), D(market_rate)
-    if rs > Decimal("1"):
-        rs /= Decimal("100")
-    if rm > Decimal("1"):
-        rm /= Decimal("100")
+    rs = parse_rate(stated_rate, name="stated_rate")
+    rm = parse_rate(market_rate, name="market_rate")
     rs_p = rs / Decimal(freq)
     rm_p = rm / Decimal(freq)
-    n = years * freq
 
     coupon = r2(fv * rs_p)
     price = r2(D(issue_price)) if issue_price is not None else r2(pv_lump(fv, rm_p, n) + pv_annuity(coupon, rm_p, n))
@@ -332,18 +387,24 @@ def calc_bond(
     cv = price
     int_exp = Decimal("0")
     amort = Decimal("0")
-    for _ in range(1, period + 1):
-        int_exp = r2(cv * rm_p)
-        amort = r2(abs(int_exp - coupon))
-        cv = r2(cv + amort) if is_discount else r2(cv - amort)
+    for k in range(1, period + 1):
+        if k == n:
+            # Final period clears remaining unamortized discount/premium to reach exact face value
+            amort = r2(abs(fv - cv))
+            int_exp = r2(coupon + amort) if is_discount else r2(coupon - amort)
+            cv = fv
+        else:
+            int_exp = r2(cv * rm_p)
+            amort = r2(abs(int_exp - coupon))
+            cv = r2(cv + amort) if is_discount else r2(cv - amort)
 
-    if is_discount:
+    if is_discount and amort > 0:
         je = [
             {"side": "DR", "account": "Interest Expense", "amount": float(int_exp)},
             {"side": "CR", "account": "Discount on Bonds Payable", "amount": float(amort)},
             {"side": "CR", "account": "Cash", "amount": float(coupon)},
         ]
-    elif price > fv:
+    elif price > fv and amort > 0:
         je = [
             {"side": "DR", "account": "Interest Expense", "amount": float(int_exp)},
             {"side": "DR", "account": "Premium on Bonds Payable", "amount": float(amort)},
@@ -360,6 +421,7 @@ def calc_bond(
         "issue_price": float(price),
         "discount_or_premium": "discount" if is_discount else ("premium" if price > fv else "par"),
         "period": period,
+        "total_periods": n,
         "coupon_cash": float(coupon),
         "interest_expense": float(int_exp),
         "formatted_interest_expense": fmt_money(int_exp),
@@ -372,6 +434,7 @@ def calc_bond(
 
 def calc_macrs(cost: Any, recovery_years: int, year: int, convention: str = "HY", quarter: int = 1) -> Dict[str, Any]:
     c = D(cost)
+    recovery_years, year, quarter = int(recovery_years), int(year), int(quarter)
     conv = convention.upper()
     if conv == "HY":
         if recovery_years not in MACRS_HY:
@@ -530,25 +593,25 @@ def calc_cecl(buckets: List[Dict[str, Any]], unadj_bal: Any, unadj_side: str = "
     breakdown = []
     for b in buckets:
         amt = D(b["amount"])
-        rate = D(b["rate"])
-        if rate > Decimal("1"):
-            rate /= Decimal("100")
+        rate = parse_rate(b["rate"], name="bucket.rate")
         loss = r2(amt * rate)
         req_allow += loss
         breakdown.append({"amount": float(r2(amt)), "rate": str(rate), "expected_loss": float(loss)})
     req_allow = r2(req_allow)
     ub = r2(D(unadj_bal))
     adj = r2(req_allow + ub) if unadj_side.lower().startswith("d") else r2(req_allow - ub)
-    if adj >= 0:
+    if adj > 0:
         je = [
             {"side": "DR", "account": "Credit Loss Expense", "amount": float(adj)},
             {"side": "CR", "account": "Allowance for Credit Losses", "amount": float(adj)},
         ]
-    else:
+    elif adj < 0:
         je = [
             {"side": "DR", "account": "Allowance for Credit Losses (Recovery)", "amount": float(abs(adj))},
             {"side": "CR", "account": "Credit Loss Expense (Recovery)", "amount": float(abs(adj))},
         ]
+    else:
+        je = []
     return {
         "standard": "ASC 326 (CECL)",
         "breakdown": breakdown,
@@ -556,11 +619,11 @@ def calc_cecl(buckets: List[Dict[str, Any]], unadj_bal: Any, unadj_side: str = "
         "credit_loss_expense_adjustment": float(adj),
         "formatted": fmt_money(adj),
         "journal_entry": je,
-        "je_check": check_journal_entry(je),
+        "je_check": check_journal_entry(je) if je else {"dr_total": 0.0, "cr_total": 0.0, "balanced": True, "difference": 0.0, "warnings": []},
     }
 
 
-# ---------------- 2025 & 2026 Form 1040 Tax Tables ----------------
+# ---------------- 2025 & 2026 Form 1040 Ordinary Bracket Tables ----------------
 STD_DED = {
     2025: {"single": Decimal("15750"), "mfs": Decimal("15750"), "hoh": Decimal("23625"), "mfj": Decimal("31500")},
     2026: {"single": Decimal("16100"), "mfs": Decimal("16100"), "hoh": Decimal("24150"), "mfj": Decimal("32200")},
@@ -615,7 +678,14 @@ def calc_tax1040(
     salt_paid: Any = 0,
     qbi_deduction: Any = 0,
 ) -> Dict[str, Any]:
-    st = status.lower()
+    """
+    2025/2026 Federal Form 1040 ORDINARY INCOME bracket tax, standard vs. itemized deduction, and SALT cap.
+    Requires either `taxable_income` or `agi`. Does NOT compute LTCG/qualified dividend rates, AMT, NIIT, SE tax, credits, or state tax.
+    """
+    if taxable_income is None and agi is None:
+        raise ValueError("Provide either 'taxable_income' or 'agi'.")
+    year = int(year)
+    st = status.lower().strip()
     if year not in ORD_BRACKETS or st not in ORD_BRACKETS[year]:
         raise ValueError(f"Unsupported year={year} / status={status}")
 
@@ -627,7 +697,7 @@ def calc_tax1040(
     if taxable_income is not None:
         ti = max(Decimal("0"), r2(D(taxable_income)))
     else:
-        agi_d = D(agi or 0)
+        agi_d = D(agi)
         base_cap = Decimal("40400") if year == 2026 else Decimal("40000")
         floor_cap = Decimal("10000")
         phase_thresh = Decimal("505000") if year == 2026 else Decimal("500000")
@@ -666,13 +736,19 @@ def calc_tax1040(
     tax = r2(tax)
     eff_rate = r2((tax / ti) * Decimal("100")) if ti > 0 else Decimal("0")
     return {
-        "standard": f"IRC § 1 / Form 1040 ({year}, {st.upper()})",
+        "standard": f"IRC § 1 / Form 1040 Ordinary Tax ({year}, {st.upper()})",
+        "table_vintage": "IRS Rev. Proc. 2024-40 / 2025-32 & OBBBA 2025-2026 statutory tables",
+        "scope_limitations": (
+            "Computes federal ordinary-income bracket tax, standard vs. itemized deduction, and SALT cap only. "
+            "Excludes preferential LTCG/qualified dividend rates, AMT, NIIT (3.8%), Additional Medicare (0.9%), "
+            "Schedule SE self-employment tax, tax credits (CTC/EITC), and state/local taxes."
+        ),
         "taxable_income": float(ti),
         "deduction_type": ded_type,
         "deduction_used": float(deduction_used),
         "salt_allowed": float(salt_allowed),
-        "total_tax": float(tax),
-        "formatted_tax": fmt_money(tax),
+        "ordinary_income_tax": float(tax),
+        "formatted_ordinary_tax": fmt_money(tax),
         "marginal_rate": f"{marginal*100:.0f}%",
         "effective_rate": f"{eff_rate:.2f}%",
         "brackets": layers,
@@ -689,10 +765,6 @@ def calc_asc805_ppa(
     nci_fair_value: Any = 0,
     prior_equity_fv: Any = 0,
 ) -> Dict[str, Any]:
-    """
-    ASC 805 Business Combinations Purchase Price Allocation (Goodwill vs. Bargain Purchase Gain).
-    Explicitly expenses acquisition-related legal/advisory fees per ASC 805-10-25-23 (never capitalized).
-    """
     pp = r2(D(purchase_price))
     fva = r2(D(fair_value_assets))
     liab = r2(D(assumed_liabilities))
@@ -749,25 +821,25 @@ def calc_asc740_tax(
     valuation_allowance_change: Any = 0,
 ) -> Dict[str, Any]:
     """
-    ASC 740 Income Tax Provision: Book-to-Tax reconciliation, Current & Deferred Tax (DTA/DTL), ETR tie-out, and JE.
-    - perm_favorable: e.g., municipal bond interest (reduces taxable income & ETR; no deferred tax)
-    - perm_unfavorable: e.g., fines/penalties (increases taxable income & ETR; no deferred tax)
-    - temp_taxable: e.g., excess tax depreciation over book (reduces current taxable income; creates DTL)
-    - temp_deductible: e.g., accrued warranties/bad debt (increases current taxable income; creates DTA)
+    ASC 740 Income Tax Provision: handles pretax income OR loss, NOL carryforward DTAs,
+    originating (+ ) AND reversing (-) temporary differences, and valuation allowance changes.
+    Guarantees exact Dr == Cr tie-out across all signs.
     """
     pbi = r2(D(pretax_book_income))
-    rate = D(statutory_rate)
-    if rate > Decimal("1"):
-        rate /= Decimal("100")
+    rate = parse_rate(statutory_rate, name="statutory_rate")
     pf, pu = r2(D(perm_favorable)), r2(D(perm_unfavorable))
     tt, td = r2(D(temp_taxable)), r2(D(temp_deductible))
     va = r2(D(valuation_allowance_change))
 
     taxable_inc = r2(pbi - pf + pu - tt + td)
-    curr_tax = r2(max(Decimal("0"), taxable_inc) * rate)
-    dtl_inc = r2(tt * rate)
-    dta_inc = r2(td * rate)
-    def_tax_exp = r2(dtl_inc - dta_inc + va)
+    curr_tax = r2(max(Decimal("0.00"), taxable_inc) * rate)
+    nol_generated = r2(max(Decimal("0.00"), -taxable_inc))
+    nol_dta_inc = r2(nol_generated * rate)
+
+    dtl_delta = r2(tt * rate)  # + increases DTL (CR), - reverses DTL (DR)
+    dta_delta = r2(td * rate)  # + increases DTA (DR), - reverses DTA (CR)
+
+    def_tax_exp = r2(dtl_delta - dta_delta - nol_dta_inc + va)
     tot_tax_exp = r2(curr_tax + def_tax_exp)
     etr = r2((tot_tax_exp / pbi) * Decimal("100")) if pbi != 0 else Decimal("0.00")
 
@@ -776,51 +848,69 @@ def calc_asc740_tax(
         je.append({"side": "DR", "account": "Income Tax Expense", "amount": float(tot_tax_exp)})
     elif tot_tax_exp < 0:
         je.append({"side": "CR", "account": "Income Tax Benefit", "amount": float(abs(tot_tax_exp))})
-    if dta_inc > 0:
-        je.append({"side": "DR", "account": "Deferred Tax Asset", "amount": float(dta_inc)})
-    if va < 0:
-        je.append({"side": "DR", "account": "Valuation Allowance - DTA (Release)", "amount": float(abs(va))})
-    if curr_tax > 0:
-        je.append({"side": "CR", "account": "Income Taxes Payable", "amount": float(curr_tax)})
-    if dtl_inc > 0:
-        je.append({"side": "CR", "account": "Deferred Tax Liability", "amount": float(dtl_inc)})
+
+    if dta_delta > 0:
+        je.append({"side": "DR", "account": "Deferred Tax Asset", "amount": float(dta_delta)})
+    elif dta_delta < 0:
+        je.append({"side": "CR", "account": "Deferred Tax Asset (Reversal)", "amount": float(abs(dta_delta))})
+
+    if nol_dta_inc > 0:
+        je.append({"side": "DR", "account": "Deferred Tax Asset - NOL Carryforward", "amount": float(nol_dta_inc)})
+
+    if dtl_delta > 0:
+        je.append({"side": "CR", "account": "Deferred Tax Liability", "amount": float(dtl_delta)})
+    elif dtl_delta < 0:
+        je.append({"side": "DR", "account": "Deferred Tax Liability (Reversal)", "amount": float(abs(dtl_delta))})
+
     if va > 0:
         je.append({"side": "CR", "account": "Valuation Allowance - DTA", "amount": float(va)})
+    elif va < 0:
+        je.append({"side": "DR", "account": "Valuation Allowance - DTA (Release)", "amount": float(abs(va))})
+
+    if curr_tax > 0:
+        je.append({"side": "CR", "account": "Income Taxes Payable", "amount": float(curr_tax)})
 
     return {
         "standard": "ASC 740 (Income Taxes)",
         "pretax_book_income": float(pbi),
         "taxable_income": float(taxable_inc),
+        "nol_carryforward_generated": float(nol_generated),
         "statutory_rate": f"{rate * Decimal('100'):.2f}%",
         "current_tax_expense": float(curr_tax),
         "deferred_tax_expense": float(def_tax_exp),
-        "dta_increase": float(dta_inc),
-        "dtl_increase": float(dtl_inc),
+        "dta_temp_change": float(dta_delta),
+        "dta_nol_increase": float(nol_dta_inc),
+        "dtl_change": float(dtl_delta),
+        "valuation_allowance_change": float(va),
         "total_tax_expense": float(tot_tax_exp),
         "formatted_total_tax": fmt_money(tot_tax_exp),
         "effective_tax_rate": f"{etr:.2f}%",
         "journal_entry": je,
-        "je_check": check_journal_entry(je),
+        "je_check": check_journal_entry(je) if je else {"dr_total": 0.0, "cr_total": 0.0, "balanced": True, "difference": 0.0, "warnings": []},
     }
 
 
 def calc_single_audit(
     total_federal_awards: Any,
-    low_risk_auditee: bool = False,
+    low_risk_auditee: Any = False,
     programs: Optional[List[Dict[str, Any]]] = None,
-    post_2024_rules: bool = True,
+    post_2024_rules: Any = True,
 ) -> Dict[str, Any]:
     """
-    OMB 2 CFR Part 200 Single Audit threshold, Type A/B determination (§ 200.518), and coverage check.
-    Defaults to the 2024 Uniform Guidance revision ($1,000,000 threshold, effective for FYs beginning >= Oct 1, 2024).
+    OMB 2 CFR Part 200 Single Audit threshold (§ 200.501: >= $1,000,000),
+    Type A/B program classification (§ 200.518(b)(1): awards *exceeding* Type A threshold),
+    and 20%/40% minimum coverage check.
     """
     tot = r2(D(total_federal_awards))
-    audit_thresh = Decimal("1000000") if post_2024_rules else Decimal("750000")
-    required = tot >= audit_thresh
+    is_low_risk = to_bool(low_risk_auditee)
+    use_2024 = to_bool(post_2024_rules)
+
+    audit_thresh = Decimal("1000000") if use_2024 else Decimal("750000")
+    required = tot >= audit_thresh  # 2 CFR 200.501(a): "$1,000,000 or more"
 
     if not required:
         type_a = Decimal("0")
-    elif post_2024_rules:
+    elif use_2024:
         if tot <= Decimal("34000000"):
             type_a = Decimal("1000000")
         elif tot <= Decimal("100000000"):
@@ -848,7 +938,7 @@ def calc_single_audit(
             type_a = r2(tot * Decimal("0.0015"))
 
     type_b_floor = r2(type_a * Decimal("0.25"))
-    min_cov_pct = Decimal("0.20") if low_risk_auditee else Decimal("0.40")
+    min_cov_pct = Decimal("0.20") if is_low_risk else Decimal("0.40")
     min_cov_dollars = r2(tot * min_cov_pct) if required else Decimal("0.00")
 
     classified = []
@@ -857,9 +947,9 @@ def calc_single_audit(
             exp = r2(D(pr["expenditures"]))
             if not required:
                 cls = "Exempt (Total Awards Below Threshold)"
-            elif exp >= type_a:
+            elif exp > type_a:  # 2 CFR 200.518(b)(1): "exceeding the levels outlined in table 1"
                 cls = "Type A"
-            elif exp >= type_b_floor:
+            elif exp > type_b_floor:
                 cls = "Type B (Risk Assessment Required)"
             else:
                 cls = "Type B (Small - Exempt from Risk Assessment)"
@@ -871,14 +961,14 @@ def calc_single_audit(
             })
 
     return {
-        "standard": "OMB 2 CFR Part 200 (2024 Revision)" if post_2024_rules else "OMB 2 CFR Part 200 (Pre-Oct 2024)",
+        "standard": "OMB 2 CFR Part 200 (2024 Revision)" if use_2024 else "OMB 2 CFR Part 200 (Pre-Oct 2024)",
         "total_federal_awards": float(tot),
         "single_audit_threshold": float(audit_thresh),
         "single_audit_required": required,
         "type_a_threshold": float(type_a),
         "formatted_type_a_threshold": fmt_money(type_a),
         "type_b_assessment_floor": float(type_b_floor),
-        "low_risk_auditee": low_risk_auditee,
+        "low_risk_auditee": is_low_risk,
         "minimum_coverage_pct": f"{min_cov_pct * Decimal('100'):.0f}%",
         "minimum_coverage_dollars": float(min_cov_dollars),
         "programs": classified,
@@ -894,9 +984,9 @@ def calc_depreciation(
     total_units: Optional[Any] = None,
     year_units: Optional[Any] = None,
 ) -> Dict[str, Any]:
-    """ASC 360 commercial GAAP depreciation (straight_line, ddb, syd, units_of_production) + schedule & JE."""
     c = r2(D(cost))
     s = r2(D(salvage))
+    useful_life, year = int(useful_life), int(year)
     dep_base = r2(c - s)
     if dep_base < 0:
         raise ValueError("Salvage value cannot exceed cost")
@@ -926,7 +1016,6 @@ def calc_depreciation(
                 dep = r2(dep_base / Decimal(useful_life)) if yr < useful_life else r2(nbv - s)
             elif m == "ddb":
                 raw = r2(nbv * (Decimal("2") / Decimal(useful_life)))
-                # Never depreciate below salvage; final year clears remaining depreciable NBV
                 dep = r2(nbv - s) if yr == useful_life else min(raw, r2(nbv - s))
             elif m == "syd":
                 frac = Decimal(useful_life - yr + 1) / syd_denom
@@ -965,7 +1054,7 @@ def calc_asc606_ssp(
 ) -> Dict[str, Any]:
     """
     ASC 606 Step 4 & 5: Standalone Selling Price (SSP) allocation & recognized vs. deferred revenue JE.
-    Each obligation: {"name": str, "ssp": number, "pct_complete": number (0..100, default 100)}.
+    Each obligation: {"name": str, "ssp": number, "pct_complete": decimal in [0,1] or percent string like "25%" (default 1.0)}.
     """
     tp = r2(D(transaction_price))
     if not obligations:
@@ -981,13 +1070,7 @@ def calc_asc606_ssp(
 
     for i, o in enumerate(obligations):
         ssp = D(o["ssp"])
-        pct_comp = D(o.get("pct_complete", 100))
-        if pct_comp > Decimal("1") and pct_comp <= Decimal("100"):
-            frac_comp = pct_comp / Decimal("100")
-        elif pct_comp <= Decimal("1"):
-            frac_comp = pct_comp
-        else:
-            raise ValueError("pct_complete must be between 0 and 100")
+        frac_comp = parse_rate(o.get("pct_complete", Decimal("1")), name="pct_complete")
 
         if i == len(obligations) - 1:
             alloc = r2(tp - running_alloc)
@@ -1035,26 +1118,26 @@ def calc_asc606_ssp(
 TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     {
         "name": "calc_expr",
-        "description": "Evaluate ANY exact Decimal math expression (+ - * / **, pv_annuity(pmt,r,n,due), pv_factor(r,n,due), pv_lump(fv,r,n), fv_lump(pv,r,n), pmt_amort(pv,r,n), round2, min, max, abs).",
+        "description": "Evaluate exact Decimal math expressions (+ - * / **, pv_annuity, pv_factor, pv_lump, fv_lump, pmt_amort, round2, min, max, abs). Prefix monetary literals with $ if using thousands commas (e.g. '$50,000').",
         "inputSchema": {
             "type": "object",
-            "properties": {"expr": {"type": "string", "description": "Math expression, e.g. 'pv_annuity(50000, 0.06, 3)'"}},
+            "properties": {"expr": {"type": "string", "description": "Math expression, e.g. 'pv_annuity(50000, 0.06, 3)' or 'max(1, 200)'"}},
             "required": ["expr"],
         },
     },
     {
         "name": "calc_lease",
-        "description": "ASC 842 / GASB 87 initial Lease Liability, Right-of-Use Lease Asset, optional amortization schedule, and balanced commencement JE.",
+        "description": "ASC 842 / GASB 87 initial Lease Liability, Right-of-Use Lease Asset, optional schedule & balanced commencement JE. Pass rate as decimal (0.06) or percent string ('6%').",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "pmt": {"type": "number"},
                 "years": {"type": "integer"},
-                "rate": {"type": "number", "description": "Incremental borrowing rate (e.g. 0.06 or 6.0)"},
-                "due": {"type": "boolean", "description": "True if annuity due (payment 1 at commencement)"},
-                "idc": {"type": "number", "description": "Initial direct costs paid in cash"},
-                "incentive": {"type": "number", "description": "Lease incentives received in cash"},
-                "std": {"type": "string", "description": "ASC 842 or GASB 87"},
+                "rate": {"type": ["number", "string"], "description": "Decimal in [0,1] (e.g. 0.06) or percent string ('6%')"},
+                "due": {"type": "boolean"},
+                "idc": {"type": "number"},
+                "incentive": {"type": "number"},
+                "std": {"type": "string"},
                 "schedule": {"type": "boolean"},
             },
             "required": ["pmt", "years", "rate"],
@@ -1062,29 +1145,29 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     },
     {
         "name": "calc_sbita",
-        "description": "GASB 96 SBITA Subscription Liability, capitalizable Subscription Asset (initial implementation only; preliminary & training expensed), and balanced JE.",
+        "description": "GASB 96 SBITA Subscription Liability, capitalizable Subscription Asset & balanced JE. Pass rate as decimal (0.05) or percent string ('5%').",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "pmt": {"type": "number"},
                 "years": {"type": "integer"},
-                "rate": {"type": "number"},
-                "prelim": {"type": "number", "description": "Preliminary project stage costs (expensed)"},
-                "impl": {"type": "number", "description": "Initial implementation costs (capitalized)"},
-                "training": {"type": "number", "description": "Staff training costs (expensed)"},
+                "rate": {"type": ["number", "string"], "description": "Decimal in [0,1] (e.g. 0.05) or percent string ('5%')"},
+                "prelim": {"type": "number"},
+                "impl": {"type": "number"},
+                "training": {"type": "number"},
             },
             "required": ["pmt", "years", "rate"],
         },
     },
     {
         "name": "calc_bond",
-        "description": "ASC 835-30 effective-interest bond valuation, amortization & balanced Period k interest JE.",
+        "description": "ASC 835-30 effective-interest bond valuation, amortization & balanced Period k interest JE. Pass rates as decimals (0.06) or percent strings ('6%').",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "face": {"type": "number"},
-                "stated_rate": {"type": "number"},
-                "market_rate": {"type": "number"},
+                "stated_rate": {"type": ["number", "string"]},
+                "market_rate": {"type": ["number", "string"]},
                 "years": {"type": "integer"},
                 "freq": {"type": "integer", "default": 2},
                 "period": {"type": "integer", "default": 1},
@@ -1095,12 +1178,12 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     },
     {
         "name": "calc_macrs",
-        "description": "IRS Pub. 946 (IRC § 168) MACRS depreciation using exact Table A-1..A-5 percentages (Half-Year or Mid-Quarter).",
+        "description": "IRS Pub. 946 (IRC § 168) MACRS depreciation using Table A-1..A-5 percentages (Half-Year or Mid-Quarter).",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "cost": {"type": "number"},
-                "recovery_years": {"type": "integer", "description": "3, 5, 7, 10, 15, or 20"},
+                "recovery_years": {"type": "integer"},
                 "year": {"type": "integer"},
                 "convention": {"type": "string", "enum": ["HY", "MQ"], "default": "HY"},
                 "quarter": {"type": "integer", "default": 1},
@@ -1178,7 +1261,7 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     },
     {
         "name": "calc_cecl",
-        "description": "ASC 326 CECL AR aging required ending allowance & Credit Loss Expense adjustment JE.",
+        "description": "ASC 326 CECL AR aging required ending allowance & Credit Loss Expense/Recovery JE. Pass each bucket rate as decimal in [0,1] (e.g. 0.01) or percent string ('1%').",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1186,7 +1269,10 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                     "type": "array",
                     "items": {
                         "type": "object",
-                        "properties": {"amount": {"type": "number"}, "rate": {"type": "number", "description": "Loss rate as decimal (e.g. 0.01 for 1%); values > 1 are treated as percent (e.g. 2.5 for 2.5%)"}},
+                        "properties": {
+                            "amount": {"type": "number"},
+                            "rate": {"type": ["number", "string"], "description": "Decimal in [0,1] (0.01 = 1%) or percent string ('1%')"},
+                        },
                         "required": ["amount", "rate"],
                     },
                 },
@@ -1198,7 +1284,7 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     },
     {
         "name": "calc_tax1040",
-        "description": "2025/2026 Form 1040 federal tax bracket, standard vs itemized deduction, and OBBBA SALT phaseout calculator.",
+        "description": "2025/2026 Form 1040 federal ORDINARY income bracket tax, standard vs. itemized deduction & SALT cap (excludes LTCG/AMT/NIIT/SE tax/credits/state tax). Requires taxable_income or agi.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1230,12 +1316,12 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     },
     {
         "name": "calc_asc740_tax",
-        "description": "ASC 740 Income Tax Provision: book-to-tax reconciliation, Current & Deferred Tax (DTA/DTL), ETR tie-out & balanced JE.",
+        "description": "ASC 740 Income Tax Provision: handles pretax income or losses, NOL DTAs, originating (+) & reversing (-) temporary differences, valuation allowance & balanced JE.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "pretax_book_income": {"type": "number"},
-                "statutory_rate": {"type": "number", "default": 0.21},
+                "statutory_rate": {"type": ["number", "string"], "default": 0.21},
                 "perm_favorable": {"type": "number"},
                 "perm_unfavorable": {"type": "number"},
                 "temp_taxable": {"type": "number"},
@@ -1247,7 +1333,7 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     },
     {
         "name": "calc_single_audit",
-        "description": "OMB 2 CFR Part 200 Single Audit threshold ($1,000,000 under 2024 revision), Type A/B threshold (§ 200.518), and 20%/40% coverage check.",
+        "description": "OMB 2 CFR Part 200 Single Audit threshold (§ 200.501: >= $1M), Type A/B threshold (§ 200.518: awards exceeding threshold), and 20%/40% coverage check.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1289,7 +1375,7 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     },
     {
         "name": "calc_asc606_ssp",
-        "description": "ASC 606 Standalone Selling Price (SSP) allocation & recognized vs. deferred revenue JE.",
+        "description": "ASC 606 Standalone Selling Price (SSP) allocation & recognized vs. deferred revenue JE. Pass pct_complete as decimal in [0,1] (e.g. 0.25) or percent string ('25%').",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1301,7 +1387,7 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                         "properties": {
                             "name": {"type": "string"},
                             "ssp": {"type": "number"},
-                            "pct_complete": {"type": "number", "default": 100},
+                            "pct_complete": {"type": ["number", "string"], "default": 1.0},
                         },
                         "required": ["name", "ssp"],
                     },

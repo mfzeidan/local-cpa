@@ -382,7 +382,7 @@ def ingest_path(
                 doc_id = cur.lastrowid
                 for page_no, page_txt in pages:
                     for heading, body in chunk_text(page_txt):
-                        cites = ", ".join(extract_special_citations(body))
+                        cites = ", ".join(extract_special_citations(f"{heading} {body}"))
                         con.execute(
                             "INSERT INTO chunks(doc_id, page, heading, citations, content) VALUES (?, ?, ?, ?, ?)",
                             (doc_id, page_no, heading, cites, body),

@@ -43,6 +43,7 @@ def main() -> None:
     sp_web.add_argument("--host", default="127.0.0.1")
     sp_web.add_argument("--port", type=int, default=8742)
     sp_web.add_argument("--no-browser", action="store_true")
+    sp_web.add_argument("--allow-remote-unsafe", action="store_true", help="Explicitly opt into binding a non-loopback host")
     sp_web.add_argument("--ledger", type=Path, default=None)
     sp_web.add_argument("--rag-db", type=Path, default=None)
 
@@ -117,6 +118,8 @@ def main() -> None:
 
     sp = led_sub.add_parser("budget-vs-actual", help="GASB Budget-to-Actual report")
     sp.add_argument("--fund", default="GF")
+    sp.add_argument("--start-date", default=None)
+    sp.add_argument("--end-date", default=None)
 
     sp = led_sub.add_parser("trial-balance", help="Print Trial Balance")
     sp.add_argument("--fund", default=None)
@@ -126,6 +129,8 @@ def main() -> None:
     sp = led_sub.add_parser("gasb34-bridge", help="Compute GASB 34 conversion bridge from ledger")
     sp.add_argument("--depreciation", type=float, default=0.0)
     sp.add_argument("--prior-unavail", type=float, default=0.0)
+    sp.add_argument("--start-date", default=None)
+    sp.add_argument("--end-date", default=None)
 
     led_sub.add_parser("verify-chain", help="Verify SHA-256 hash chain and all balances")
 
@@ -162,6 +167,7 @@ def main() -> None:
             open_browser=not args.no_browser,
             ledger_path=args.ledger,
             rag_path=args.rag_db,
+            allow_remote_unsafe=args.allow_remote_unsafe,
         )
         return
 
@@ -207,11 +213,11 @@ def main() -> None:
         elif lc == "liquidate":
             res = liquidate_encumbrance(args.db, args.date, args.fund, args.encumbered, args.actual, args.exp_acct, args.po, args.desc, args.ap_acct)
         elif lc == "budget-vs-actual":
-            res = budget_vs_actual(args.db, args.fund)
+            res = budget_vs_actual(args.db, args.fund, args.start_date, args.end_date)
         elif lc == "trial-balance":
             res = trial_balance(args.db, args.fund, args.as_of, args.include_budgetary)
         elif lc == "gasb34-bridge":
-            res = gasb34_bridge_from_ledger(args.db, args.depreciation, args.prior_unavail)
+            res = gasb34_bridge_from_ledger(args.db, args.depreciation, args.prior_unavail, args.start_date, args.end_date)
         elif lc == "verify-chain":
             res = verify_chain(args.db)
         elif lc == "export":
