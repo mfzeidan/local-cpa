@@ -5,11 +5,15 @@ LocalCPA Zero-Dependency Stdio MCP Server (JSON-RPC 2.0, MCP 2024-11-05).
 - 2 local Hybrid BM25 + Bigram TF-IDF RRF standards RAG tools
 - Built-in CPA system prompt via MCP prompts/list & prompts/get
 - Strict path confinement (all db_path arguments confined inside LOCAL_CPA_HOME)
+- Safe stdio write default: direct ledger writes are blocked unless `--allow-direct-post`
+  or `LOCAL_CPA_MCP_ALLOW_WRITES=1` is explicitly enabled
 - Hardened JSON-RPC 2.0 framing (handles malformed frames, ping, and silent notifications cleanly)
 """
 from __future__ import annotations
 
+import argparse
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -48,11 +52,11 @@ LEDGER_WRITE_TOOLS = {
 LEDGER_AND_RAG_TOOLS: List[Dict[str, Any]] = [
     {
         "name": "ledger_init",
-        "description": "Initialize an append-only SQLite double-entry ledger with Commercial US GAAP ('commercial') or GASB Municipal Fund Accounting ('gasb-municipal') chart of accounts.",
+        "description": "Initialize an append-only SQLite double-entry ledger with Commercial US GAAP ('commercial'), GASB Municipal Fund Accounting ('gasb-municipal'), or Small Business Schedule C Cash ('schedule-c-cash') chart of accounts.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "template": {"type": "string", "enum": ["gasb-municipal", "commercial"], "default": "gasb-municipal"},
+                "template": {"type": "string", "enum": ["gasb-municipal", "commercial", "schedule-c-cash"], "default": "gasb-municipal"},
                 "db_path": {"type": "string", "description": "Optional filename/path strictly inside LOCAL_CPA_HOME"},
             },
         },
@@ -287,7 +291,13 @@ def handle_tool_call(
         return dispatch_calc(name, args)
 
     if not allow_ledger_writes and name in LEDGER_WRITE_TOOLS:
-        return {"error": f"Tool '{name}' is blocked in read-only chat mode. Enable ledger writes explicitly to post."}
+        return {
+            "error": (
+                f"Tool '{name}' is blocked in read-only mode (allow_ledger_writes=False). "
+                "Start the MCP server with --allow-direct-post (or LOCAL_CPA_MCP_ALLOW_WRITES=1) "
+                "or enable ledger writes explicitly to post."
+            )
+        }
 
     base_ledger = default_ledger_path or get_default_ledger_path()
     base_rag = default_rag_path or get_default_rag_db_path()
@@ -420,7 +430,11 @@ def _send(msg: Dict[str, Any]) -> None:
     sys.stdout.flush()
 
 
-def handle_jsonrpc_message(req: Any) -> Optional[Dict[str, Any]]:
+def handle_jsonrpc_message(
+    req: Any,
+    *,
+    allow_ledger_writes: bool = True,
+) -> Optional[Dict[str, Any]]:
     """Process one parsed JSON-RPC 2.0 frame. Returns response dict, or None for notifications."""
     if not isinstance(req, dict):
         return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request: expected JSON object"}}
@@ -485,7 +499,7 @@ def handle_jsonrpc_message(req: Any) -> Optional[Dict[str, Any]]:
         tname = params.get("name", "")
         targs = params.get("arguments") or {}
         try:
-            res = handle_tool_call(tname, targs)
+            res = handle_tool_call(tname, targs, allow_ledger_writes=allow_ledger_writes)
             is_err = isinstance(res, dict) and "error" in res
             return {
                 "jsonrpc": "2.0",
@@ -508,7 +522,27 @@ def handle_jsonrpc_message(req: Any) -> Optional[Dict[str, Any]]:
     return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Method not found: {method}"}}
 
 
-def main() -> None:
+def main(argv: Optional[List[str]] = None) -> None:
+    raw_argv = list(sys.argv[1:]) if argv is None else list(argv)
+    # When launched via `local-cpa mcp`, sys.argv[1] is the parent subcommand "mcp"
+    if argv is None and raw_argv and raw_argv[0] == "mcp":
+        raw_argv = raw_argv[1:]
+
+    parser = argparse.ArgumentParser(
+        prog="local-cpa-mcp",
+        description="LocalCPA stdio JSON-RPC 2.0 MCP server (read-only ledger writes by default).",
+    )
+    parser.add_argument(
+        "--allow-direct-post",
+        action="store_true",
+        default=False,
+        help="Explicitly allow direct ledger write tools (ledger_init, ledger_post, ledger_reverse, etc.).",
+    )
+    parsed = parser.parse_args(raw_argv)
+
+    env_val = os.environ.get("LOCAL_CPA_MCP_ALLOW_WRITES", "").strip().lower()
+    allow_writes = bool(parsed.allow_direct_post) or env_val in ("1", "true", "yes")
+
     for line in sys.stdin:
         line = line.strip()
         if not line:
@@ -518,7 +552,7 @@ def main() -> None:
         except json.JSONDecodeError:
             _send({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}})
             continue
-        resp = handle_jsonrpc_message(req)
+        resp = handle_jsonrpc_message(req, allow_ledger_writes=allow_writes)
         if resp is not None:
             _send(resp)
 
