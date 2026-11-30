@@ -587,6 +587,77 @@ tr.detail-row td { padding: 8px 12px 12px 28px; }
 .pre-wrap { white-space: pre-wrap; }
 .divider { border: 0; border-top: 1px solid var(--line); margin: 16px 0; }
 
+/* Markdown Prose in Ask Assistant Replies */
+.md-prose {
+  font-size: 13.5px;
+  line-height: 1.6;
+  color: var(--ink);
+}
+.md-prose > *:first-child { margin-top: 0; }
+.md-prose > *:last-child { margin-bottom: 0; }
+.md-prose p { margin: 8px 0; }
+.md-prose .md-h {
+  margin: 14px 0 6px;
+  font-weight: 700;
+  color: #0f172a;
+}
+.md-prose h3.md-h { font-size: 15.5px; }
+.md-prose h4.md-h { font-size: 14.5px; }
+.md-prose h5.md-h { font-size: 13.5px; }
+.md-prose ul, .md-prose ol {
+  margin: 6px 0 10px;
+  padding-left: 20px;
+}
+.md-prose li { margin: 3px 0; }
+.md-prose li > ul, .md-prose li > ol {
+  margin: 4px 0 6px;
+}
+.md-prose .md-code {
+  background: #f1f5f9;
+  border: 1px solid #e2e8f0;
+  border-radius: 4px;
+  padding: 1px 5px;
+  font-family: var(--mono);
+  font-size: 12px;
+}
+.md-prose .md-quote {
+  margin: 8px 0;
+  padding: 6px 12px;
+  border-left: 3px solid var(--accent);
+  background: #f8fafc;
+  color: #334155;
+  border-radius: 0 6px 6px 0;
+}
+.md-prose .md-table-wrap {
+  overflow-x: auto;
+  margin: 10px 0;
+}
+.md-prose .md-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+  background: #fff;
+}
+.md-prose .md-table th, .md-prose .md-table td {
+  border: 1px solid var(--line);
+  padding: 6px 10px;
+  text-align: left;
+}
+.md-prose .md-table th {
+  background: #f1f5f9;
+  font-weight: 700;
+}
+.reasoning-box {
+  margin-top: 10px;
+  font-size: 12.5px;
+}
+.reasoning-box > summary {
+  cursor: pointer;
+  font-weight: 600;
+  color: var(--muted);
+  user-select: none;
+}
+
 /* Modals */
 .modal-backdrop {
   position: fixed;

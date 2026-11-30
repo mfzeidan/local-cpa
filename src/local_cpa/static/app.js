@@ -41,6 +41,194 @@
     }[m]));
   }
 
+  function formatInlineMd(raw) {
+    const parts = String(raw == null ? "" : raw).split(/(`[^`\n]+`)/g);
+    return parts
+      .map((part) => {
+        if (part.length >= 2 && part.startsWith("`") && part.endsWith("`")) {
+          return '<code class="md-code">' + esc(part.slice(1, -1)) + "</code>";
+        }
+        let s = esc(part);
+        s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+        s = s.replace(/__([^_]+)__/g, "<strong>$1</strong>");
+        s = s.replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<em>$2</em>");
+        return s;
+      })
+      .join("");
+  }
+
+  function renderMarkdownSafe(rawMd) {
+    const lines = String(rawMd == null ? "" : rawMd).replace(/\r\n/g, "\n").split("\n");
+    const out = [];
+    const listStack = [];
+    let paraLines = [];
+    let quoteLines = [];
+    let inFence = false;
+    let fenceLines = [];
+
+    function flushPara() {
+      if (!paraLines.length) return;
+      out.push("<p>" + paraLines.map(formatInlineMd).join("<br />") + "</p>");
+      paraLines = [];
+    }
+
+    function flushQuote() {
+      if (!quoteLines.length) return;
+      out.push('<blockquote class="md-quote">' + quoteLines.map(formatInlineMd).join("<br />") + "</blockquote>");
+      quoteLines = [];
+    }
+
+    function closeListsAbove(targetIndent) {
+      while (listStack.length > 0 && listStack[listStack.length - 1].indent > targetIndent) {
+        const top = listStack.pop();
+        if (top.liOpen) out.push("</li>");
+        out.push("</" + top.type + ">");
+      }
+    }
+
+    function flushAll() {
+      flushPara();
+      flushQuote();
+      closeListsAbove(-1);
+    }
+
+    function splitTableRow(rowStr) {
+      let s = rowStr.trim();
+      if (s.startsWith("|")) s = s.slice(1);
+      if (s.endsWith("|")) s = s.slice(0, -1);
+      return s.split("|").map((c) => c.trim());
+    }
+
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i];
+
+      if (/^\s*```/.test(line)) {
+        if (inFence) {
+          out.push('<pre class="code-out"><code>' + esc(fenceLines.join("\n")) + "</code></pre>");
+          fenceLines = [];
+          inFence = false;
+        } else {
+          flushAll();
+          inFence = true;
+          fenceLines = [];
+        }
+        continue;
+      }
+
+      if (inFence) {
+        fenceLines.push(line);
+        continue;
+      }
+
+      if (!line.trim()) {
+        flushAll();
+        continue;
+      }
+
+      // Markdown pipe table (header + separator row)
+      if (
+        line.includes("|") &&
+        i + 1 < lines.length &&
+        /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1])
+      ) {
+        flushAll();
+        const headers = splitTableRow(line);
+        i += 2;
+        const bodyRows = [];
+        while (i < lines.length && lines[i].trim() && lines[i].includes("|")) {
+          bodyRows.push(splitTableRow(lines[i]));
+          i += 1;
+        }
+        i -= 1;
+        let tbl = '<div class="md-table-wrap"><table class="md-table"><thead><tr>';
+        headers.forEach((h) => { tbl += "<th>" + formatInlineMd(h) + "</th>"; });
+        tbl += "</tr></thead><tbody>";
+        bodyRows.forEach((r) => {
+          tbl += "<tr>";
+          headers.forEach((_, idx) => { tbl += "<td>" + formatInlineMd(r[idx] || "") + "</td>"; });
+          tbl += "</tr>";
+        });
+        tbl += "</tbody></table></div>";
+        out.push(tbl);
+        continue;
+      }
+
+      // Horizontal rule
+      if (/^\s*(?:---+|\*\*\*+|___+)\s*$/.test(line)) {
+        flushAll();
+        out.push('<hr class="divider" />');
+        continue;
+      }
+
+      // Headings
+      const mHead = /^\s*(#{1,6})\s+(.+?)\s*$/.exec(line);
+      if (mHead) {
+        flushAll();
+        const lvl = mHead[1].length;
+        const tag = lvl <= 2 ? "h3" : lvl === 3 ? "h4" : "h5";
+        out.push("<" + tag + ' class="md-h">' + formatInlineMd(mHead[2]) + "</" + tag + ">");
+        continue;
+      }
+
+      // Blockquotes
+      const mQuote = /^\s*>\s?(.*)$/.exec(line);
+      if (mQuote) {
+        flushPara();
+        closeListsAbove(-1);
+        quoteLines.push(mQuote[1]);
+        continue;
+      }
+      flushQuote();
+
+      // Unordered & ordered lists (supports nested 2/4-space sub-lists)
+      const mList = /^(\s*)([-*+]|\d+\.)\s+(.+)$/.exec(line);
+      if (mList) {
+        flushPara();
+        const indent = mList[1].replace(/\t/g, "  ").length;
+        const listType = /^\d+\./.test(mList[2]) ? "ol" : "ul";
+        const itemHtml = formatInlineMd(mList[3]);
+
+        if (!listStack.length) {
+          listStack.push({ type: listType, indent, liOpen: true });
+          out.push("<" + listType + "><li>" + itemHtml);
+        } else {
+          const top = listStack[listStack.length - 1];
+          if (indent > top.indent) {
+            listStack.push({ type: listType, indent, liOpen: true });
+            out.push("<" + listType + "><li>" + itemHtml);
+          } else {
+            closeListsAbove(indent);
+            const cur = listStack[listStack.length - 1];
+            if (!cur) {
+              listStack.push({ type: listType, indent, liOpen: true });
+              out.push("<" + listType + "><li>" + itemHtml);
+            } else if (cur.type !== listType) {
+              if (cur.liOpen) out.push("</li>");
+              out.push("</" + cur.type + ">");
+              listStack.pop();
+              listStack.push({ type: listType, indent, liOpen: true });
+              out.push("<" + listType + "><li>" + itemHtml);
+            } else {
+              if (cur.liOpen) out.push("</li>");
+              cur.liOpen = true;
+              out.push("<li>" + itemHtml);
+            }
+          }
+        }
+        continue;
+      }
+
+      closeListsAbove(-1);
+      paraLines.push(line);
+    }
+
+    if (inFence) {
+      out.push('<pre class="code-out"><code>' + esc(fenceLines.join("\n")) + "</code></pre>");
+    }
+    flushAll();
+    return '<div class="md-prose">' + out.join("") + "</div>";
+  }
+
   function fmtCents(cents) {
     const n = Number(cents || 0);
     const neg = n < 0;
@@ -1829,13 +2017,16 @@
         STATE.chatHistory.push({ role: "user", content: msg }, { role: "assistant", content: res.reply });
         let html = '<div class="hit"><div class="hit-meta">Assistant Reply' +
           (res.tool_scope ? " · " + esc(res.tool_scope.toUpperCase()) + " Mode" : "") +
-          '</div><div class="pre-wrap">' + esc(res.reply) + "</div></div>";
+          "</div>" + renderMarkdownSafe(res.reply) + "</div>";
+        if (res.tool_trace && res.tool_trace.length) {
+          const toolNames = res.tool_trace.map((t) => t.tool).join(", ");
+          html += '<details class="reasoning-box"><summary>Verified Tool Calls (' +
+            esc(res.tool_trace.length) + ": " + esc(toolNames) + ')</summary><pre class="code-out">' +
+            esc(JSON.stringify(res.tool_trace, null, 2)) + "</pre></details>";
+        }
         if (res.reasoning_trace && res.reasoning_trace.length) {
           html += '<details class="reasoning-box"><summary>Model Reasoning Trace (' + esc(res.reasoning_trace.length) + ')</summary><pre class="code-out">' +
             esc(res.reasoning_trace.join("\n---\n")) + "</pre></details>";
-        }
-        if (res.tool_trace && res.tool_trace.length) {
-          html += '<pre class="code-out">' + esc(JSON.stringify(res.tool_trace, null, 2)) + "</pre>";
         }
         out.innerHTML = html;
       } catch (err) {
