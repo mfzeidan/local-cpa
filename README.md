@@ -332,11 +332,12 @@ Have a feature request, bank CSV format, accounting edge case, or merchant pack 
 
 ---
 
-## Professional, Tax & Legal Disclaimer
+## Professional, Tax & Legal Disclaimer — No Warranty & No Liability
 
 **LocalCPA is open-source software built *for* CPAs, EAs, auditors, governmental finance officers, and accounting teams — it is NOT a licensed CPA firm and does NOT provide accounting, tax, audit, attestation, or legal advice.**
 
-- **Complementary to Tax-Filing Software:** LocalCPA prepares tied-out books, Schedule C Lead Sheets, 1099-NEC Prep Worksheets, 1040-ES Planning Worksheets, and immutable CPA workpaper binders — it is not an IRS e-filing engine.
+- **Provided "AS IS" — No Warranty & No Liability:** In accordance with Sections 7 and 8 of the [Apache License 2.0](./LICENSE), this software and all outputs, calculations, lead sheets, reconciliations, and AI/OCR suggestions are provided **"AS IS", WITHOUT WARRANTY OF ANY KIND**, express or implied (including merchantability, fitness for a particular purpose, accuracy, or compliance). **The authors, maintainers, and contributors accept zero liability and shall not be held liable for any direct, indirect, incidental, special, exemplary, or consequential damages** — including tax penalties, interest, audit adjustments, filing errors, misclassifications, data loss, regulatory or `IRC § 7216` compliance failures, or financial losses — arising in any way from the use of this software. You assume 100% of the risk and responsibility for verifying all outputs.
+- **Complementary to Tax-Filing Software:** LocalCPA prepares tied-out books, Tax-Line Lead Sheets (Schedule C, 1120-S, 1065, Schedule E), 1099-NEC Prep Worksheets, 1040-ES Planning Worksheets, and immutable CPA workpaper binders — it is not an IRS e-filing engine.
 - **Tax Calculator Scope (`calc_tax1040` & `1040-ES`):** Uses hardcoded **2025 & 2026** IRS statutory ordinary-income brackets, standard deductions, and OBBBA rules. `calc_tax1040` computes **federal ordinary-income bracket tax only** and explicitly omits the **2026 OBBBA 35%-bracket itemized-deduction benefit cap for 37%-bracket filers (IRC § 68)**, AMT, tax credits, and state/local taxes.
 - **Rate Conventions:** All calculators require unambiguous decimal fractions in `[0, 1]` (e.g., `0.01` for 1%, `0.06` for 6%) or explicit percent strings (e.g., `"1%"`, `"6%"`).
-- All schedules, reconciliations, tax estimates, and draft journal entries must be independently reviewed and approved by a qualified professional before reliance or filing. Licensed under the [Apache License 2.0](./LICENSE).
+- **Independent Professional Review Required:** All schedules, reconciliations, tax estimates, AI/OCR extractions, and draft journal entries must be independently verified and approved by a qualified professional before reliance or filing. Licensed under the [Apache License 2.0](./LICENSE).
