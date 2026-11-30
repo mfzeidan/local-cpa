@@ -377,6 +377,8 @@
 
     const chips = $("ask-starter-chips");
     if (chips) chips.classList.toggle("hidden", !hasClient);
+    const instChips = $("ask-institutional-chips");
+    if (instChips) instChips.classList.toggle("hidden", hasClient);
     const scopeBadge = $("ask-scope-badge");
     if (scopeBadge) {
       if (hasClient) {
@@ -1494,13 +1496,26 @@
       $("llm-onboarding-bar").classList.add("hidden");
     });
 
-    // Prompt starter chips on Tab 6 (Ask)
-    $("ask-starter-chips").addEventListener("click", (e) => {
+    // Prompt starter chips & Cmd/Ctrl+Enter on Tab 6 (Ask)
+    $("tab-ask").addEventListener("click", (e) => {
       const chip = e.target.closest("button.chip-btn[data-prompt]");
       if (!chip) return;
       const input = $("chat-input");
       input.value = chip.dataset.prompt || "";
-      input.focus();
+      const autoSend = $("chat-auto-send-chip") ? $("chat-auto-send-chip").checked : false;
+      const sendBtn = $("chat-send");
+      if (autoSend && sendBtn && !sendBtn.disabled) {
+        sendBtn.click();
+      } else {
+        input.focus();
+      }
+    });
+    $("chat-input").addEventListener("keydown", (e) => {
+      if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+        e.preventDefault();
+        const sendBtn = $("chat-send");
+        if (sendBtn && !sendBtn.disabled) sendBtn.click();
+      }
     });
 
     // New client modal triggers

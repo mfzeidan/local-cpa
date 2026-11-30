@@ -496,7 +496,9 @@ class TestM8SeedDemoHTTPAndStrictCSP(unittest.TestCase):
             'id="classify-allow-lan"',
             'id="chat-allow-lan"',
             'id="chat-no-think"',
+            'id="chat-auto-send-chip"',
             'id="ask-starter-chips"',
+            'id="ask-institutional-chips"',
             "Load Sample Client (Apex Plumbing Demo)",
         ):
             self.assertIn(marker, html)

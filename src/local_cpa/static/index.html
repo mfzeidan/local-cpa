@@ -560,6 +560,10 @@
           Fast laptop mode (disable long thinking chains)
         </label>
         <label class="inline-check">
+          <input type="checkbox" id="chat-auto-send-chip" checked />
+          Auto-run demo question on click
+        </label>
+        <label class="inline-check">
           <input type="checkbox" id="chat-allow-lan" />
           Allow Office LAN Server (e.g. Mac Mini)
         </label>
@@ -569,14 +573,32 @@
         </label>
       </div>
       <div id="llm-detected" class="hint"></div>
+
       <div id="ask-starter-chips" class="starter-chips hidden">
-        <span class="hint">Quick CPA prompts:</span>
-        <button type="button" class="chip-btn" data-prompt="Which vendors need a 2026 1099-NEC or W-9?">Which vendors need a 2026 1099-NEC or W-9?</button>
-        <button type="button" class="chip-btn" data-prompt="Summarize Schedule C net profit &amp; 50% meals add-back">Summarize Schedule C net profit &amp; 50% meals add-back</button>
-        <button type="button" class="chip-btn" data-prompt="What is our 1040-ES safe-harbor quarterly payment?">What is our 1040-ES safe-harbor quarterly payment?</button>
-        <button type="button" class="chip-btn" data-prompt="What items still need review or client answers?">What items still need review or client answers?</button>
+        <span class="hint">Client SMB demo questions:</span>
+        <button type="button" class="chip-btn" data-prompt="For 2026, which vendors require a Form 1099-NEC, who is missing a W-9, and which card payments were excluded under 1099-K?">1099-NEC &amp; Missing W-9s</button>
+        <button type="button" class="chip-btn" data-prompt="Summarize 2026 Schedule C gross receipts, total expenses, Line 31 net profit, and the 50% meals M-1 add-back.">Schedule C + 50% Meals Bridge</button>
+        <button type="button" class="chip-btn" data-prompt="What is the 2026 Form 1040-ES safe-harbor quarterly payment, how much has been paid so far, and what remains due?">1040-ES Safe-Harbor Payment</button>
+        <button type="button" class="chip-btn" data-prompt="Compare full-year 2026 Book Net Income vs. Tax-Deductible Net Income and list the top expense accounts.">Book vs. Tax P&amp;L</button>
+        <button type="button" class="chip-btn" data-prompt="Show the year-end 2026 Balance Sheet (Assets = Liabilities + Equity) and total owner draws.">Balance Sheet &amp; Owner Draws</button>
+        <button type="button" class="chip-btn" data-prompt="Which transactions still need CPA review, have $2,500 de minimis capitalization flags, or are waiting on client answers?">Open Review &amp; $2,500 De Minimis</button>
+        <button type="button" class="chip-btn" data-prompt="Compare Q1 2026 (2026-01-01 to 2026-03-31) Profit &amp; Loss against full-year 2026 performance.">Q1 vs. Full-Year P&amp;L</button>
+        <button type="button" class="chip-btn" data-prompt="Which bank and credit card statements are reconciled so far, and what unreviewed items remain?">Reconciliation Status</button>
       </div>
-      <label for="chat-input">Ask an accounting, Schedule C, 1099-NEC, 1040-ES, GASB, or Single Audit question</label>
+
+      <div id="ask-institutional-chips" class="starter-chips">
+        <span class="hint">Institutional / Calculator demo questions:</span>
+        <button type="button" class="chip-btn" data-prompt="Calculate an ASC 842 operating lease commencement JE and amortization schedule for a 5-year lease with $50,000 annual payments, 6% discount rate, paid at period end.">ASC 842 Lease Schedule</button>
+        <button type="button" class="chip-btn" data-prompt="Under the 2024 OMB 2 CFR Part 200 revision, if an entity expends $12,000,000 in federal awards and is a low-risk auditee, what is the Type A threshold and required percentage-of-coverage?">OMB Single Audit (2 CFR 200)</button>
+        <button type="button" class="chip-btn" data-prompt="Compute 2026 Schedule SE tax and IRC § 199A QBI deduction for a single non-SSTB consultant with $160,000 net Schedule C profit and $140,000 taxable income before QBI.">2026 QBI § 199A + SE Tax</button>
+        <button type="button" class="chip-btn" data-prompt="Compute 2026 federal ordinary income tax for a Married Filing Jointly couple with $320,000 wages, $38,000 state and local taxes paid, and $18,000 charitable gifts.">2026 Form 1040 + OBBBA SALT</button>
+        <button type="button" class="chip-btn" data-prompt="For a 3-year municipal GASB 96 SBITA ($40,000/yr at 4% rate) with $5,000 preliminary project cost, $12,000 initial implementation, and $3,000 training, what is capitalized vs. expensed?">GASB 96 SBITA</button>
+        <button type="button" class="chip-btn" data-prompt="Compute a Monetary Unit Sample (AU-C 530) for a $2,500,000 AR population with $75,000 tolerable misstatement, $10,000 expected misstatement, and 5% risk of incorrect acceptance.">AU-C 530 MUS Sample</button>
+        <button type="button" class="chip-btn" data-prompt="Generate the IRS Pub. 946 MACRS 5-year Half-Year depreciation schedule for $85,000 of plumbing service equipment.">MACRS 5-Yr Depreciation</button>
+        <button type="button" class="btn btn-accent-sm" data-action="seed-demo">Switch to Apex Plumbing Client →</button>
+      </div>
+
+      <label for="chat-input">Ask an accounting, Schedule C, 1099-NEC, 1040-ES, GASB, or Single Audit question (Cmd/Ctrl+Enter to send)</label>
       <textarea id="chat-input" class="textarea-sm" placeholder="e.g. Which vendors need a 2026 1099-NEC or W-9? Or summarize Schedule C net profit and 50% meals add-back."></textarea>
       <div class="btn-row mt-10">
         <button type="button" class="btn btn-primary" id="chat-send">Ask Local LLM</button>
