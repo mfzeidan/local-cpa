@@ -12,7 +12,7 @@
 
 *Keep the math out of the AI's head. Turn messy client bank and card statements into reconciled, tied-out, Schedule C–mapped workpapers on `127.0.0.1` — with zero third-party cloud disclosure and zero per-client SaaS fees.*
 
-[Quickstart](#quickstart-3-easy-ways-to-use-localcpa) · [Small Business CPA Workbench](#small-business-cpa-write-up-workbench-v03) · [3-Tier Hardware Model](#3-tier-local-hardware-model-no-gpu-gatekeeping) · [38 Institutional Tools](#whats-included-38-deterministic-tools) · [Benchmarks](#why-local-tools-beat-fine-tuning-reproducible-benchmarks) · [Privacy & IRC § 7216](#privacy--security-architecture)
+[Quickstart](#quickstart-3-easy-ways-to-use-localcpa) · [Small Business CPA Workbench](#small-business-cpa-write-up-workbench-v03) · [3-Tier Hardware Model](#3-tier-local-hardware-model-no-gpu-gatekeeping) · [38 Institutional Tools](#whats-included-38-deterministic-tools) · [Benchmarks](#reproducible-local-benchmarks) · [Privacy & IRC § 7216](#privacy--security-architecture)
 
 </div>
 
@@ -159,13 +159,29 @@ By default, `local-cpa mcp` / `local-cpa-mcp` blocks direct ledger write tools (
 
 ---
 
-## Why Local Tools Beat Fine-Tuning (Reproducible Benchmarks)
+## Reproducible Local Benchmarks
 
-> **Reproduce It Yourself:** All 30 original adversarial CPA/GASB/Tax traps, the synthetic 12-month SMB write-up benchmark (`benchmarks/smb_writeup_bench.py`), and archived JSON receipts are bundled in [`benchmarks/red_team_30.py`](./benchmarks/red_team_30.py), [`benchmarks/README.md`](./benchmarks/README.md), and [`benchmarks/results/fair_8k_public_summary.json`](./benchmarks/results/fair_8k_public_summary.json).
+> **Reproduce It Yourself:** The 12-month SMB write-up benchmark (`benchmarks/smb_writeup_bench.py`), 30-case CPA/GASB/Tax stress test (`benchmarks/red_team_30.py`), and archived JSON receipts are all bundled in [`benchmarks/README.md`](./benchmarks/README.md).
 
-Before building LocalCPA, we evaluated untouched open-weight models (`Qwen3-14B`, `Qwen3.8-27B`) against our own domain fine-tunes (`v2`, `v3-SFT`) under an `8,192`-token output budget (RTX PRO 4500 Blackwell, `llama.cpp`):
+### 16 GB Laptop SMB Write-Up & Read-Only `Ask` (Ollama, Apple Silicon)
 
-**1. Base-Model Reasoning — MMLU Professional Accounting (`N = 285` unseen CPA Qs, zero tools):**
+Verified live on a standard **16 GB MacBook Air** against the 257-row `Apex Plumbing & Drain LLC` checking + credit-card dataset (archived receipt: [`benchmarks/results/smb_writeup_apple_silicon_16gb.json`](./benchmarks/results/smb_writeup_apple_silicon_16gb.json)):
+
+| Stock Ollama Model | RAM Footprint | Uncovered Payee Classification (`N=10` groups) | Commingled `OWNER_DRAW` Recall | Batch Runtime | Read-Only `Ask` (`SMB_ASK_TOOLS`) |
+|---|---:|---:|---:|---:|---|
+| **`qwen3:8b`** *(Recommended 16 GB all-rounder)* | `5.2 GB` | **`9/10` (`90%`)** acceptable (`7/10` strict) | `3/3` (`100%`) | `63.0s` (`10` calls) | **`3/3` exact** in **`12.9s–24.8s`** (`think=false`) |
+| **`qwen3:4b`** *(Ultra-lightweight)* | `2.5 GB` | **`10/10` (`100%`)** acceptable (`7/10` strict) | `3/3` (`100%`) | **`39.0s`** (`10` calls) | **`3/3` exact** |
+
+*(Deterministic Python handles all `$0.00` CSV tie-outs, transfer pairing, guardrails, and Schedule C / 1099-NEC math. Every LLM suggestion stays in `needs_review` for CPA sign-off — zero autonomous ledger posting.)*
+
+### Why Deterministic Tools + Stock Models Beat Fine-Tuning
+
+Before building LocalCPA, we tested our own domain fine-tunes (`14B SFT + GRPO`) against stock open-weight models (`Qwen3-14B`, `Qwen3.8-27B`) on **MMLU Professional Accounting (`N = 285`)** and a 30-case adversarial CPA/GASB/Tax stress test. Heavy fine-tuning degraded broad accounting reasoning (`87.4% → 67.0%`) and taught the model to fabricate missing inputs just to call tools. Keeping all calculations in **model-agnostic deterministic tools** lets you drop in stronger stock models and update IRS/OMB tables without retraining.
+
+<details>
+<summary>View archived MMLU-285 &amp; Red-Team-30 tables (<code>fair_8k_public_summary.json</code>)</summary>
+
+**MMLU Professional Accounting (`N = 285` unseen CPA Qs, zero tools, `8K` budget):**
 
 | Base Model *(Zero Tools)* | Overall Accuracy | Finished Qs | Cutoffs *(Hit 8K)* |
 |---|---:|---:|---:|
@@ -174,7 +190,7 @@ Before building LocalCPA, we evaluated untouched open-weight models (`Qwen3-14B`
 | Fine-Tuned `14B v2` *(SFT + GRPO)* | `75.4%` (`215/285`) | `76.0%` (`215/283`) | `2` |
 | Fine-Tuned `14B v3-SFT` *(12.3k rows)* | `67.0%` (`191/285`) | `67.5%` (`191/283`) | `2` |
 
-**2. Directional Adversarial Stress Test — Hand-Written Red-Team-30 (`N = 30`):**
+**Directional Adversarial Stress Test — Red-Team-30 (`N = 30`, see [`benchmarks/README.md`](./benchmarks/README.md) for methodology notes):**
 
 | Model & Mode | Core-Correct (`N=30`) | Strict Pass (`N=30`) |
 |---|---:|---:|
@@ -184,21 +200,7 @@ Before building LocalCPA, we evaluated untouched open-weight models (`Qwen3-14B`
 | Fine-Tuned `14B v2` *(SFT + GRPO)* + Tools & Prompt | `20/30` (`66.7%`) | `7/30` (`23.3%`) |
 | Fine-Tuned `14B v3-SFT` *(12.3k rows)* + Tools & Prompt | `16/30` (`53.3%`) | `6/30` (`20.0%`) |
 
-**What this showed (and honest caveats):**
-- **Heavy template fine-tuning eroded broad CPA reasoning (`87.4% → 67.0%` on MMLU-285) and taught the model to fabricate missing inputs just to call tools** (dropping `v3-SFT` to `6/30` strict on Red-Team-30).
-- Keeping calculations in **model-agnostic deterministic tools** lets you adopt stronger stock models and update IRS/OMB tables without retraining.
-- *Methodological note:* Red-Team-30 (`N = 30`) is a directional stress test (not statistically powered for small deltas like `27/30` vs. `24/30`, `p = 0.47`). In the archived runs above, tools mode also included the LocalCPA system prompt (which previously listed missing-input examples) at `4K` tokens while naked mode used no prompt at `8K` tokens; `benchmarks/red_team_30.py` and `cpa_system_prompt.md` have now been updated to use an identical generic system prompt and `8K` budget in both `--naked` and `--with-tools` modes (see [`benchmarks/README.md`](./benchmarks/README.md)).
-
-**3. Small-Model Laptop Benchmark — 12-Month SMB Write-Up & Read-Only `Ask` (`16 GB` MacBook Air, Ollama):**
-
-Verified live on a standard **16 GB Apple Silicon MacBook Air** (`benchmarks/smb_writeup_bench.py`, 257-row `Apex Plumbing & Drain LLC` checking + card dataset; archived receipt in [`benchmarks/results/smb_writeup_apple_silicon_16gb.json`](./benchmarks/results/smb_writeup_apple_silicon_16gb.json)):
-
-| Stock Ollama Model | RAM Footprint | Uncovered Payee Classification (`N=10` groups) | Commingled `OWNER_DRAW` Recall | Batch Runtime | Read-Only `Ask` (`SMB_ASK_TOOLS`) |
-|---|---:|---:|---:|---:|---|
-| **`qwen3:8b`** *(Recommended 16 GB all-rounder)* | `5.2 GB` | **`9/10` (`90%`)** acceptable (`7/10` strict) | `3/3` (`100%`) | `63.0s` (`10` calls) | **`3/3` exact** in **`12.9s–24.8s`** (`think=false`) |
-| **`qwen3:4b`** *(Ultra-lightweight)* | `2.5 GB` | **`10/10` (`100%`)** acceptable (`7/10` strict) | `3/3` (`100%`) | **`39.0s`** (`10` calls) | **`3/3` exact** (`54s–221s` on Ollama thinking tag) |
-
-*(Every LLM-suggested transaction stays in `needs_review` for CPA sign-off — zero autonomous ledger posting.)*
+</details>
 
 ---
 
