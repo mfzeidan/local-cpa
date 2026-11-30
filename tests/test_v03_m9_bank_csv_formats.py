@@ -180,8 +180,8 @@ class TestTop8RealWorldBankCsvFormats(unittest.TestCase):
         # Even if card account was created with `positive_inflow`, Amex headers force `positive_outflow`
         amex_csv = (
             "Date,Description,Card Member,Account #,Amount\n"
-            "03/04/2026,\"DELTA AIR LINES\nATLANTA GA\",MARK ZEIDAN,-71004,420.50\n"
-            "03/15/2026,AUTOPAY PAYMENT - THANK YOU,MARK ZEIDAN,-71004,-1000.00\n"
+            "03/04/2026,\"DELTA AIR LINES\nATLANTA GA\",ALEX RIVERA,-71004,420.50\n"
+            "03/15/2026,AUTOPAY PAYMENT - THANK YOU,ALEX RIVERA,-71004,-1000.00\n"
         ).encode("utf-8")
         # Liability opening $1,000.00 + $420.50 charge - $1,000.00 payment = $420.50
         res = import_bank_csv(
@@ -261,9 +261,9 @@ class TestTop8RealWorldBankCsvFormats(unittest.TestCase):
     def test_6_citibank_pending_filter_and_negative_credit_column(self) -> None:
         citi_csv = (
             "Status,Date,Description,Debit,Credit,Member Name\n"
-            "Cleared,05/03/2026,ULINE SHIP SUPPLIES,210.00,,MARK ZEIDAN\n"
-            "Cleared,05/12/2026,ONLINE PAYMENT THANK YOU,,-300.00,MARK ZEIDAN\n"
-            "Pending,05/29/2026,MARRIOTT HOTEL AUTH,499.00,,MARK ZEIDAN\n"
+            "Cleared,05/03/2026,ULINE SHIP SUPPLIES,210.00,,ALEX RIVERA\n"
+            "Cleared,05/12/2026,ONLINE PAYMENT THANK YOU,,-300.00,ALEX RIVERA\n"
+            "Pending,05/29/2026,MARRIOTT HOTEL AUTH,499.00,,ALEX RIVERA\n"
         ).encode("utf-8")
         # Pending $499 is excluded -> Opening $68.40 + $210.00 - $300.00 = -$21.60 (-2160 cents)
         res = import_bank_csv(
