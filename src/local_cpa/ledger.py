@@ -249,6 +249,8 @@ SCHEDULE_C_ACCOUNTS = [
     ("1010", "Operating Checking", "ASSET", "operating"),
     ("1020", "Business Savings", "ASSET", "operating"),
     ("1099", "Transfers Clearing", "ASSET", "operating"),
+    ("1500", "Machinery & Equipment", "ASSET", "capital_asset"),
+    ("1510", "Accumulated Depreciation", "CONTRA_ASSET", "capital_asset"),
     ("2110", "Business Credit Card", "LIABILITY", "operating"),
     ("2200", "Payroll Liabilities", "LIABILITY", "operating"),
     ("2500", "Loans Payable", "LIABILITY", "long_term_debt"),

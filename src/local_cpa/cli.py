@@ -39,9 +39,14 @@ from .reports import (
 )
 from .review import (
     approve_transactions,
+    flag_ask_client,
     get_review_queue,
+    list_vendors,
     mark_owner_draw,
+    mark_transfer,
     post_ready_transactions,
+    split_transaction,
+    upsert_vendor,
 )
 from .schema_smb import set_period_lock
 from .setup_wizard import configure_mcp_client, run_doctor
@@ -51,6 +56,7 @@ from .web import serve_web
 from .workspaces import (
     add_bank_account,
     create_workspace,
+    list_workspace_accounts,
     list_workspaces,
     resolve_workspace_paths,
 )
@@ -154,6 +160,45 @@ def main(argv: Optional[List[str]] = None) -> None:
     sp.add_argument("--slug", required=True)
     sp.add_argument("--status", default=None, choices=["needs_review", "ready", "ask_client", "posted", "excluded_dup"])
     sp.add_argument("--account-id", type=int, default=None)
+    sp.add_argument(
+        "--compact",
+        "--summary",
+        dest="compact",
+        action="store_true",
+        help="Omit verbose per-transaction payloads and show compact payee-group summaries",
+    )
+
+    sp = smb_sub.add_parser("accounts", help="List the client's Chart of Accounts and tax-line mappings")
+    sp.add_argument("--slug", required=True)
+    sp.add_argument("--type", dest="acct_type", default=None, help="Optional filter (e.g. ASSET, EXPENSE, REVENUE, EQUITY)")
+    sp.add_argument("--compact", action="store_true", help="Compact output (code, type, name only)")
+
+    sp = smb_sub.add_parser("vendors", help="List client vendors and W-9 / 1099-NEC status")
+    sp.add_argument("--slug", required=True)
+
+    sp = smb_sub.add_parser("add-vendor", help="Create or update a client vendor (for 1099-NEC / W-9 tracking)")
+    sp.add_argument("--slug", required=True)
+    sp.add_argument("--name", required=True)
+    sp.add_argument(
+        "--tax-class",
+        default="unknown",
+        choices=[
+            "unknown",
+            "individual_sole_prop",
+            "single_member_llc",
+            "partnership_llc",
+            "c_corp",
+            "s_corp",
+            "nonprofit_gov",
+            "tpso_card",
+        ],
+    )
+    sp.add_argument("--w9-status", default="missing", choices=["missing", "requested", "received", "exempt"])
+    sp.add_argument("--tin-last4", default="")
+    sp.add_argument("--legal-or-medical", action="store_true")
+    sp.add_argument("--default-account", default=None)
+    sp.add_argument("--aliases", default=None, help="Comma-separated normalized payee aliases")
+    sp.add_argument("--notes", default="")
 
     sp = smb_sub.add_parser("approve", help="Approve bank transactions to a target GL account")
     sp.add_argument("--slug", required=True)
@@ -163,6 +208,20 @@ def main(argv: Optional[List[str]] = None) -> None:
     sp.add_argument("--create-rule", action="store_true")
     sp.add_argument("--rule-scope", default="client", choices=["client", "firm"])
     sp.add_argument("--auto-approve", action="store_true")
+
+    sp = smb_sub.add_parser("split", help="Split or gross up a bank transaction across multiple GL accounts")
+    sp.add_argument("--slug", required=True)
+    sp.add_argument("--txn-id", type=int, required=True)
+    sp.add_argument(
+        "--lines",
+        required=True,
+        help='JSON array of split lines, e.g. \'[{"account_code":"4010","amount":"2930.50"},{"account_code":"6272","amount":"-85.00"}]\' (accepts "amount" in dollars or exact "signed_cents")',
+    )
+
+    sp = smb_sub.add_parser("approve-transfer", help="Mark a paired cross-account transfer or 1099 clearing transfer as ready")
+    sp.add_argument("--slug", required=True)
+    sp.add_argument("--txn-id", type=int, required=True)
+    sp.add_argument("--paired-txn-id", type=int, default=None, help="Optional offsetting bank_txn ID on another account")
 
     sp = smb_sub.add_parser("owner-draw", help="Mark personal transactions as Owner Draw (3200) or Contribution (3100)")
     sp.add_argument("--slug", required=True)
@@ -199,10 +258,23 @@ def main(argv: Optional[List[str]] = None) -> None:
     sp.add_argument("--slug", required=True)
     sp.add_argument("--format", default="markdown", choices=["markdown", "csv"])
 
+    sp = smb_sub.add_parser("flag-question", help="Flag bank transactions as ask_client with a question for the business owner")
+    sp.add_argument("--slug", required=True)
+    sp.add_argument("--txn-ids", required=True, help="Comma-separated bank_txn IDs (e.g. 1,2)")
+    sp.add_argument("--question", required=True, help="Question to record for the client")
+
     sp = smb_sub.add_parser("classify", help="Run stateless loopback Local LLM classifier on uncovered payee groups")
     sp.add_argument("--slug", required=True)
-    sp.add_argument("--base-url", default="http://127.0.0.1:11434/v1")
-    sp.add_argument("--model", default="qwen3:8b")
+    sp.add_argument(
+        "--base-url",
+        default=None,
+        help="Local LLM OpenAI-compatible base URL (default: auto-detect running Ollama/local server; fallback http://127.0.0.1:11434/v1)",
+    )
+    sp.add_argument(
+        "--model",
+        default=None,
+        help="Local LLM model name (default: auto-detect from local server; fallback qwen3:8b)",
+    )
     sp.add_argument("--max-groups", type=int, default=100)
     sp.add_argument("--allow-private-lan", action="store_true")
 
@@ -426,6 +498,53 @@ def main(argv: Optional[List[str]] = None) -> None:
                 bank_account_id=args.account_id,
                 data_dir=ddir,
             )
+            if args.compact:
+                compact_groups = []
+                for g in res.get("groups", []):
+                    entry = {k: v for k, v in g.items() if k != "transactions"}
+                    paired = [
+                        [t["bank_txn_id"], t["paired_bank_txn_id"]]
+                        for t in g.get("transactions", [])
+                        if t.get("paired_bank_txn_id") is not None
+                    ]
+                    if paired:
+                        entry["paired_links"] = paired
+                    compact_groups.append(entry)
+                res = {
+                    "counts_by_status": res.get("counts_by_status", {}),
+                    "total_groups": res.get("total_groups", len(compact_groups)),
+                    "groups": compact_groups,
+                }
+        elif sc == "accounts":
+            res = list_workspace_accounts(args.slug, acct_type=args.acct_type, data_dir=ddir)
+            if args.compact:
+                print(
+                    json.dumps(
+                        [{"code": a["code"], "type": a["acct_type"], "name": a["name"]} for a in res],
+                        separators=(",", ":"),
+                    )
+                )
+                return
+        elif sc == "vendors":
+            res = list_vendors(args.slug, data_dir=ddir)
+        elif sc == "add-vendor":
+            aliases_list = (
+                [a.strip() for a in args.aliases.split(",") if a.strip()]
+                if args.aliases
+                else None
+            )
+            res = upsert_vendor(
+                args.slug,
+                name=args.name,
+                tax_classification=args.tax_class,
+                w9_status=args.w9_status,
+                tin_last4=args.tin_last4,
+                is_legal_or_medical=args.legal_or_medical,
+                default_account_code=args.default_account,
+                aliases=aliases_list,
+                notes=args.notes,
+                data_dir=ddir,
+            )
         elif sc == "approve":
             res = approve_transactions(
                 args.slug,
@@ -435,6 +554,26 @@ def main(argv: Optional[List[str]] = None) -> None:
                 create_rule=args.create_rule,
                 rule_scope=args.rule_scope,
                 auto_approve_rule=args.auto_approve,
+                data_dir=ddir,
+            )
+        elif sc == "split":
+            raw_lines = json.loads(args.lines)
+            if not isinstance(raw_lines, list):
+                raise ValueError("--lines must be a JSON array of split objects.")
+            norm_splits = []
+            for item in raw_lines:
+                if not isinstance(item, dict):
+                    raise ValueError("Each split line must be a JSON object.")
+                line_copy = dict(item)
+                if "signed_cents" not in line_copy and "amount" in line_copy:
+                    line_copy["signed_cents"] = to_cents(line_copy.pop("amount"))
+                norm_splits.append(line_copy)
+            res = split_transaction(args.slug, args.txn_id, norm_splits, data_dir=ddir)
+        elif sc == "approve-transfer":
+            res = mark_transfer(
+                args.slug,
+                args.txn_id,
+                paired_bank_txn_id=args.paired_txn_id,
                 data_dir=ddir,
             )
         elif sc == "owner-draw":
@@ -477,6 +616,8 @@ def main(argv: Optional[List[str]] = None) -> None:
         elif sc == "ask-client":
             sys.stdout.write(export_ask_client_sheet(args.slug, fmt=args.format, data_dir=ddir))
             return
+        elif sc == "flag-question":
+            res = flag_ask_client(args.slug, _parse_id_csv(args.txn_ids), args.question, data_dir=ddir)
         elif sc == "classify":
             res = classify_uncovered_payees(
                 args.slug,

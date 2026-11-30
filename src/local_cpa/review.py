@@ -610,6 +610,45 @@ def upsert_vendor(
                 (vendor_id,),
             ).fetchall()
         ]
+
+        # Retroactively link vendor_id (and default_account_code when un-suggested) on
+        # existing unposted review rows matching any of this vendor's normalized aliases.
+        retro_linked = 0
+        if stored_aliases:
+            ph = ",".join("?" for _ in stored_aliases)
+            matching_rows = con.execute(
+                f"""
+                SELECT tr.bank_txn_id, tr.target_account_code, tr.suggestion_source
+                FROM txn_review tr
+                JOIN bank_txns bt ON bt.id = tr.bank_txn_id
+                WHERE tr.status IN ('needs_review', 'ask_client')
+                  AND tr.vendor_id IS NULL
+                  AND UPPER(bt.norm_payee) IN ({ph})
+                """,
+                stored_aliases,
+            ).fetchall()
+            for mr in matching_rows:
+                bid = int(mr["bank_txn_id"])
+                if def_acct and (mr["target_account_code"] is None or mr["suggestion_source"] == "none"):
+                    con.execute(
+                        """
+                        UPDATE txn_review
+                        SET vendor_id = ?,
+                            target_account_code = ?,
+                            suggestion_source = 'client_rule',
+                            reason = CASE WHEN reason = '' THEN ? ELSE reason END,
+                            updated_at = ?
+                        WHERE bank_txn_id = ?
+                        """,
+                        (vendor_id, def_acct, f"Linked to vendor {name_clean} default account {def_acct}.", now, bid),
+                    )
+                else:
+                    con.execute(
+                        "UPDATE txn_review SET vendor_id = ?, updated_at = ? WHERE bank_txn_id = ?",
+                        (vendor_id, now, bid),
+                    )
+                retro_linked += 1
+
         con.execute("COMMIT")
         in_tx = False
         return {
@@ -622,6 +661,7 @@ def upsert_vendor(
             "is_legal_or_medical": bool(legal_med),
             "default_account_code": def_acct,
             "aliases": stored_aliases,
+            "retroactively_linked_txns": retro_linked,
             "notes": notes_clean,
             "created_at": created_at,
         }

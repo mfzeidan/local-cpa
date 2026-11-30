@@ -219,6 +219,21 @@ def compute_1099_nec_worksheet(
                 chunk,
             ).fetchall():
                 links_by_entry.setdefault(int(elr["entry_id"]), []).append(dict(elr))
+
+        unposted_stats = con.execute(
+            """
+            SELECT
+                COUNT(*) AS total_unposted,
+                SUM(CASE WHEN tr.vendor_id IS NOT NULL THEN 1 ELSE 0 END) AS vendor_linked_unposted
+            FROM txn_review tr
+            JOIN bank_txns bt ON bt.id = tr.bank_txn_id
+            WHERE tr.status IN ('needs_review', 'ready', 'ask_client')
+              AND bt.txn_date >= ? AND bt.txn_date <= ?
+            """,
+            (start_date, end_date),
+        ).fetchone()
+        unposted_review_count = int(unposted_stats["total_unposted"] or 0) if unposted_stats else 0
+        unposted_vendor_count = int(unposted_stats["vendor_linked_unposted"] or 0) if unposted_stats else 0
     finally:
         con.close()
 
@@ -497,6 +512,14 @@ def compute_1099_nec_worksheet(
             "total_excluded_card_or_tpso_cents": tot_excl,
             "total_excluded_card_or_tpso_amount": from_cents(tot_excl),
             "total_excluded_card_or_tpso_formatted": _fmt_cents(tot_excl),
+            "unposted_review_txns_count": unposted_review_count,
+            "unposted_vendor_linked_count": unposted_vendor_count,
+            "scope_note": (
+                f"1099-NEC worksheet reflects posted ledger entries only; {unposted_review_count} unposted "
+                f"transaction(s) ({unposted_vendor_count} linked to vendors) remain in review for TY{tax_year}."
+                if unposted_review_count > 0
+                else ""
+            ),
         },
     }
 

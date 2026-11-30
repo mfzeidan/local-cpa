@@ -264,6 +264,22 @@ DEFAULT_SCHEDULE_C_TAX_MAP: Dict[str, Dict[str, object]] = {
         "deductibility_bps": 0,
         "track_1099": 0,
     },
+    "1500": {
+        "tax_form": "sched_c",
+        "tax_line": "NONE_balance_sheet",
+        "report_section": "asset",
+        "cash_flow_section": "investing",
+        "deductibility_bps": 0,
+        "track_1099": 0,
+    },
+    "1510": {
+        "tax_form": "sched_c",
+        "tax_line": "NONE_balance_sheet",
+        "report_section": "asset",
+        "cash_flow_section": "investing",
+        "deductibility_bps": 0,
+        "track_1099": 0,
+    },
     "2110": {
         "tax_form": "sched_c",
         "tax_line": "NONE_balance_sheet",

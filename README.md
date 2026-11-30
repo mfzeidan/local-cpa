@@ -45,13 +45,13 @@ flowchart LR
 Built around the real catch-up and monthly write-up loop for Schedule C / single-member LLC clients — **client statements in → reconciled, tied-out, tax-mapped workpapers out**, ready to key into Drake, Lacerte, ProConnect, UltraTax, or open tax-filing engines:
 
 - **Multi-Client Workspaces & Firm Rules:** Isolated per-client SQLite files (`~/.local-cpa/books/<slug>/books.sqlite`, `0600` permissions) plus `~/.local-cpa/firm/firm.sqlite` for cross-client merchant rules and the **Firm Overview Dashboard**.
-- **Exact Integer-Cent Statement Tie-Outs & Continuity:** Stateful CSV intake with saved column & sign presets (`positive_inflow`, `positive_outflow`, `split_dr_cr`), exact `Opening + Σ = Closing` cent verification, prior-statement date/balance continuity checks, cross-batch dedupe, and `duplicate_ordinal` handling so legitimate same-day repeat charges never deadlock intake.
+- **Exact Integer-Cent Statement Tie-Outs & Top-8 Bank CSV Auto-Detection:** Stateful CSV intake with auto-detection & presets for **Chase, Bank of America, Amex, Wells Fargo, Capital One, Citibank, Mercury/Relay, and Stripe/PayPal** (`positive_inflow`, `positive_outflow`, `split_dr_cr`), exact `Opening + Σ = Closing` cent verification, prior-statement date/balance continuity checks, cross-batch dedupe, and `duplicate_ordinal` handling so legitimate same-day repeat charges never deadlock intake.
 - **Built-In CPA Guardrails & Open US Merchant Pack:**
-  - **Transfers & Credit-Card Payments (`XFER`):** Pairs equal-and-opposite legs within `±4` days into one hash-chained journal entry (`XFER:<fp1>:<fp2>`) or routes unmatched legs to `1099 Transfers Clearing`.
+  - **Transfers & Credit-Card Payments (`XFER`):** Pairs equal-and-opposite legs within `±4` days into one hash-chained journal entry (`XFER:<fp1>:<fp2>`), hints `3200 Owner Draw` on transfers mentioning personal accounts, or routes unmatched legs to `1099 Transfers Clearing`.
   - **Commingled Personal Spending (`DRAW`):** 1-keystroke `Owner Draw / Personal` (`3200` / `3100`, 0% tax impact) keeps bank reconciliations exact without polluting Schedule C.
-  - **1099-K Net Processor Gross-Up:** Flags `STRIPE`, `SQUARE`, `SHOPIFY`, `TOAST`, and `PAYPAL` payouts for algebraic mixed-sign gross-up (`+$1,000` Gross Receipts + `-$29` Merchant Fees = `+$971` Cash).
+  - **1099-K Net Processor Gross-Up:** Flags `STRIPE`, `SQUARE` (`SQ *`), `SHOPIFY` (`SP *`), `TOAST` (`TST *`), and `PAYPAL` payouts for algebraic mixed-sign gross-up (`+$1,000` Gross Receipts + `-$29` Merchant Fees = `+$971` Cash).
   - **Split-Required Auto-Approve Blocklist:** Payroll (`GUSTO`, `ADP`, `PAYCHEX`), loans, IRS/state tax payments, checks/ATM, and multi-category retailers (`AMAZON`, `COSTCO`, `WALMART`, `TARGET`, `VENMO`, `ZELLE`) can never receive `auto_approve=1` rules.
-  - **`$2,500` De Minimis Capitalization Flag:** Surfaces large purchases (`>= $2,500`) for `Treas. Reg. § 1.263(a)-1(f)` safe-harbor review.
+  - **`$2,500` De Minimis Capitalization Flag:** Surfaces large purchases (`>= $2,500`) for `Treas. Reg. § 1.263(a)-1(f)` safe-harbor review against `1500 Machinery & Equipment` / `1510 Accumulated Depreciation`.
 - **Keyboard-First Payee-Grouped Review Queue:** Review dozens of transactions per merchant in one decision (`/` account picker, `Enter` approve, `r` approve + save client/firm rule, `d` owner draw, `x` transfer, `s` split/gross-up, `q` ask client). Bulk Accept applies **only** to deterministic `Client Rule`, `Firm Rule`, and `History` hits — never `Local LLM` or `Merchant Pack` suggestions.
 - **Zero-Plug Reconciliations & Period Locks:** Finalize per-account statement reconciliations only when `variance == $0.00`, zero unposted rows remain, and `verify_chain()` passes; `hard_lock` enforces a SQLite trigger blocking backdated inserts.
 - **CPA Workpapers & Year-End Packet (`.zip`):**
@@ -70,7 +70,7 @@ Write-up payee classification is a short-context, `thinking=off`, enum-constrain
 | Tier | Hardware | What Runs | Expected Speed (1,200 txns / ~150 payees) |
 |---|---|---|---|
 | **Tier 0: Deterministic Only** | Any 8 GB Windows/Mac office PC (no LLM installed) | Exact cent tie-outs, continuity checks, transfer pairing, Guardrail detectors, bundled **Open US Merchant Pack**, firm/client rules, keyboard payee-group review, Schedule C Lead Sheet, 1099-NEC & Year-End `.zip` packet | **Instant (`<1s`)**; CPA codes unfamiliar local payees once |
-| **Tier 1: Laptop Local AI** | Standard 16 GB laptop + Ollama / `llama.cpp` (`Qwen3-4B` or `8B`) | Tier 0 + stateless loopback enum-constrained classifier (`thinking=off`, `temperature=0`, logprob / 2-pass calibrated confidence, `llm_runs` cache; **never auto-posts**) | **~1–3 min** |
+| **Tier 1: Laptop Local AI** | Standard 16 GB laptop + Ollama / `llama.cpp` (`Qwen3-4B` or `8B`) | Tier 0 + auto-detected stateless loopback classifier (`thinking=off`, `temperature=0`, labeled JSON enums to prevent 8B code-slip, calibrated logprob / 2-pass confidence, `llm_runs` cache; **never auto-posts**) | **~40s–2 min** |
 | **Tier 2: Office "CPA Box"** | 24–64 GB Mac Mini / Studio or GPU workstation on office LAN | Tier 1 + `Qwen3-14B` / `Qwen3.8-27B` multi-turn read-only `Ask` & technical GAAP/GASB/Tax reasoning | **Seconds** |
 
 ---
@@ -82,9 +82,12 @@ Install once — **zero third-party Python packages required**:
 ```bash
 git clone https://github.com/mfzeidan/local-cpa.git
 cd local-cpa
-pip install -e .
+# Recommended on macOS Homebrew / PEP 668 Python 3.12+: use a virtual environment
+python3 -m venv .venv && .venv/bin/pip install -e .
+# Or run directly from the cloned repo with zero installation:
+# PYTHONPATH=src python3 -m local_cpa web
 # Optional: add PyMuPDF only if you want to ingest IRS PDF publications locally
-# pip install -e '.[pdf]'
+# .venv/bin/pip install -e '.[pdf]'
 ```
 
 ### Option 1 — Offline Browser Workbench *(Easiest for CPAs & Staff)*
@@ -105,13 +108,19 @@ Opens **`http://127.0.0.1:8742`** locally with **strict CSP (zero `'unsafe-inlin
 ### Option 2 — Scriptable CLI *(Small Business Write-Up & Audit Automation)*
 
 ```bash
-# 1. Small Business CPA catch-up write-up workflow (Tier 0 — zero LLM required)
+# 1. Small Business CPA catch-up write-up workflow (Tier 0 — zero LLM required; or add `smb classify` for Tier 1 Ollama)
 local-cpa smb init-client --slug acme-2026 --name "Acme Plumbing LLC" --tax-year 2026 --status mfj --industry "Plumbing"
 local-cpa smb add-account --slug acme-2026 --code 1010 --name "Chase Checking" --kind checking --sign positive_inflow --opening 10000.00 --opening-date 2026-01-01
 local-cpa smb import-csv --slug acme-2026 --account-id 1 jan_checking.csv --opening 10000.00 --closing 12450.75
-local-cpa smb review-queue --slug acme-2026 --status needs_review
+local-cpa smb classify --slug acme-2026                         # optional: auto-detects local Ollama model (127.0.0.1 only)
+local-cpa smb review-queue --slug acme-2026 --status needs_review --compact
+local-cpa smb accounts --slug acme-2026 --compact
+local-cpa smb add-vendor --slug acme-2026 --name "Jane Doe" --tax-class individual_sole_prop --default-account 6110 --aliases "ZELLE PAYMENT TO JANE DOE"
 local-cpa smb approve --slug acme-2026 --txn-ids 1,2 --account 6220 --create-rule --rule-scope firm
+local-cpa smb split --slug acme-2026 --txn-id 4 --lines '[{"account_code":"4010","amount":"1000.00"},{"account_code":"6272","amount":"-29.00"}]'
+local-cpa smb approve-transfer --slug acme-2026 --txn-id 5 --paired-txn-id 12
 local-cpa smb owner-draw --slug acme-2026 --txn-ids 3
+local-cpa smb flag-question --slug acme-2026 --txn-ids 6 --question "Confirm 100% business supplies?"
 local-cpa smb post-ready --slug acme-2026
 local-cpa smb reconcile --slug acme-2026 --account-id 1 --start-date 2026-01-01 --end-date 2026-01-31 --opening 10000.00 --closing 12450.75 --finalize
 local-cpa smb schedule-c --slug acme-2026 --tax-year 2026
@@ -280,7 +289,7 @@ Verified live on a standard **16 GB Apple Silicon MacBook Air** (`benchmarks/smb
 
 ## Community & Contributing
 
-Have a feature request, accounting edge case, or merchant pack addition? Open a **GitHub Issue or Discussion** (see [CONTRIBUTING.md](./CONTRIBUTING.md)) — every PR is tested with `python3 -m unittest discover -s tests -v`.
+Have a feature request, bank CSV format, accounting edge case, or merchant pack addition? Open a **GitHub Issue or Discussion** (see [CONTRIBUTING.md](./CONTRIBUTING.md)) — every PR is tested with `PYTHONPATH=src python3 -m unittest discover -s tests -v`.
 
 ---
 

@@ -1788,7 +1788,7 @@ def serve_web(
         data_dir=data_dir,
     )
     url = f"http://{host}:{srv.server_address[1]}"
-    print(f"LocalCPA Workbench running at {url} (100% local · Ctrl+C to stop)")
+    print(f"LocalCPA Workbench running at {url} (100% local · Ctrl+C to stop)", flush=True)
     if open_browser:
         webbrowser.open(url)
     try:

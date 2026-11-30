@@ -53,6 +53,10 @@ _DATE_RE = re.compile(
     r"|\b\d{1,2}-\d{1,2}-\d{2,4}\b)"
 )
 _STORE_NUM_RE = re.compile(r"(?:\bSTORE\s*#?\s*\d+\b|#\s*\d+[A-Z0-9-]*\b)")
+_REF_TOKEN_RE = re.compile(
+    r"(?:\b(?:ST|REF|TXN|TRN|CONF|AUTH|TRACE|ID)[-:#]\s*[A-Z0-9-]{4,}\b"
+    r"|\b\d{5,}\b)"
+)
 _EDGE_PUNCT_RE = re.compile(r"^[\s\-:,;*]+|[\s\-:,;*]+$")
 _CHECKCARD_WORD_RE = re.compile(r"\bCHECKCARD\b")
 _AWS_RE = re.compile(r"\bAMAZON\s+WEB\s+SERVICES\b")
@@ -80,6 +84,7 @@ _TRANSFER_PATTERNS: Tuple[re.Pattern[str], ...] = (
 _CARD_PAYMENT_INFLOW_RE = re.compile(
     r"\b(?:PAYMENT|AUTOPAY|E-?PAYMENT|THANK\s+YOU|ONLINE\s+PMT|TRANSFER)\b"
 )
+_PERSONAL_TRANSFER_RE = re.compile(r"\bPERSONAL\b")
 
 _TAX_AUTHORITY_PATTERNS: Tuple[re.Pattern[str], ...] = (
     re.compile(r"\bIRS\b"),
@@ -127,8 +132,11 @@ _PROCESSOR_BLOCK_PATTERNS: Tuple[re.Pattern[str], ...] = (
 _PROCESSOR_DEPOSIT_PATTERNS: Tuple[re.Pattern[str], ...] = (
     re.compile(r"\bSTRIPE\b"),
     re.compile(r"\bSQUARE\b"),
+    re.compile(r"(?:^|\b)SQ\s*\*"),
     re.compile(r"\bSHOPIFY\b"),
+    re.compile(r"(?:^|\b)SP\s*\*"),
     re.compile(r"\bTOAST\b"),
+    re.compile(r"(?:^|\b)TST\s*\*"),
     re.compile(r"\bPAYPAL\b"),
 )
 
@@ -181,6 +189,7 @@ def normalize_payee(raw_description: str) -> str:
     s = _PHONE_RE.sub(" ", s)
     s = _DATE_RE.sub(" ", s)
     s = _STORE_NUM_RE.sub(" ", s)
+    s = _REF_TOKEN_RE.sub(" ", s)
     s = " ".join(s.split())
     s = _EDGE_PUNCT_RE.sub("", s).strip()
     s = " ".join(s.split())
@@ -302,13 +311,23 @@ def detect_guardrails(
     )
     if is_transfer:
         flags.append("transfer_or_card_payment")
-        suggested_account_code = "1099"
+        is_personal_xfer = bool(
+            _PERSONAL_TRANSFER_RE.search(norm_upper) or _PERSONAL_TRANSFER_RE.search(raw_upper)
+        )
+        if is_personal_xfer:
+            flags.append("personal_transfer_draw_hint")
+            suggested_account_code = "3100" if signed_cents > 0 else "3200"
+            explanations.append(
+                "Transfer mentioning a personal account detected: likely an Owner Contribution (3100) or Owner Draw (3200) rather than an internal business transfer (1099)."
+            )
+        else:
+            suggested_account_code = "1099"
+            explanations.append(
+                "Transfer or credit-card payment detected: pair with the offsetting bank/card line or route to 1099 Transfers Clearing to avoid double-counting card payoffs as expenses."
+            )
         auto_approve_blocked = True
         if not block_reason:
             block_reason = "Transfer or credit-card payment cannot be auto-approved."
-        explanations.append(
-            "Transfer or credit-card payment detected: pair with the offsetting bank/card line or route to 1099 Transfers Clearing to avoid double-counting card payoffs as expenses."
-        )
 
     # 2. Net payment-processor deposit (positive inflow from Stripe/Square/Shopify/Toast/PayPal)
     is_processor_deposit = (

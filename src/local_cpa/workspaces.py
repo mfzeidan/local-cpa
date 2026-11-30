@@ -541,7 +541,22 @@ def add_bank_account(
                     f"GL account '{code}' has acct_type={acct_row['acct_type']}, "
                     f"incompatible with bank kind={kind_clean!r} (requires {expected_acct_type})."
                 )
-            resolved_name = acct_row["name"]
+            requested_name = account_name.strip() if account_name else ""
+            if requested_name and requested_name != acct_row["name"]:
+                used = con.execute(
+                    "SELECT 1 FROM journal_lines WHERE account_code = ? LIMIT 1",
+                    (code,),
+                ).fetchone()
+                if used is None:
+                    con.execute(
+                        "UPDATE accounts SET name = ? WHERE code = ?",
+                        (requested_name, code),
+                    )
+                    resolved_name = requested_name
+                else:
+                    resolved_name = acct_row["name"]
+            else:
+                resolved_name = acct_row["name"]
 
         now = _utc_now_iso()
         cur = con.execute(
@@ -765,5 +780,77 @@ def store_source_document(
             except OSError:
                 pass
         raise
+    finally:
+        con.close()
+
+
+def list_workspace_accounts(
+    slug: str,
+    *,
+    acct_type: Optional[str] = None,
+    data_dir: Optional[Path] = None,
+) -> List[Dict[str, Any]]:
+    """List the client workspace's Chart of Accounts with Schedule C tax-line metadata."""
+    con = open_workspace_ledger_ro(slug, data_dir=data_dir)
+    try:
+        has_tax_map = (
+            con.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'account_tax_map'"
+            ).fetchone()
+            is not None
+        )
+        where_sql = ""
+        params: List[Any] = []
+        if acct_type:
+            where_sql = "WHERE UPPER(a.acct_type) = ?"
+            params.append(acct_type.strip().upper())
+
+        if has_tax_map:
+            rows = con.execute(
+                f"""
+                SELECT a.code, a.name, a.acct_type, a.normal_side,
+                       COALESCE(tm.tax_line, '') AS tax_line,
+                       COALESCE(tm.report_section, '') AS report_section,
+                       COALESCE(tm.deductibility_bps, 0) AS deductibility_bps,
+                       COALESCE(tm.track_1099, 0) AS track_1099
+                FROM accounts a
+                LEFT JOIN account_tax_map tm ON tm.account_code = a.code
+                {where_sql}
+                ORDER BY a.code ASC
+                """,
+                params,
+            ).fetchall()
+            return [
+                {
+                    "code": r["code"],
+                    "name": r["name"],
+                    "acct_type": r["acct_type"],
+                    "normal_side": r["normal_side"],
+                    "tax_line": r["tax_line"],
+                    "report_section": r["report_section"],
+                    "deductibility_bps": int(r["deductibility_bps"]),
+                    "track_1099": bool(r["track_1099"]),
+                }
+                for r in rows
+            ]
+
+        rows = con.execute(
+            f"""
+            SELECT a.code, a.name, a.acct_type, a.normal_side
+            FROM accounts a
+            {where_sql}
+            ORDER BY a.code ASC
+            """,
+            params,
+        ).fetchall()
+        return [
+            {
+                "code": r["code"],
+                "name": r["name"],
+                "acct_type": r["acct_type"],
+                "normal_side": r["normal_side"],
+            }
+            for r in rows
+        ]
     finally:
         con.close()
