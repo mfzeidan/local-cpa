@@ -864,12 +864,14 @@
       if (!rows.length) {
         $("recon-history-table").innerHTML = '<p class="hint">No statements reconciled yet.</p>';
       } else {
-        let html = "<table><thead><tr><th>Acct</th><th>Period</th><th class=\"num\">Closing</th><th class=\"num\">Variance</th><th>Status</th><th>Head Hash</th></tr></thead><tbody>";
+        let html = "<table><thead><tr><th>Acct</th><th>Period</th><th class=\"num\">Closing</th><th class=\"num\">Variance</th><th>Status</th><th>Preparer / Reviewer</th><th>Head Hash</th></tr></thead><tbody>";
         rows.forEach((r) => {
+          const signoffTxt = (r.prepared_by ? "Prep: " + r.prepared_by : "—") + (r.reviewed_by ? " · Rev: " + r.reviewed_by : "");
           html += "<tr><td><code>" + esc(r.account_code) + "</code></td><td>" + esc(r.period_start + " → " + r.period_end) + "</td>" +
             '<td class="num">' + esc(fmtCents(r.closing_cents)) + "</td>" +
             '<td class="num">' + esc(fmtCents(r.variance_cents)) + "</td>" +
             "<td>" + (r.status === "reconciled" ? '<span class="badge-ok">Reconciled</span>' : '<span class="badge-warn">Draft</span>') + "</td>" +
+            "<td>" + esc(signoffTxt) + "</td>" +
             "<td><code>" + esc(String(r.head_hash || "").slice(0, 12)) + "</code></td></tr>";
         });
         html += "</tbody></table>";
@@ -889,6 +891,7 @@
       const closeCents = parseDollarsToCents($("recon-closing").value);
       if (openCents == null || closeCents == null) throw new Error("Enter opening and closing statement balances.");
       const batchVal = $("recon-batch").value;
+      const reconActor = ($("recon-actor-name") ? $("recon-actor-name").value.trim() : "") || "cpa";
       const payload = {
         slug: STATE.activeSlug,
         bank_account_id: baId,
@@ -897,6 +900,8 @@
         opening_cents: openCents,
         closing_cents: closeCents,
         batch_id: batchVal ? parseInt(batchVal, 10) : null,
+        reconciled_by: reconActor,
+        prepared_by: reconActor,
         note: $("recon-note").value.trim(),
       };
       const endpoint = finalize ? "/api/smb/reconcile/finalize" : "/api/smb/reconcile/compute";
@@ -941,8 +946,12 @@
 
     try {
       if (STATE.activeReport === "schedule-c") {
-        const d = await api("/api/smb/reports/schedule-c?slug=" + slug + "&tax_year=" + encodeURIComponent(ty));
-        renderScheduleC(d);
+        const d = await api("/api/smb/reports/lead-sheet?slug=" + slug + "&tax_year=" + encodeURIComponent(ty));
+        if (!d.template || d.template === "schedule-c-cash") {
+          renderScheduleC(d);
+        } else {
+          renderEntityLeadSheet(d);
+        }
       } else if (STATE.activeReport === "pnl") {
         const d = await api("/api/smb/reports/pnl?slug=" + slug + "&start_date=" + encodeURIComponent(sdate) + "&end_date=" + encodeURIComponent(edate));
         renderPnL(d);
@@ -959,6 +968,58 @@
     } catch (err) {
       box.innerHTML = '<div class="banner banner-err">' + esc(err.message) + "</div>";
     }
+  }
+
+  function renderEntityLeadSheet(d) {
+    const bridge = d.book_to_tax_bridge || {};
+    const rowsHtml = (d.lines || []).length
+      ? d.lines.map((ln) =>
+          "<tr><td><strong>Line " + esc(ln.form_line) + "</strong></td>" +
+          "<td>" + esc(ln.part) + "</td>" +
+          "<td>" + esc(ln.label) + "</td>" +
+          '<td class="num">' + esc(ln.book_formatted) + "</td>" +
+          '<td class="num">' + esc(ln.disallowed_formatted) + "</td>" +
+          '<td class="num"><strong>' + esc(ln.tax_formatted) + "</strong></td>" +
+          '<td class="num">' + esc(ln.entry_count) + "</td></tr>"
+        ).join("")
+      : '<tr><td colspan="7" class="hint">No posted activity for this tax year.</td></tr>';
+
+    let propHtml = "";
+    if (d.template === "schedule-e-rental" && (d.properties || []).length) {
+      propHtml = '<h3 class="mt-14">Per-Property Schedule E Breakdown</h3>' +
+        '<table class="data-table"><thead><tr><th>Property</th><th class="num">Rents (L3)</th><th class="num">Depreciation (L18)</th><th class="num">Total Expenses (L20)</th><th class="num">Net Rental (L21)</th></tr></thead><tbody>' +
+        d.properties.map((p) =>
+          "<tr><td><strong>" + esc(p.fund_code) + "</strong> — " + esc(p.property_name) + "</td>" +
+          '<td class="num">' + esc(p.line_3_rents_received_formatted) + "</td>" +
+          '<td class="num">' + esc(p.line_18_depreciation_formatted) + "</td>" +
+          '<td class="num">' + esc(p.line_20_total_expenses_formatted) + "</td>" +
+          '<td class="num"><strong>' + esc(p.line_21_net_rental_income_formatted) + "</strong></td></tr>"
+        ).join("") + "</tbody></table>";
+    }
+
+    const eqMemo = d.shareholder_equity_memo || d.partner_capital_memo || d.owner_equity_memo || null;
+    const eqHtml = eqMemo
+      ? '<div class="banner banner-info mt-14"><strong>Equity / Capital Memo:</strong> ' + esc(eqMemo.note || "") + "</div>"
+      : "";
+
+    const badge = bridge.reconciles
+      ? '<span class="badge badge-ok">M-1 BRIDGE RECONCILED</span>'
+      : '<span class="badge badge-err">M-1 BRIDGE VARIANCE</span>';
+
+    $("report-output-container").innerHTML =
+      '<div class="card-head"><div><h2>' + esc(d.form || "Entity Tax Lead Sheet") + " (" + esc(d.tax_year) + ")</h2>" +
+      '<p class="hint">' + esc(d.display_name) + " · Template: " + esc(d.template) + " · Net Tax Income: <strong>" + esc(d.tax_net_income_formatted) + "</strong></p></div><div>" + badge + "</div></div>" +
+      '<table class="data-table"><thead><tr><th>Line</th><th>Part</th><th>Description</th><th class="num">Book</th><th class="num">Disallowed</th><th class="num">Tax Return</th><th class="num">Entries</th></tr></thead><tbody>' +
+      rowsHtml +
+      '<tr class="row-total"><td colspan="5">Reconciled Tax Net Income / (Loss)</td><td class="num">' + esc(d.tax_net_income_formatted) + "</td><td></td></tr></tbody></table>" +
+      propHtml +
+      '<h3 class="mt-14">Book-to-Tax M-1 Bridge</h3>' +
+      '<table class="data-table"><tbody>' +
+      '<tr><td>Book Net Income</td><td class="num">' + esc(bridge.book_net_income_formatted) + "</td></tr>" +
+      '<tr><td>Add-Back: 50% Meals Disallowed (IRC § 274(n))</td><td class="num">' + esc(bridge.meals_50pct_disallowed_formatted) + "</td></tr>" +
+      '<tr><td>Add-Back: Nondeductible Penalties (IRC § 162(f))</td><td class="num">' + esc(bridge.nondeductible_penalties_formatted) + "</td></tr>" +
+      '<tr class="row-total"><td>Reconciled Tax Net Income</td><td class="num">' + esc(d.tax_net_income_formatted) + "</td></tr>" +
+      "</tbody></table>" + eqHtml;
   }
 
   function renderCashFlowDirect(d) {
@@ -1579,6 +1640,7 @@
         const res = await api("/api/smb/workspaces", {
           slug: $("nc-slug").value.trim(),
           display_name: $("nc-name").value.trim(),
+          template: $("nc-template") ? $("nc-template").value : "schedule-c-cash",
           tax_year: parseInt($("nc-year").value, 10),
           filing_status: $("nc-status").value,
           industry: $("nc-industry").value.trim(),
@@ -1789,7 +1851,11 @@
               ).join("");
             }
           }
-          html += '<tr><td>' + esc(r.filename) + '</td><td class="num">' + amtTxt + '</td><td>' + esc(r.receipt_date || "—") + '</td><td>' + statusHtml + '</td></tr>';
+          const isImage = r.mime_type === "image/png" || r.mime_type === "image/jpeg";
+          const ocrBtn = isImage
+            ? ' <button type="button" class="btn btn-sec btn-xs" data-action="ocr-receipt" data-receipt-id="' + esc(r.receipt_id) + '">OCR (Local Vision)</button>'
+            : "";
+          html += '<tr><td>' + esc(r.filename) + ocrBtn + '</td><td class="num">' + amtTxt + '</td><td>' + esc(r.receipt_date || "—") + '</td><td>' + statusHtml + '</td></tr>';
         });
         html += "</tbody></table>";
         box.innerHTML = html;
@@ -1804,6 +1870,35 @@
 
     if ($("receipt-matches-container")) {
       $("receipt-matches-container").addEventListener("click", async (e) => {
+        const ocrBtn = e.target.closest('button[data-action="ocr-receipt"]');
+        if (ocrBtn && STATE.activeSlug) {
+          const banner = $("receipt-status-banner");
+          if (banner) {
+            banner.className = "banner banner-info mt-10";
+            banner.textContent = "Running loopback-only Local Vision OCR on receipt #" + ocrBtn.dataset.receiptId + "...";
+            banner.classList.remove("hidden");
+          }
+          try {
+            const res = await api("/api/smb/receipts/ocr", {
+              slug: STATE.activeSlug,
+              receipt_id: parseInt(ocrBtn.dataset.receiptId, 10),
+            });
+            const ext = res.extracted || {};
+            if (banner) {
+              banner.className = "banner banner-ok mt-10";
+              banner.textContent = "OCR (" + res.model + ") extracted: " + (ext.vendor_name || "Unknown vendor") + " · $" + (ext.total_amount || "—") + " · " + (ext.receipt_date || "no date") + ". Review matches below.";
+              banner.classList.remove("hidden");
+            }
+            await loadReceiptsAndMatches();
+          } catch (err) {
+            if (banner) {
+              banner.className = "banner banner-err mt-10";
+              banner.textContent = "Local Vision OCR unavailable: " + err.message;
+              banner.classList.remove("hidden");
+            }
+          }
+          return;
+        }
         const btn = e.target.closest('button[data-action="attach-receipt"]');
         if (!btn || !STATE.activeSlug) return;
         const banner = $("receipt-status-banner");
@@ -2153,6 +2248,104 @@
     });
     $("btn-recon-compute").addEventListener("click", () => runReconcileAction(false));
     $("btn-recon-finalize").addEventListener("click", () => runReconcileAction(true));
+    if ($("btn-recon-draft")) {
+      $("btn-recon-draft").addEventListener("click", async () => {
+        if (!STATE.activeSlug) return;
+        try {
+          const baId = parseInt($("recon-account").value, 10);
+          const openCents = parseDollarsToCents($("recon-opening").value);
+          const closeCents = parseDollarsToCents($("recon-closing").value);
+          const actor = ($("recon-actor-name") ? $("recon-actor-name").value.trim() : "") || "cpa";
+          await api("/api/smb/reconcile/draft", {
+            slug: STATE.activeSlug,
+            bank_account_id: baId,
+            period_start: $("recon-start").value,
+            period_end: $("recon-end").value,
+            opening_cents: openCents,
+            closing_cents: closeCents,
+            prepared_by: actor,
+            note: $("recon-note").value.trim(),
+          });
+          showBanner("Draft reconciliation saved by preparer '" + actor + "'.", "ok");
+          await loadReconcileTab();
+        } catch (err) {
+          showBanner("Draft reconciliation failed: " + err.message, "err");
+        }
+      });
+    }
+    if ($("btn-recon-signoff")) {
+      $("btn-recon-signoff").addEventListener("click", async () => {
+        if (!STATE.activeSlug) return;
+        try {
+          const baId = parseInt($("recon-account").value, 10);
+          const reviewer = ($("recon-actor-name") ? $("recon-actor-name").value.trim() : "");
+          if (!reviewer) throw new Error("Enter a Reviewer name distinct from the preparer.");
+          await api("/api/smb/reconcile/signoff", {
+            slug: STATE.activeSlug,
+            bank_account_id: baId,
+            period_start: $("recon-start").value,
+            period_end: $("recon-end").value,
+            reviewer,
+            note: $("recon-note").value.trim(),
+          });
+          showBanner("Reviewer '" + reviewer + "' signed off draft reconciliation.", "ok");
+          await loadReconcileTab();
+        } catch (err) {
+          showBanner("Reconciliation sign-off failed: " + err.message, "err");
+        }
+      });
+    }
+    if ($("btn-toggle-signoff-policy")) {
+      $("btn-toggle-signoff-policy").addEventListener("click", async () => {
+        if (!STATE.activeSlug) return;
+        try {
+          const cur = await api("/api/smb/policy?slug=" + encodeURIComponent(STATE.activeSlug));
+          const nextVal = !cur.require_two_step_signoff;
+          const updated = await api("/api/smb/policy", {
+            slug: STATE.activeSlug,
+            require_two_step_signoff: nextVal,
+            actor: ($("review-actor-name") ? $("review-actor-name").value.trim() : "") || "cpa",
+          });
+          const badge = $("signoff-policy-badge");
+          if (badge) {
+            badge.textContent = updated.require_two_step_signoff
+              ? "Two-Step Sign-Off Required"
+              : "Solo CPA Mode (Disabled)";
+            badge.className = updated.require_two_step_signoff ? "badge-warn" : "badge-sec";
+          }
+          showBanner(
+            updated.require_two_step_signoff
+              ? "Enabled Two-Step Sign-Off (Preparer → Reviewer)."
+              : "Disabled Two-Step Sign-Off (Solo CPA Mode).",
+            "ok"
+          );
+        } catch (err) {
+          showBanner("Policy update failed: " + err.message, "err");
+        }
+      });
+    }
+    if ($("btn-review-signoff-ready")) {
+      $("btn-review-signoff-ready").addEventListener("click", async () => {
+        if (!STATE.activeSlug) return;
+        try {
+          const reviewer = ($("review-actor-name") ? $("review-actor-name").value.trim() : "");
+          if (!reviewer) throw new Error("Enter a Reviewer name in the Actor / Reviewer field first.");
+          const q = await api("/api/smb/review-queue?slug=" + encodeURIComponent(STATE.activeSlug) + "&status=ready");
+          const ids = [];
+          (q.groups || []).forEach((g) => (g.bank_txn_ids || []).forEach((id) => ids.push(id)));
+          if (!ids.length) throw new Error("No 'ready' transactions awaiting reviewer sign-off.");
+          const res = await api("/api/smb/review/signoff", {
+            slug: STATE.activeSlug,
+            bank_txn_ids: ids,
+            reviewer,
+          });
+          showBanner("Reviewer '" + reviewer + "' signed off " + res.signed_off_count + " ready transaction(s).", "ok");
+          await loadReviewQueue();
+        } catch (err) {
+          showBanner("Reviewer sign-off failed: " + err.message, "err");
+        }
+      });
+    }
     $("btn-recon-refresh").addEventListener("click", loadReconcileTab);
 
     // Reports subtabs & GL drill-down

@@ -33,9 +33,11 @@ from .primitives import fmt_money
 from .reports import (
     balance_sheet,
     cash_flow_direct,
+    entity_lead_sheet,
     profit_and_loss,
     schedule_c_lead_sheet,
 )
+from .tax_tables import canonical_template_name
 from .schema_smb import get_active_period_lock, has_receipt_attachments_table, has_smb_schema
 from .tax_1099 import compute_1099_nec_worksheet, export_ask_client_sheet
 from .workspaces import (
@@ -86,7 +88,13 @@ def _render_cover_md(
         )
 
     bridge = lead["book_to_tax_bridge"]
-    equity_memo = lead["owner_equity_memo"]
+    tpl_canon = canonical_template_name(lead.get("template") or template)
+    equity_memo = (
+        lead.get("owner_equity_memo")
+        or lead.get("shareholder_equity_memo")
+        or lead.get("partner_capital_memo")
+        or {}
+    )
 
     open_blocker_total = (
         blockers["needs_review_count"]
@@ -118,7 +126,7 @@ def _render_cover_md(
         f"- **Active Period Lock:** {lock_summary}",
         f"- **Balance Sheet Tie-Out:** `{'BALANCED' if bs['balanced'] else 'OUT OF BALANCE'}` "
         f"(Assets {bs['total_assets_formatted']} == L+E {bs['total_liabilities_and_equity_formatted']})",
-        f"- **Schedule C M-1 Bridge:** `{'RECONCILED' if bridge['reconciles'] else 'DISCREPANCY'}`",
+        f"- **Book-to-Tax M-1 Bridge ({lead.get('form', 'Schedule C')}):** `{'RECONCILED' if bridge['reconciles'] else 'DISCREPANCY'}`",
         "",
         "## 2. Open Review & Compliance Blockers",
         "",
@@ -132,26 +140,188 @@ def _render_cover_md(
         f"| 1099-NEC Vendors Missing W-9 (`w9_chase_list`) | {blockers['missing_w9_1099_count']} |",
         f"| Unmapped Payees on 1099-Tracked Accounts | {blockers['unmapped_1099_payees_count']} |",
         "",
-        "## 3. Schedule C & 1099-NEC Executive Summary",
-        "",
-        "| Metric | Amount |",
-        "|---|---:|",
-        f"| Schedule C Line 1 — Gross Receipts | {lead['line_1_gross_receipts_formatted']} |",
-        f"| Schedule C Line 2 — Returns & Allowances | {lead['line_2_returns_allowances_formatted']} |",
-        f"| Schedule C Line 4 — Cost of Goods Sold | {lead['line_4_cogs_formatted']} |",
-        f"| Schedule C Line 7 — Gross Income | {lead['line_7_gross_income_formatted']} |",
-        f"| Schedule C Line 28 — Total Deductible Expenses | {lead['line_28_total_expenses_formatted']} |",
-        f"| **Schedule C Line 31 — Tentative Net Profit (Loss)** | **{lead['line_31_tentative_profit_formatted']}** |",
-        f"| Book Net Income (Pre-Tax Adjustments) | {bridge['book_net_income_formatted']} |",
-        f"| Add-Back: 50% Meals Disallowed (`IRC § 274(n)`) | {bridge['meals_50pct_disallowed_formatted']} |",
-        f"| Add-Back: Nondeductible Penalties (`IRC § 162(f)`) | {bridge['nondeductible_penalties_formatted']} |",
-        f"| Memo: Owner Contributions (`3100`, Balance Sheet) | {equity_memo['owner_contributions_formatted']} |",
-        f"| Memo: Owner Draws & Personal (`3200`, Balance Sheet) | {equity_memo['owner_draws_formatted']} |",
-        f"| Memo: Owner Est. Taxes Paid (`3300`, Balance Sheet) | {equity_memo['owner_est_taxes_paid_formatted']} |",
-        f"| 1099-NEC Reportable Vendors (>= {ws_1099['threshold_formatted']}) | {ws_1099['summary']['requires_1099_nec_count']} |",
-        "",
     ]
+    if tpl_canon == "s-corp-1120s":
+        lines.extend(
+            [
+                "## 3. Form 1120-S & 1099-NEC Executive Summary",
+                "",
+                "| Metric | Amount |",
+                "|---|---:|",
+                f"| Form 1120-S Line 1a — Gross Receipts | {lead['line_1a_gross_receipts_formatted']} |",
+                f"| Form 1120-S Line 2 — Cost of Goods Sold | {lead['line_2_cogs_formatted']} |",
+                f"| Form 1120-S Line 6 — Total Income | {lead['line_6_total_income_formatted']} |",
+                f"| Form 1120-S Line 7 — Compensation of Officers | {lead['line_7_officer_comp_formatted']} |",
+                f"| Form 1120-S Line 20 — Total Deductions | {lead['line_20_total_deductions_formatted']} |",
+                f"| **Form 1120-S Line 21 — Ordinary Business Income (Loss)** | **{lead['line_21_ordinary_income_formatted']}** |",
+                f"| Book Net Income (Pre-Tax Adjustments) | {bridge['book_net_income_formatted']} |",
+                f"| M-1 Add-Back: 50% Meals Disallowed (`IRC § 274(n)`) | {bridge['meals_50pct_disallowed_formatted']} |",
+                f"| M-1 Add-Back: Nondeductible Penalties (`IRC § 162(f)`) | {bridge['nondeductible_penalties_formatted']} |",
+                f"| Memo: Shareholder Distributions (`3200`, M-2 / AAA) | {equity_memo.get('shareholder_distributions_formatted', '$0.00')} |",
+                f"| 1099-NEC Reportable Vendors (>= {ws_1099['threshold_formatted']}) | {ws_1099['summary']['requires_1099_nec_count']} |",
+                "",
+            ]
+        )
+    elif tpl_canon == "partnership-1065":
+        lines.extend(
+            [
+                "## 3. Form 1065 & 1099-NEC Executive Summary",
+                "",
+                "| Metric | Amount |",
+                "|---|---:|",
+                f"| Form 1065 Line 1a — Gross Receipts | {lead['line_1a_gross_receipts_formatted']} |",
+                f"| Form 1065 Line 2 — Cost of Goods Sold | {lead['line_2_cogs_formatted']} |",
+                f"| Form 1065 Line 8 — Total Income | {lead['line_8_total_income_formatted']} |",
+                f"| Form 1065 Line 10 — Guaranteed Payments to Partners | {lead['line_10_guaranteed_payments_formatted']} |",
+                f"| Form 1065 Line 21 — Total Deductions | {lead['line_21_total_deductions_formatted']} |",
+                f"| **Form 1065 Line 22 — Ordinary Business Income (Loss)** | **{lead['line_22_ordinary_income_formatted']}** |",
+                f"| Book Net Income (Pre-Tax Adjustments) | {bridge['book_net_income_formatted']} |",
+                f"| M-1 Add-Back: 50% Meals Disallowed (`IRC § 274(n)`) | {bridge['meals_50pct_disallowed_formatted']} |",
+                f"| M-1 Add-Back: Nondeductible Penalties (`IRC § 162(f)`) | {bridge['nondeductible_penalties_formatted']} |",
+                f"| Memo: Partner Distributions (`3200`, M-2) | {equity_memo.get('partner_distributions_formatted', '$0.00')} |",
+                f"| 1099-NEC Reportable Vendors (>= {ws_1099['threshold_formatted']}) | {ws_1099['summary']['requires_1099_nec_count']} |",
+                "",
+            ]
+        )
+    elif tpl_canon == "schedule-e-rental":
+        lines.extend(
+            [
+                "## 3. Schedule E (Rental Real Estate) & 1099-NEC Executive Summary",
+                "",
+                "| Metric | Amount |",
+                "|---|---:|",
+                f"| Properties Reported | {lead['property_count']} |",
+                f"| Schedule E Line 3 — Rents Received | {lead['line_3_rents_received_formatted']} |",
+                f"| Schedule E Line 18 — Depreciation Expense | {lead['line_18_depreciation_formatted']} |",
+                f"| Schedule E Line 20 — Total Expenses | {lead['line_20_total_expenses_formatted']} |",
+                f"| **Schedule E Line 21 — Net Rental Income (Loss)** | **{lead['line_21_net_rental_income_formatted']}** |",
+                f"| Book Net Income (Pre-Tax Adjustments) | {bridge['book_net_income_formatted']} |",
+                f"| Add-Back: 50% Meals Disallowed (`IRC § 274(n)`) | {bridge['meals_50pct_disallowed_formatted']} |",
+                f"| Add-Back: Nondeductible Penalties (`IRC § 162(f)`) | {bridge['nondeductible_penalties_formatted']} |",
+                f"| 1099-NEC Reportable Vendors (>= {ws_1099['threshold_formatted']}) | {ws_1099['summary']['requires_1099_nec_count']} |",
+                "",
+            ]
+        )
+    else:
+        lines.extend(
+            [
+                "## 3. Schedule C & 1099-NEC Executive Summary",
+                "",
+                "| Metric | Amount |",
+                "|---|---:|",
+                f"| Schedule C Line 1 — Gross Receipts | {lead['line_1_gross_receipts_formatted']} |",
+                f"| Schedule C Line 2 — Returns & Allowances | {lead['line_2_returns_allowances_formatted']} |",
+                f"| Schedule C Line 4 — Cost of Goods Sold | {lead['line_4_cogs_formatted']} |",
+                f"| Schedule C Line 7 — Gross Income | {lead['line_7_gross_income_formatted']} |",
+                f"| Schedule C Line 28 — Total Deductible Expenses | {lead['line_28_total_expenses_formatted']} |",
+                f"| **Schedule C Line 31 — Tentative Net Profit (Loss)** | **{lead['line_31_tentative_profit_formatted']}** |",
+                f"| Book Net Income (Pre-Tax Adjustments) | {bridge['book_net_income_formatted']} |",
+                f"| Add-Back: 50% Meals Disallowed (`IRC § 274(n)`) | {bridge['meals_50pct_disallowed_formatted']} |",
+                f"| Add-Back: Nondeductible Penalties (`IRC § 162(f)`) | {bridge['nondeductible_penalties_formatted']} |",
+                f"| Memo: Owner Contributions (`3100`, Balance Sheet) | {equity_memo['owner_contributions_formatted']} |",
+                f"| Memo: Owner Draws & Personal (`3200`, Balance Sheet) | {equity_memo['owner_draws_formatted']} |",
+                f"| Memo: Owner Est. Taxes Paid (`3300`, Balance Sheet) | {equity_memo['owner_est_taxes_paid_formatted']} |",
+                f"| 1099-NEC Reportable Vendors (>= {ws_1099['threshold_formatted']}) | {ws_1099['summary']['requires_1099_nec_count']} |",
+                "",
+            ]
+        )
     return "\n".join(lines)
+
+
+def _render_entity_lead_sheet_md(lead: Dict[str, Any]) -> str:
+    """Render Markdown lead sheet for Form 1120-S, Form 1065, or Schedule E."""
+    tpl = canonical_template_name(lead.get("template") or "")
+    if tpl == "schedule-c-cash":
+        return _render_schedule_c_md(lead)
+    bridge = lead["book_to_tax_bridge"]
+    lines = [
+        f"# {lead.get('form', 'Tax Lead Sheet')} — {_md_escape(lead['display_name'])} (TY{lead['tax_year']})",
+        "",
+        f"- **Period:** `{lead['start_date']}` through `{lead['end_date']}`",
+        f"- **Template:** `{tpl}` | **Fund:** `{lead['fund_code']}`",
+        "",
+        "## Tax-Line Summary",
+        "",
+        "| Line | Part | Description | Book | Disallowed | Tax Return | Entries |",
+        "|---|---|---|---:|---:|---:|---:|",
+    ]
+    for ln in lead.get("lines", []):
+        lines.append(
+            f"| Line {ln['form_line']} | {_md_escape(ln['part'])} | {_md_escape(ln['label'])} "
+            f"| {ln['book_formatted']} | {ln['disallowed_formatted']} | {ln['tax_formatted']} | {ln['entry_count']} |"
+        )
+    lines.extend(
+        [
+            "",
+            f"**Net Tax Income / (Loss):** `{lead.get('tax_net_income_formatted', '$0.00')}`",
+            "",
+            "## Book-to-Tax M-1 Bridge",
+            "",
+            "| Item | Amount |",
+            "|---|---:|",
+            f"| Book Net Income | {bridge['book_net_income_formatted']} |",
+            f"| Add-Back: 50% Meals Disallowed (`IRC § 274(n)`) | {bridge['meals_50pct_disallowed_formatted']} |",
+            f"| Add-Back: Nondeductible Penalties (`IRC § 162(f)`) | {bridge['nondeductible_penalties_formatted']} |",
+            f"| Total Adjustments | {bridge['total_addbacks_formatted']} |",
+            f"| **Reconciled Tax Net Income** (`reconciles={bridge['reconciles']}`) | **{lead.get('tax_net_income_formatted', '$0.00')}** |",
+            "",
+        ]
+    )
+    if tpl == "schedule-e-rental" and lead.get("properties"):
+        lines.extend(
+            [
+                "## Per-Property Schedule E Breakdown",
+                "",
+                "| Property | Rents Received | Depreciation (L18) | Total Expenses (L20) | Net Rental Income (L21) |",
+                "|---|---:|---:|---:|---:|",
+            ]
+        )
+        for prop in lead["properties"]:
+            lines.append(
+                f"| {_md_escape(prop['fund_code'])} ({_md_escape(prop['property_name'])}) "
+                f"| {prop['line_3_rents_received_formatted']} | {prop['line_18_depreciation_formatted']} "
+                f"| {prop['line_20_total_expenses_formatted']} | {prop['line_21_net_rental_income_formatted']} |"
+            )
+        lines.append("")
+    return "\n".join(lines)
+
+
+def _render_entity_lead_sheet_csv(lead: Dict[str, Any]) -> str:
+    """Render formula-safe CSV lead sheet for Form 1120-S, Form 1065, or Schedule E."""
+    tpl = canonical_template_name(lead.get("template") or "")
+    if tpl == "schedule-c-cash":
+        return _render_schedule_c_csv(lead)
+    buf = io.StringIO()
+    writer = csv.writer(buf, lineterminator="\n")
+    writer.writerow(
+        ["Template", "Part", "FormLine", "TaxLine", "Label", "Book", "Disallowed", "TaxReturn", "EntryCount"]
+    )
+    for ln in lead.get("lines", []):
+        writer.writerow(
+            [
+                _csv_safe_cell(tpl),
+                _csv_safe_cell(ln["part"]),
+                _csv_safe_cell(ln["form_line"]),
+                _csv_safe_cell(ln["tax_line"]),
+                _csv_safe_cell(ln["label"]),
+                f"{from_cents(ln['book_cents']):.2f}",
+                f"{from_cents(ln['disallowed_cents']):.2f}",
+                f"{from_cents(ln['tax_cents']):.2f}",
+                str(ln["entry_count"]),
+            ]
+        )
+    return buf.getvalue()
+
+
+def _lead_sheet_filenames(template: str) -> Tuple[str, str]:
+    canon = canonical_template_name(template)
+    if canon == "s-corp-1120s":
+        return "01_FORM_1120S_LEAD_SHEET.md", "01_FORM_1120S_LEAD_SHEET.csv"
+    if canon == "partnership-1065":
+        return "01_FORM_1065_LEAD_SHEET.md", "01_FORM_1065_LEAD_SHEET.csv"
+    if canon == "schedule-e-rental":
+        return "01_SCHEDULE_E_LEAD_SHEET.md", "01_SCHEDULE_E_LEAD_SHEET.csv"
+    return "01_SCHEDULE_C_LEAD_SHEET.md", "01_SCHEDULE_C_LEAD_SHEET.csv"
 
 
 def _render_schedule_c_md(lead: Dict[str, Any]) -> str:
@@ -582,7 +752,11 @@ def build_year_end_packet(
     end_date = f"{tax_year}-12-31"
 
     chain = verify_chain(paths.books_db)
-    lead = schedule_c_lead_sheet(paths.slug, tax_year=tax_year, data_dir=data_dir)
+    ws_tpl = canonical_template_name(ws.get("template") or "schedule-c-cash")
+    if ws_tpl == "schedule-c-cash":
+        lead = schedule_c_lead_sheet(paths.slug, tax_year=tax_year, data_dir=data_dir)
+    else:
+        lead = entity_lead_sheet(paths.slug, tax_year=tax_year, template=ws_tpl, data_dir=data_dir)
     pnl = profit_and_loss(paths.slug, start_date=start_date, end_date=end_date, data_dir=data_dir)
     bs = balance_sheet(
         paths.slug,
@@ -809,13 +983,14 @@ def build_year_end_packet(
         "unmapped_1099_payees_count": len(ws_1099["unmapped_payees"]),
     }
 
+    lead_md_name, lead_csv_name = _lead_sheet_filenames(ws_tpl)
     workpaper_files: List[Tuple[str, bytes]] = [
         (
             "00_COVER_AND_INTEGRITY.md",
             _render_cover_md(ws, tax_year, chain, active_lock, blockers, lead, bs, ws_1099).encode("utf-8"),
         ),
-        ("01_SCHEDULE_C_LEAD_SHEET.md", _render_schedule_c_md(lead).encode("utf-8")),
-        ("01_SCHEDULE_C_LEAD_SHEET.csv", _render_schedule_c_csv(lead).encode("utf-8")),
+        (lead_md_name, _render_entity_lead_sheet_md(lead).encode("utf-8")),
+        (lead_csv_name, _render_entity_lead_sheet_csv(lead).encode("utf-8")),
         ("02_PROFIT_AND_LOSS.md", _render_pnl_md(pnl).encode("utf-8")),
         ("03_BALANCE_SHEET.md", _render_balance_sheet_md(bs).encode("utf-8")),
         ("03b_CASH_FLOW_DIRECT.md", _render_cash_flow_md(cf).encode("utf-8")),

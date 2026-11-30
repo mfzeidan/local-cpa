@@ -59,10 +59,12 @@ from .reconcile import (
     finalize_reconciliation,
     list_reconciliations,
     save_draft_reconciliation,
+    signoff_reconciliation,
 )
 from .reports import (
     balance_sheet,
     cash_flow_direct,
+    entity_lead_sheet,
     estimate_1040_es_safe_harbor,
     firm_overview_dashboard,
     general_ledger_detail,
@@ -83,11 +85,19 @@ from .review import (
     reclass_posted_entry,
     resolve_client_answer,
     reverse_and_reopen_txn,
+    signoff_review_transactions,
     split_transaction,
     upsert_rule,
     upsert_vendor,
 )
-from .schema_smb import ensure_smb_schema, get_active_period_lock, has_smb_schema, set_period_lock
+from .schema_smb import (
+    ensure_smb_schema,
+    get_active_period_lock,
+    get_workspace_policy,
+    has_smb_schema,
+    set_period_lock,
+    set_workspace_policy,
+)
 from .setup_wizard import detect_local_llm_endpoints
 from .smb_chat_tools import (
     SMB_ASK_TOOLS,
@@ -96,6 +106,7 @@ from .smb_chat_tools import (
     seed_demo_workspace,
 )
 from .pdf_intake import PDF_MAGIC, PdfIntakeDependencyError, import_bank_pdf
+from .receipt_ocr import DEFAULT_OLLAMA_URL, ocr_receipt
 from .receipts import (
     ALLOWED_RECEIPT_MIMES,
     attach_receipt,
@@ -1233,6 +1244,14 @@ def create_server(
                 elif p == "/api/smb/vendors":
                     slug = _require_slug_from_qs(qs)
                     self._send_json({"vendors": list_vendors(slug, data_dir=ddir)})
+                elif p == "/api/smb/policy":
+                    slug = _require_slug_from_qs(qs)
+                    con = open_workspace_ledger_ro(slug, data_dir=ddir)
+                    try:
+                        pol = get_workspace_policy(con)
+                    finally:
+                        con.close()
+                    self._send_json({"slug": slug, **pol})
                 elif p == "/api/smb/reconciliations":
                     slug = _require_slug_from_qs(qs)
                     ba_id = _parse_optional_int(_qs_first(qs, "bank_account_id"), "bank_account_id")
@@ -1241,6 +1260,14 @@ def create_server(
                     slug = _require_slug_from_qs(qs)
                     ty = _parse_int_strict(_qs_first(qs, "tax_year", "2026"), "tax_year")
                     self._send_json(schedule_c_lead_sheet(slug, tax_year=ty, data_dir=ddir))
+                elif p in ("/api/smb/reports/lead-sheet", "/api/smb/lead-sheet"):
+                    slug = _require_slug_from_qs(qs)
+                    ty = _parse_int_strict(_qs_first(qs, "tax_year", "2026"), "tax_year")
+                    fund = _qs_first(qs, "fund_code") or None
+                    tpl = _qs_first(qs, "template") or None
+                    self._send_json(
+                        entity_lead_sheet(slug, tax_year=ty, fund_code=fund, template=tpl, data_dir=ddir)
+                    )
                 elif p == "/api/smb/reports/pnl":
                     slug = _require_slug_from_qs(qs)
                     ty = _qs_first(qs, "tax_year", "2026")
@@ -1771,6 +1798,21 @@ def create_server(
                             data_dir=ddir,
                         )
                     )
+                elif p == "/api/smb/review/signoff":
+                    slug = _require_slug_from_body(body)
+                    raw_ids = body.get("bank_txn_ids")
+                    if not isinstance(raw_ids, list) or not raw_ids:
+                        raise ValueError("bank_txn_ids must be a non-empty array of integers.")
+                    txn_ids = [_parse_int_strict(x, "bank_txn_ids") for x in raw_ids]
+                    self._send_json(
+                        signoff_review_transactions(
+                            slug,
+                            txn_ids,
+                            reviewer=str(body.get("reviewer", "")),
+                            note=str(body.get("note", "")),
+                            data_dir=ddir,
+                        )
+                    )
                 elif p == "/api/smb/post-ready":
                     slug = _require_slug_from_body(body)
                     batch_id = _parse_optional_int(body.get("batch_id"), "batch_id")
@@ -1874,6 +1916,7 @@ def create_server(
                                 slug,
                                 ba_id,
                                 reconciled_by=str(body.get("reconciled_by", "cpa")),
+                                prepared_by=body.get("prepared_by"),
                                 note=str(body.get("note", "")),
                                 **common,
                             )
@@ -1888,6 +1931,31 @@ def create_server(
                                 **common,
                             )
                         )
+                elif p == "/api/smb/reconcile/signoff":
+                    slug = _require_slug_from_body(body)
+                    ba_id = _parse_int_strict(body.get("bank_account_id"), "bank_account_id")
+                    self._send_json(
+                        signoff_reconciliation(
+                            slug,
+                            ba_id,
+                            period_start=str(body.get("period_start", "")),
+                            period_end=str(body.get("period_end", "")),
+                            reviewer=str(body.get("reviewer", "")),
+                            note=str(body.get("note", "")),
+                            data_dir=ddir,
+                        )
+                    )
+                elif p == "/api/smb/policy":
+                    slug = _require_slug_from_body(body)
+                    paths = resolve_workspace_paths(slug, data_dir=ddir)
+                    req_flag = bool(body.get("require_two_step_signoff", False))
+                    self._send_json(
+                        set_workspace_policy(
+                            paths.books_db,
+                            require_two_step_signoff=req_flag,
+                            actor=str(body.get("actor", "cpa")),
+                        )
+                    )
                 elif p == "/api/smb/period-lock":
                     slug = _require_slug_from_body(body)
                     paths = resolve_workspace_paths(slug, data_dir=ddir)
@@ -1945,6 +2013,22 @@ def create_server(
                             data_dir=ddir,
                         )
                     )
+                elif p == "/api/smb/receipts/ocr":
+                    slug = _require_slug_from_body(body)
+                    rid = _parse_int_strict(body.get("receipt_id"), "receipt_id")
+                    model = str(body.get("model") or "").strip() or None
+                    base_url = str(body.get("base_url") or DEFAULT_OLLAMA_URL).strip()
+                    win = _parse_int_strict(body.get("window_days", 7), "window_days")
+                    self._send_json(
+                        ocr_receipt(
+                            slug,
+                            rid,
+                            model=model,
+                            base_url=base_url,
+                            window_days=win,
+                            data_dir=ddir,
+                        )
+                    )
                 else:
                     self._send_json({"error": "Not found"}, HTTPStatus.NOT_FOUND)
             except _PayloadTooLargeError as exc:
@@ -1960,6 +2044,8 @@ def create_server(
                     },
                     HTTPStatus.NOT_IMPLEMENTED,
                 )
+            except RuntimeError as exc:
+                self._send_json({"error": str(exc)}, HTTPStatus.SERVICE_UNAVAILABLE)
             except FileNotFoundError as exc:
                 self._send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
             except Exception as exc:

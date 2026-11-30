@@ -36,6 +36,7 @@ from .ledger import (
     validate_iso_date,
 )
 from .schema_smb import ensure_smb_schema, has_smb_schema
+from .tax_tables import canonical_template_name, get_entity_type_for_template
 
 FIRM_SCHEMA_VERSION = "1"
 
@@ -237,8 +238,14 @@ def create_workspace(
     if ein_clean and not re.fullmatch(r"\d{4}", ein_clean):
         raise ValueError("ein_last4 must be empty or exactly 4 digits (never store full EIN/SSN).")
     industry_clean = str(industry).strip()
-    tpl_clean = str(template).strip().lower()
-    is_sched_c = tpl_clean in {"schedule-c-cash", "schedule-c"}
+    canon_tpl = canonical_template_name(template)
+    entity_type = get_entity_type_for_template(canon_tpl)
+    is_cash_smb = canon_tpl in {
+        "schedule-c-cash",
+        "s-corp-1120s",
+        "partnership-1065",
+        "schedule-e-rental",
+    }
 
     paths = resolve_workspace_paths(clean_slug, data_dir=data_dir)
     if paths.books_db.exists():
@@ -248,7 +255,7 @@ def create_workspace(
     paths.documents_dir.mkdir(parents=True, exist_ok=True)
     paths.exports_dir.mkdir(parents=True, exist_ok=True)
 
-    init_info = init_ledger(paths.books_db, template=template)
+    init_info = init_ledger(paths.books_db, template=canon_tpl)
     now = _utc_now_iso()
 
     con = open_ledger(paths.books_db)
@@ -256,11 +263,11 @@ def create_workspace(
     try:
         con.execute("BEGIN IMMEDIATE")
         in_tx = True
-        ensure_smb_schema(con, seed_schedule_c_tax_map=is_sched_c)
+        ensure_smb_schema(con, seed_template=canon_tpl)
         meta_pairs = [
             ("client_slug", clean_slug),
             ("display_name", name_clean),
-            ("template", template),
+            ("template", canon_tpl),
             ("industry", industry_clean),
             ("ein_last4", ein_clean),
             ("created_at", now),
@@ -280,9 +287,9 @@ def create_workspace(
             """,
             (
                 tax_year,
-                "schedule_c" if is_sched_c else "commercial",
+                entity_type,
                 status_clean,
-                "cash" if is_sched_c else "full_accrual",
+                "cash" if is_cash_smb else "full_accrual",
                 now,
             ),
         )
@@ -309,7 +316,7 @@ def create_workspace(
             (
                 clean_slug,
                 name_clean,
-                template,
+                canon_tpl,
                 tax_year,
                 status_clean,
                 industry_clean,
@@ -329,7 +336,8 @@ def create_workspace(
     return {
         "slug": clean_slug,
         "display_name": name_clean,
-        "template": template,
+        "template": canon_tpl,
+        "entity_type": entity_type,
         "tax_year": tax_year,
         "filing_status": status_clean,
         "industry": industry_clean,

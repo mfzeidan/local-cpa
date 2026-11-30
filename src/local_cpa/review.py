@@ -21,7 +21,12 @@ from .ledger import (
     reverse_entry,
     validate_iso_date,
 )
-from .schema_smb import ensure_smb_schema, has_smb_schema
+from .schema_smb import (
+    ensure_smb_schema,
+    get_workspace_policy,
+    has_signoff_columns,
+    has_smb_schema,
+)
 from .workspaces import (
     _firm_db_for,
     open_firm_db,
@@ -156,6 +161,7 @@ def _clean_actor(actor: str) -> str:
 
 
 def _review_snapshot(row: sqlite3.Row) -> Dict[str, Any]:
+    keys = set(row.keys())
     return {
         "status": row["status"],
         "target_account_code": row["target_account_code"],
@@ -170,6 +176,10 @@ def _review_snapshot(row: sqlite3.Row) -> Dict[str, Any]:
         "client_question": row["client_question"],
         "client_answer": row["client_answer"],
         "posted_entry_id": row["posted_entry_id"],
+        "prepared_by": row["prepared_by"] if "prepared_by" in keys else "",
+        "prepared_at": row["prepared_at"] if "prepared_at" in keys else "",
+        "reviewed_by": row["reviewed_by"] if "reviewed_by" in keys else "",
+        "reviewed_at": row["reviewed_at"] if "reviewed_at" in keys else "",
     }
 
 
@@ -209,7 +219,9 @@ def _fetch_txn_and_review(con: sqlite3.Connection, bank_txn_id: int) -> sqlite3.
                tr.status, tr.target_account_code, tr.vendor_id, tr.splits_json,
                tr.paired_bank_txn_id, tr.suggestion_source, tr.confidence, tr.reason,
                tr.guardrail_flags_json, tr.de_minimis_flag, tr.client_question,
-               tr.client_answer, tr.posted_entry_id, tr.updated_at
+               tr.client_answer, tr.posted_entry_id,
+               tr.prepared_by, tr.prepared_at, tr.reviewed_by, tr.reviewed_at,
+               tr.updated_at
         FROM bank_txns bt
         JOIN bank_accounts ba ON ba.id = bt.bank_account_id
         JOIN import_batches ib ON ib.id = bt.batch_id
@@ -370,7 +382,15 @@ def get_review_queue(
         for r in con.execute(count_sql, count_params).fetchall():
             counts_by_status[r["status"]] = int(r["cnt"])
 
-        sql = """
+        policy = get_workspace_policy(con)
+        signoff_cols = has_signoff_columns(con, "txn_review")
+        signoff_select = (
+            ", tr.prepared_by, tr.prepared_at, tr.reviewed_by, tr.reviewed_at"
+            if signoff_cols
+            else ", '' AS prepared_by, '' AS prepared_at, '' AS reviewed_by, '' AS reviewed_at"
+        )
+
+        sql = f"""
             SELECT bt.id AS bank_txn_id, bt.batch_id, bt.bank_account_id,
                    ba.account_code AS bank_account_code, ba.kind AS bank_kind,
                    bt.row_num, bt.txn_date, bt.raw_description, bt.norm_payee,
@@ -382,7 +402,7 @@ def get_review_queue(
                    tr.suggestion_source, tr.confidence, tr.reason,
                    tr.guardrail_flags_json, tr.de_minimis_flag,
                    tr.client_question, tr.client_answer,
-                   tr.posted_entry_id, tr.updated_at
+                   tr.posted_entry_id, tr.updated_at{signoff_select}
             FROM bank_txns bt
             JOIN bank_accounts ba ON ba.id = bt.bank_account_id
             JOIN txn_review tr ON tr.bank_txn_id = bt.id
@@ -434,6 +454,10 @@ def get_review_queue(
             "client_question": r["client_question"],
             "client_answer": r["client_answer"],
             "posted_entry_id": r["posted_entry_id"],
+            "prepared_by": r["prepared_by"] or "",
+            "prepared_at": r["prepared_at"] or "",
+            "reviewed_by": r["reviewed_by"] or "",
+            "reviewed_at": r["reviewed_at"] or "",
             "updated_at": r["updated_at"],
         }
         grouped.setdefault(key, []).append(txn_dict)
@@ -470,6 +494,14 @@ def get_review_queue(
             for fl in t["guardrail_flags"]:
                 flags_set.add(str(fl))
 
+        preparers = sorted({t["prepared_by"] for t in txns if t.get("prepared_by")})
+        reviewers = sorted({t["reviewed_by"] for t in txns if t.get("reviewed_by")})
+        needs_signoff = status == "ready" and any(
+            not t.get("reviewed_by")
+            or (t.get("prepared_by") and t["reviewed_by"].strip().lower() == t["prepared_by"].strip().lower())
+            for t in txns
+        )
+
         groups.append(
             {
                 "norm_payee": payee,
@@ -485,6 +517,9 @@ def get_review_queue(
                 "guardrail_flags": sorted(flags_set),
                 "has_de_minimis_flag": any(t["de_minimis_flag"] for t in txns),
                 "paired_count": sum(1 for t in txns if t["paired_bank_txn_id"] is not None),
+                "prepared_by": preparers[0] if len(preparers) == 1 else (", ".join(preparers) if preparers else ""),
+                "reviewed_by": reviewers[0] if len(reviewers) == 1 else (", ".join(reviewers) if reviewers else ""),
+                "needs_reviewer_signoff": needs_signoff,
                 "transactions": txns,
             }
         )
@@ -499,6 +534,7 @@ def get_review_queue(
 
     return {
         "counts_by_status": counts_by_status,
+        "require_two_step_signoff": bool(policy.get("require_two_step_signoff", False)),
         "total_groups": len(groups),
         "groups": groups,
     }
@@ -1117,10 +1153,14 @@ def approve_transactions(
                     suggestion_source = 'manual',
                     confidence = 1.0,
                     reason = 'Approved by reviewer',
+                    prepared_by = ?,
+                    prepared_at = ?,
+                    reviewed_by = '',
+                    reviewed_at = '',
                     updated_at = ?
                 WHERE bank_txn_id = ?
                 """,
-                (acct_code, final_vid, now, r["bank_txn_id"]),
+                (acct_code, final_vid, actor_clean, now, now, r["bank_txn_id"]),
             )
             after = _review_snapshot(_fetch_txn_and_review(con, r["bank_txn_id"]))
             _log_review_event(con, r["bank_txn_id"], actor_clean, "approve", before, after, now)
@@ -1229,10 +1269,14 @@ def mark_owner_draw(
                     suggestion_source = 'manual',
                     confidence = 1.0,
                     reason = ?,
+                    prepared_by = ?,
+                    prepared_at = ?,
+                    reviewed_by = '',
+                    reviewed_at = '',
                     updated_at = ?
                 WHERE bank_txn_id = ?
                 """,
-                (acct_code, reason, now, r["bank_txn_id"]),
+                (acct_code, reason, actor_clean, now, now, r["bank_txn_id"]),
             )
             after = _review_snapshot(_fetch_txn_and_review(con, r["bank_txn_id"]))
             _log_review_event(con, r["bank_txn_id"], actor_clean, "mark_owner_draw", before, after, now)
@@ -1321,10 +1365,14 @@ def mark_transfer(
                     suggestion_source = 'manual',
                     confidence = 1.0,
                     reason = ?,
+                    prepared_by = ?,
+                    prepared_at = ?,
+                    reviewed_by = '',
+                    reviewed_at = '',
                     updated_at = ?
                 WHERE bank_txn_id = ?
                 """,
-                (pid, f"Paired transfer with bank_txn #{pid}", now, bid),
+                (pid, f"Paired transfer with bank_txn #{pid}", actor_clean, now, now, bid),
             )
             con.execute(
                 """
@@ -1336,10 +1384,14 @@ def mark_transfer(
                     suggestion_source = 'manual',
                     confidence = 1.0,
                     reason = ?,
+                    prepared_by = ?,
+                    prepared_at = ?,
+                    reviewed_by = '',
+                    reviewed_at = '',
                     updated_at = ?
                 WHERE bank_txn_id = ?
                 """,
-                (bid, f"Paired transfer with bank_txn #{bid}", now, pid),
+                (bid, f"Paired transfer with bank_txn #{bid}", actor_clean, now, now, pid),
             )
 
             after_a = _review_snapshot(_fetch_txn_and_review(con, bid))
@@ -1369,10 +1421,14 @@ def mark_transfer(
                 suggestion_source = 'manual',
                 confidence = 1.0,
                 reason = 'Unpaired transfer routed to 1099 Transfers Clearing',
+                prepared_by = ?,
+                prepared_at = ?,
+                reviewed_by = '',
+                reviewed_at = '',
                 updated_at = ?
             WHERE bank_txn_id = ?
             """,
-            (now, bid),
+            (actor_clean, now, now, bid),
         )
         after_a = _review_snapshot(_fetch_txn_and_review(con, bid))
         _log_review_event(con, bid, actor_clean, "mark_transfer_clearing", before_a, after_a, now)
@@ -1476,10 +1532,14 @@ def split_transaction(
                 suggestion_source = 'manual',
                 confidence = 1.0,
                 reason = ?,
+                prepared_by = ?,
+                prepared_at = ?,
+                reviewed_by = '',
+                reviewed_at = '',
                 updated_at = ?
             WHERE bank_txn_id = ?
             """,
-            (splits_json, f"Split across {len(normalized)} accounts", now, bid),
+            (splits_json, f"Split across {len(normalized)} accounts", actor_clean, now, now, bid),
         )
         after = _review_snapshot(_fetch_txn_and_review(con, bid))
         _log_review_event(con, bid, actor_clean, "split", before, after, now)
@@ -1611,10 +1671,14 @@ def resolve_client_answer(
                     suggestion_source = 'manual',
                     confidence = 1.0,
                     reason = ?,
+                    prepared_by = ?,
+                    prepared_at = ?,
+                    reviewed_by = '',
+                    reviewed_at = '',
                     updated_at = ?
                 WHERE bank_txn_id = ?
                 """,
-                (ans_clean, acct_code, final_vid, f"Resolved from client answer: {ans_clean}", now, bid),
+                (ans_clean, acct_code, final_vid, f"Resolved from client answer: {ans_clean}", actor_clean, now, now, bid),
             )
             final_acct = acct_code
         else:
@@ -1751,6 +1815,81 @@ def _propagate_receipt_links(
         )
 
 
+def signoff_review_transactions(
+    slug: str,
+    bank_txn_ids: List[int],
+    *,
+    reviewer: str,
+    note: str = "",
+    data_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """
+    Record independent Reviewer sign-off on one or more `status='ready'` transactions.
+
+    Enforces segregation of duties: `reviewer` must be non-empty and strictly distinct
+    (case-insensitive) from `prepared_by`. Appends an immutable `review_events` row
+    (`action='reviewer_signoff'`) for every signed transaction.
+    """
+    ids = _normalize_id_list(bank_txn_ids)
+    reviewer_clean = str(reviewer or "").strip()
+    if not reviewer_clean:
+        raise ValueError("reviewer name is required for two-step sign-off.")
+    note_clean = str(note or "").strip()
+
+    con = open_workspace_ledger(slug, data_dir=data_dir)
+    in_tx = False
+    try:
+        con.execute("BEGIN IMMEDIATE")
+        in_tx = True
+        ensure_smb_schema(con)
+
+        rows = [_fetch_txn_and_review(con, bid) for bid in ids]
+        for r in rows:
+            if r["status"] != "ready":
+                raise ValueError(
+                    f"bank_txn #{r['bank_txn_id']} has status={r['status']!r}; only 'ready' transactions can receive reviewer sign-off."
+                )
+            prep = str(r["prepared_by"] or "").strip()
+            if prep and prep.lower() == reviewer_clean.lower():
+                raise ValueError(
+                    f"Segregation of duties violation on bank_txn #{r['bank_txn_id']}: "
+                    f"reviewer ({reviewer_clean!r}) must be distinct from preparer ({prep!r})."
+                )
+
+        now = _utc_now_iso()
+        for r in rows:
+            before = _review_snapshot(r)
+            con.execute(
+                """
+                UPDATE txn_review
+                SET reviewed_by = ?,
+                    reviewed_at = ?,
+                    updated_at = ?
+                WHERE bank_txn_id = ?
+                """,
+                (reviewer_clean, now, now, r["bank_txn_id"]),
+            )
+            after = _review_snapshot(_fetch_txn_and_review(con, r["bank_txn_id"]))
+            if note_clean:
+                after["signoff_note"] = note_clean
+            _log_review_event(con, r["bank_txn_id"], reviewer_clean, "reviewer_signoff", before, after, now)
+
+        con.execute("COMMIT")
+        in_tx = False
+        return {
+            "signed_off_count": len(ids),
+            "bank_txn_ids": ids,
+            "reviewer": reviewer_clean,
+            "reviewed_at": now,
+            "note": note_clean,
+        }
+    except Exception:
+        _safe_rollback(con, in_tx)
+        raise
+    finally:
+        con.close()
+
+
 def post_ready_transactions(
     slug: str,
     *,
@@ -1819,7 +1958,9 @@ def post_ready_transactions(
                        tr.status, tr.target_account_code, tr.vendor_id, tr.splits_json,
                        tr.paired_bank_txn_id, tr.suggestion_source, tr.confidence, tr.reason,
                        tr.guardrail_flags_json, tr.de_minimis_flag, tr.client_question,
-                       tr.client_answer, tr.posted_entry_id, tr.updated_at
+                       tr.client_answer, tr.posted_entry_id,
+                       tr.prepared_by, tr.prepared_at, tr.reviewed_by, tr.reviewed_at,
+                       tr.updated_at
                 FROM bank_txns bt
                 JOIN bank_accounts ba ON ba.id = bt.bank_account_id
                 JOIN import_batches ib ON ib.id = bt.batch_id
@@ -1832,6 +1973,29 @@ def post_ready_transactions(
                 params.append(batch_filter)
             sql += " ORDER BY bt.txn_date ASC, bt.id ASC"
             eligible_rows = con.execute(sql, params).fetchall()
+
+        policy = get_workspace_policy(con)
+        if policy.get("require_two_step_signoff", False) and eligible_rows:
+            unsigned_ids: List[int] = []
+            same_actor_ids: List[int] = []
+            for row in eligible_rows:
+                prep = str(row["prepared_by"] or "").strip()
+                rev = str(row["reviewed_by"] or "").strip()
+                if not rev:
+                    unsigned_ids.append(int(row["bank_txn_id"]))
+                elif prep and rev.lower() == prep.lower():
+                    same_actor_ids.append(int(row["bank_txn_id"]))
+            if unsigned_ids or same_actor_ids:
+                parts: List[str] = []
+                if unsigned_ids:
+                    parts.append(f"missing reviewer sign-off on bank_txn(s): {unsigned_ids}")
+                if same_actor_ids:
+                    parts.append(f"preparer and reviewer are identical on bank_txn(s): {same_actor_ids}")
+                raise ValueError(
+                    "Two-step sign-off required by workspace policy before posting: "
+                    + "; ".join(parts)
+                    + ". Run review sign-off by a distinct reviewer first."
+                )
 
         now = _utc_now_iso()
         visited: set[int] = set()

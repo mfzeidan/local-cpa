@@ -76,6 +76,14 @@
       <div class="card">
         <h2>Active Client Checklist</h2>
         <div id="client-checklist-body"></div>
+        <div class="mt-14">
+          <h3>Two-Step Sign-Off Policy (Preparer → Reviewer)</h3>
+          <p class="hint">Optional for multi-person firms: requires a distinct reviewer to sign off ready transactions and reconciliations before posting or finalizing.</p>
+          <div class="btn-row">
+            <span id="signoff-policy-badge" class="badge-sec">Solo CPA Mode (Disabled)</span>
+            <button type="button" class="btn btn-sec" id="btn-toggle-signoff-policy">Toggle Two-Step Sign-Off</button>
+          </div>
+        </div>
       </div>
       <div class="card">
         <h2>Period Lock Controls (Append-Only Audit Trail)</h2>
@@ -241,9 +249,11 @@
             </div>
           </div>
           <div class="btn-row">
+            <input id="review-actor-name" type="text" placeholder="Actor / Reviewer (e.g. Jane CPA)" title="Actor name recorded as preparer or reviewer" />
             <button type="button" class="btn btn-sec" id="btn-pair-transfers">Pair Transfers</button>
             <button type="button" class="btn btn-sec" id="btn-bulk-accept" title="Approves ONLY deterministic Client Rule, Firm Rule, and History suggestions — never LLM or Merchant Pack">Bulk Accept Safe (Rules/History)</button>
             <button type="button" class="btn btn-sec" id="btn-run-classifier">Run Local AI Classifier</button>
+            <button type="button" class="btn btn-sec" id="btn-review-signoff-ready">Reviewer Sign-Off Ready</button>
             <button type="button" class="btn btn-primary" id="btn-post-ready">Post Ready Transactions (<span id="ready-count-badge">0</span>)</button>
           </div>
         </div>
@@ -379,11 +389,17 @@
             <input id="recon-closing" type="text" required placeholder="0.00" />
           </div>
           <div class="span-2">
+            <label for="recon-actor-name">Preparer / Reviewer Name</label>
+            <input id="recon-actor-name" type="text" placeholder="cpa" />
+          </div>
+          <div class="span-2">
             <label for="recon-note">Preparer Sign-Off Note</label>
             <input id="recon-note" type="text" placeholder="Tied to PDF statement ending 12/31" />
           </div>
           <div class="span-2 btn-row">
             <button type="button" class="btn btn-sec" id="btn-recon-compute">1. Compute Tie-Out</button>
+            <button type="button" class="btn btn-sec" id="btn-recon-draft">Save Draft (Preparer)</button>
+            <button type="button" class="btn btn-sec" id="btn-recon-signoff">Reviewer Sign-Off</button>
             <button type="button" class="btn btn-primary" id="btn-recon-finalize" disabled>2. Finalize &amp; Sign Off</button>
           </div>
         </form>
@@ -414,7 +430,7 @@
       <div class="card mb-16">
         <div class="toolbar">
           <div class="subtabs" id="report-subtabs">
-            <button type="button" class="subtab active" data-report="schedule-c">Schedule C Lead Sheet</button>
+            <button type="button" class="subtab active" data-report="schedule-c">Tax Lead Sheet</button>
             <button type="button" class="subtab" data-report="pnl">Profit &amp; Loss (Book vs Tax)</button>
             <button type="button" class="subtab" data-report="balance-sheet">Balance Sheet</button>
             <button type="button" class="subtab" data-report="cash-flow">Cash Flow (Direct)</button>
@@ -760,6 +776,15 @@
       <div>
         <label for="nc-year">Tax Year</label>
         <input id="nc-year" type="number" value="2026" min="2020" max="2035" required />
+      </div>
+      <div>
+        <label for="nc-template">Entity / Tax Template</label>
+        <select id="nc-template">
+          <option value="schedule-c-cash">Schedule C — Sole Prop / Single-Member LLC</option>
+          <option value="s-corp-1120s">Form 1120-S — S-Corporation</option>
+          <option value="partnership-1065">Form 1065 — Partnership / Multi-Member LLC</option>
+          <option value="schedule-e-rental">Schedule E — Rental Real Estate</option>
+        </select>
       </div>
       <div>
         <label for="nc-status">Filing Status</label>

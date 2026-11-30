@@ -294,6 +294,141 @@ SCHEDULE_C_ACCOUNTS = [
     ("6990", "Nondeductible Penalties & Fines", "EXPENSE", "operating"),
 ]
 
+S_CORP_1120S_FUNDS = [("MAIN", "S-Corporation Operating Entity (Form 1120-S)", "commercial", "cash")]
+S_CORP_1120S_ACCOUNTS = [
+    # Assets & Liabilities
+    ("1010", "Operating Checking", "ASSET", "operating"),
+    ("1020", "Business Savings", "ASSET", "operating"),
+    ("1099", "Transfers Clearing", "ASSET", "operating"),
+    ("1500", "Machinery & Equipment", "ASSET", "capital_asset"),
+    ("1510", "Accumulated Depreciation", "CONTRA_ASSET", "capital_asset"),
+    ("2110", "Business Credit Card", "LIABILITY", "operating"),
+    ("2200", "Payroll Liabilities", "LIABILITY", "operating"),
+    ("2500", "Loans Payable", "LIABILITY", "long_term_debt"),
+    ("2600", "Loans From Shareholders", "LIABILITY", "long_term_debt"),
+    # Equity (S-Corp Capital, AAA & Distributions)
+    ("3000", "Common Stock & Paid-In Capital", "EQUITY", "equity"),
+    ("3100", "Retained Earnings / AAA", "EQUITY", "equity"),
+    ("3200", "Shareholder Distributions", "EQUITY", "equity"),
+    ("3300", "Shareholder Capital Contributions", "EQUITY", "equity"),
+    # Income (Form 1120-S Lines 1a-5)
+    ("4010", "Gross Receipts or Sales", "REVENUE", "operating"),
+    ("4020", "Returns and Allowances", "CONTRA_REVENUE", "operating"),
+    ("4090", "Other Income", "REVENUE", "operating"),
+    # Cost of Goods Sold (Form 1125-A / Line 2)
+    ("5010", "Cost of Goods Purchased", "EXPENSE", "operating"),
+    ("5020", "Materials and Supplies - COGS", "EXPENSE", "operating"),
+    # Deductions (Form 1120-S Lines 7-19)
+    ("6070", "Compensation of Officers", "EXPENSE", "operating"),
+    ("6080", "Salaries and Wages (Non-Officer)", "EXPENSE", "operating"),
+    ("6090", "Repairs and Maintenance", "EXPENSE", "operating"),
+    ("6100", "Bad Debts", "EXPENSE", "operating"),
+    ("6110", "Rents", "EXPENSE", "operating"),
+    ("6120", "Taxes and Licenses", "EXPENSE", "operating"),
+    ("6130", "Interest Expense", "EXPENSE", "operating"),
+    ("6140", "Depreciation", "EXPENSE", "depreciation"),
+    ("6150", "Depletion", "EXPENSE", "operating"),
+    ("6160", "Advertising", "EXPENSE", "operating"),
+    ("6170", "Pension, Profit-Sharing & Retirement Plans", "EXPENSE", "operating"),
+    ("6180", "Employee Benefit Programs", "EXPENSE", "operating"),
+    ("6191", "Contract Labor / Outside Services", "EXPENSE", "operating"),
+    ("6192", "Legal & Professional Services", "EXPENSE", "operating"),
+    ("6193", "Business Insurance", "EXPENSE", "operating"),
+    ("6194", "Office Expense & Supplies", "EXPENSE", "operating"),
+    ("6195", "Utilities & Telephone", "EXPENSE", "operating"),
+    ("6196", "Travel", "EXPENSE", "operating"),
+    ("6197", "Business Meals - 50% Limit", "EXPENSE", "operating"),
+    ("6198", "Software & Cloud Subscriptions", "EXPENSE", "operating"),
+    ("6199", "Merchant & Bank Processing Fees", "EXPENSE", "operating"),
+    ("6990", "Nondeductible Penalties & Fines", "EXPENSE", "operating"),
+]
+
+PARTNERSHIP_1065_FUNDS = [("MAIN", "Partnership Operating Entity (Form 1065)", "commercial", "cash")]
+PARTNERSHIP_1065_ACCOUNTS = [
+    # Assets & Liabilities
+    ("1010", "Operating Checking", "ASSET", "operating"),
+    ("1020", "Business Savings", "ASSET", "operating"),
+    ("1099", "Transfers Clearing", "ASSET", "operating"),
+    ("1500", "Machinery & Equipment", "ASSET", "capital_asset"),
+    ("1510", "Accumulated Depreciation", "CONTRA_ASSET", "capital_asset"),
+    ("2110", "Business Credit Card", "LIABILITY", "operating"),
+    ("2200", "Payroll Liabilities", "LIABILITY", "operating"),
+    ("2500", "Loans Payable", "LIABILITY", "long_term_debt"),
+    # Partner Capital Accounts (Form 1065 Schedule M-2 / K-1)
+    ("3000", "Partner Capital - Beginning / Opening", "EQUITY", "equity"),
+    ("3100", "Partner Capital Contributions", "EQUITY", "equity"),
+    ("3200", "Partner Distributions / Draws", "EQUITY", "equity"),
+    ("3300", "Partner Tax Distributions", "EQUITY", "equity"),
+    # Income (Form 1065 Lines 1a-7)
+    ("4010", "Gross Receipts or Sales", "REVENUE", "operating"),
+    ("4020", "Returns and Allowances", "CONTRA_REVENUE", "operating"),
+    ("4090", "Other Income", "REVENUE", "operating"),
+    # Cost of Goods Sold (Form 1125-A / Line 2)
+    ("5010", "Cost of Goods Purchased", "EXPENSE", "operating"),
+    ("5020", "Materials and Supplies - COGS", "EXPENSE", "operating"),
+    # Deductions (Form 1065 Lines 9-20)
+    ("6090", "Salaries and Wages (Other than Partners)", "EXPENSE", "operating"),
+    ("6100", "Guaranteed Payments to Partners", "EXPENSE", "operating"),
+    ("6110", "Repairs and Maintenance", "EXPENSE", "operating"),
+    ("6120", "Bad Debts", "EXPENSE", "operating"),
+    ("6130", "Rent", "EXPENSE", "operating"),
+    ("6140", "Taxes and Licenses", "EXPENSE", "operating"),
+    ("6150", "Interest", "EXPENSE", "operating"),
+    ("6160", "Depreciation", "EXPENSE", "depreciation"),
+    ("6180", "Retirement Plans, etc.", "EXPENSE", "operating"),
+    ("6190", "Employee Benefit Programs", "EXPENSE", "operating"),
+    ("6201", "Advertising", "EXPENSE", "operating"),
+    ("6202", "Contract Labor", "EXPENSE", "operating"),
+    ("6203", "Legal & Professional Services", "EXPENSE", "operating"),
+    ("6204", "Business Insurance", "EXPENSE", "operating"),
+    ("6205", "Office Expense & Supplies", "EXPENSE", "operating"),
+    ("6206", "Utilities", "EXPENSE", "operating"),
+    ("6207", "Travel", "EXPENSE", "operating"),
+    ("6208", "Business Meals - 50% Limit", "EXPENSE", "operating"),
+    ("6209", "Software & Merchant Fees", "EXPENSE", "operating"),
+    ("6990", "Nondeductible Penalties & Fines", "EXPENSE", "operating"),
+]
+
+SCHEDULE_E_RENTAL_FUNDS = [("PROP_A", "Rental Property A (Schedule E)", "commercial", "cash")]
+SCHEDULE_E_RENTAL_ACCOUNTS = [
+    # Assets & Liabilities
+    ("1010", "Rental Operating Checking", "ASSET", "operating"),
+    ("1020", "Security Deposit Escrow", "ASSET", "operating"),
+    ("1099", "Transfers Clearing", "ASSET", "operating"),
+    ("1500", "Rental Building & Improvements", "ASSET", "capital_asset"),
+    ("1505", "Land (Non-Depreciable)", "ASSET", "capital_asset"),
+    ("1510", "Accumulated Depreciation - Rental", "CONTRA_ASSET", "capital_asset"),
+    ("2110", "Property Credit Card", "LIABILITY", "operating"),
+    ("2300", "Tenant Security Deposits Held", "LIABILITY", "operating"),
+    ("2500", "Mortgage Payable", "LIABILITY", "long_term_debt"),
+    # Equity
+    ("3000", "Opening Balance Equity", "EQUITY", "equity"),
+    ("3100", "Owner Contributions", "EQUITY", "equity"),
+    ("3200", "Owner Draws & Distributions", "EQUITY", "equity"),
+    # Income (Schedule E Part I Lines 3-4)
+    ("4010", "Rents Received", "REVENUE", "operating"),
+    ("4020", "Royalties Received", "REVENUE", "operating"),
+    # Expenses (Schedule E Part I Lines 5-19)
+    ("6050", "Advertising", "EXPENSE", "operating"),
+    ("6060", "Auto and Travel", "EXPENSE", "operating"),
+    ("6070", "Cleaning and Maintenance", "EXPENSE", "operating"),
+    ("6080", "Commissions", "EXPENSE", "operating"),
+    ("6090", "Insurance", "EXPENSE", "operating"),
+    ("6100", "Legal and Other Professional Fees", "EXPENSE", "operating"),
+    ("6110", "Management Fees", "EXPENSE", "operating"),
+    ("6120", "Mortgage Interest Paid to Banks", "EXPENSE", "operating"),
+    ("6130", "Other Interest", "EXPENSE", "operating"),
+    ("6140", "Repairs", "EXPENSE", "operating"),
+    ("6150", "Supplies", "EXPENSE", "operating"),
+    ("6160", "Property Taxes", "EXPENSE", "operating"),
+    ("6170", "Utilities", "EXPENSE", "operating"),
+    ("6180", "Depreciation Expense", "EXPENSE", "depreciation"),
+    ("6191", "HOA / Condo Dues", "EXPENSE", "operating"),
+    ("6192", "Software & Bank Fees", "EXPENSE", "operating"),
+    ("6193", "Business Meals - 50% Limit", "EXPENSE", "operating"),
+    ("6990", "Nondeductible Penalties & Fines", "EXPENSE", "operating"),
+]
+
 
 def validate_iso_date(val: str, field: str = "entry_date") -> str:
     if not isinstance(val, str):
@@ -626,10 +761,19 @@ def init_ledger(db_path: Optional[Path] = None, template: str = "gasb-municipal"
     tpl = template.strip().lower()
     is_gasb = tpl.startswith("gasb")
     is_sched_c = tpl in {"schedule-c-cash", "schedule-c"}
+    is_1120s = tpl in {"s-corp-1120s", "1120s", "1120-s", "s-corp"}
+    is_1065 = tpl in {"partnership-1065", "1065", "partnership"}
+    is_sched_e = tpl in {"schedule-e-rental", "schedule-e", "sched-e", "rental"}
     if is_gasb:
         funds, accts = GASB_FUNDS, GASB_ACCOUNTS
     elif is_sched_c:
         funds, accts = SCHEDULE_C_FUNDS, SCHEDULE_C_ACCOUNTS
+    elif is_1120s:
+        funds, accts = S_CORP_1120S_FUNDS, S_CORP_1120S_ACCOUNTS
+    elif is_1065:
+        funds, accts = PARTNERSHIP_1065_FUNDS, PARTNERSHIP_1065_ACCOUNTS
+    elif is_sched_e:
+        funds, accts = SCHEDULE_E_RENTAL_FUNDS, SCHEDULE_E_RENTAL_ACCOUNTS
     else:
         funds, accts = COMMERCIAL_FUNDS, COMMERCIAL_ACCOUNTS
     in_tx = False

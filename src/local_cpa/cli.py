@@ -31,9 +31,15 @@ from .ledger import (
 from .mcp_server import load_system_prompt, main as mcp_main
 from .packet import build_year_end_packet
 from .rag import ingest_path, rag_stats, search_index
-from .reconcile import compute_reconciliation, finalize_reconciliation
+from .reconcile import (
+    compute_reconciliation,
+    finalize_reconciliation,
+    save_draft_reconciliation,
+    signoff_reconciliation,
+)
 from .reports import (
     cash_flow_direct,
+    entity_lead_sheet,
     estimate_1040_es_safe_harbor,
     firm_overview_dashboard,
     schedule_c_lead_sheet,
@@ -46,12 +52,14 @@ from .review import (
     mark_owner_draw,
     mark_transfer,
     post_ready_transactions,
+    signoff_review_transactions,
     split_transaction,
     upsert_vendor,
 )
-from .schema_smb import set_period_lock
+from .schema_smb import set_period_lock, set_workspace_policy
 from .setup_wizard import configure_mcp_client, run_doctor
 from .pdf_intake import PdfIntakeDependencyError, import_bank_pdf
+from .receipt_ocr import DEFAULT_OLLAMA_URL, ocr_receipt
 from .receipts import attach_receipt, list_receipts, match_receipts
 from .smb_intake import import_bank_csv
 from .tax_1099 import compute_1099_nec_worksheet, export_ask_client_sheet
@@ -129,7 +137,18 @@ def main(argv: Optional[List[str]] = None) -> None:
     sp.add_argument("--status", default="single", choices=["single", "mfj", "mfs", "hoh"])
     sp.add_argument("--industry", default="")
     sp.add_argument("--ein-last4", default="")
-    sp.add_argument("--template", default="schedule-c-cash", choices=["schedule-c-cash", "commercial", "gasb-municipal"])
+    sp.add_argument(
+        "--template",
+        default="schedule-c-cash",
+        choices=[
+            "schedule-c-cash",
+            "s-corp-1120s",
+            "partnership-1065",
+            "schedule-e-rental",
+            "commercial",
+            "gasb-municipal",
+        ],
+    )
 
     smb_sub.add_parser("list-clients", help="List all registered client workspaces")
 
@@ -226,6 +245,23 @@ def main(argv: Optional[List[str]] = None) -> None:
     sp.add_argument("--create-rule", action="store_true")
     sp.add_argument("--rule-scope", default="client", choices=["client", "firm"])
     sp.add_argument("--auto-approve", action="store_true")
+    sp.add_argument("--actor", default="cpa", help="Preparer name recorded for two-step sign-off")
+
+    sp = smb_sub.add_parser("review-signoff", help="Record independent Reviewer sign-off on ready transactions")
+    sp.add_argument("--slug", required=True)
+    sp.add_argument("--txn-ids", required=True, help="Comma-separated bank_txn IDs (e.g. 1,2,3)")
+    sp.add_argument("--reviewer", required=True, help="Reviewer name (must differ from preparer)")
+    sp.add_argument("--note", default="")
+
+    sp = smb_sub.add_parser("set-policy", help="Configure workspace workflow policies (e.g. two-step sign-off)")
+    sp.add_argument("--slug", required=True)
+    sp.add_argument(
+        "--require-two-step-signoff",
+        required=True,
+        choices=["true", "false", "1", "0"],
+        help="Require independent reviewer sign-off before posting or finalizing reconciliations",
+    )
+    sp.add_argument("--actor", default="cpa")
 
     sp = smb_sub.add_parser("split", help="Split or gross up a bank transaction across multiple GL accounts")
     sp.add_argument("--slug", required=True)
@@ -248,6 +284,7 @@ def main(argv: Optional[List[str]] = None) -> None:
     sp = smb_sub.add_parser("post-ready", help="Atomically post all ready transactions to the hash-chained ledger")
     sp.add_argument("--slug", required=True)
     sp.add_argument("--batch-id", type=int, default=None)
+    sp.add_argument("--actor", default="cpa")
 
     sp = smb_sub.add_parser("reconcile", help="Compute or finalize a statement reconciliation (zero plugs)")
     sp.add_argument("--slug", required=True)
@@ -257,11 +294,28 @@ def main(argv: Optional[List[str]] = None) -> None:
     sp.add_argument("--opening", required=True, help="Statement opening balance in dollars")
     sp.add_argument("--closing", required=True, help="Statement closing balance in dollars")
     sp.add_argument("--note", default="")
+    sp.add_argument("--actor", default="cpa", help="Preparer or finalizing actor name")
+    sp.add_argument("--save-draft", action="store_true", help="Save a draft reconciliation record (preparer step)")
+    sp.add_argument("--signoff-reviewer", default=None, help="Record independent reviewer sign-off on draft reconciliation")
     sp.add_argument("--finalize", action="store_true", help="Finalize and freeze reconciliation record if variance == $0.00")
 
     sp = smb_sub.add_parser("schedule-c", help="Generate Schedule C Tax-Line Lead Sheet & M-1 Bridge")
     sp.add_argument("--slug", required=True)
     sp.add_argument("--tax-year", type=int, default=2026)
+
+    sp = smb_sub.add_parser(
+        "lead-sheet",
+        help="Generate Entity Tax-Line Lead Sheet & M-1 Bridge (Schedule C, 1120-S, 1065, or Schedule E)",
+    )
+    sp.add_argument("--slug", required=True)
+    sp.add_argument("--tax-year", type=int, default=2026)
+    sp.add_argument("--fund", default=None, help="Optional fund/property code filter")
+    sp.add_argument(
+        "--template",
+        default=None,
+        choices=["schedule-c-cash", "s-corp-1120s", "partnership-1065", "schedule-e-rental"],
+        help="Optional template override (defaults to workspace template)",
+    )
 
     sp = smb_sub.add_parser("cash-flow", help="Generate ASC 230 Direct-Method Statement of Cash Flows")
     sp.add_argument("--slug", required=True)
@@ -333,6 +387,16 @@ def main(argv: Optional[List[str]] = None) -> None:
     sp.add_argument("--vendor", default="", help="Optional vendor name hint")
     sp.add_argument("--window-days", type=int, default=7, help="Date window in calendar days (default: 7)")
 
+    sp = smb_sub.add_parser(
+        "ocr-receipt",
+        help="Extract date/total/vendor/line-items from a scanned PNG/JPG receipt via loopback-only Ollama Vision",
+    )
+    sp.add_argument("--slug", required=True)
+    sp.add_argument("--receipt-id", type=int, required=True, help="Uploaded receipt attachment ID")
+    sp.add_argument("--model", default=None, help="Optional Ollama vision model name (auto-discovers if omitted)")
+    sp.add_argument("--url", default=DEFAULT_OLLAMA_URL, help="Loopback Ollama base URL (default: http://127.0.0.1:11434)")
+    sp.add_argument("--window-days", type=int, default=7, help="Date window for immediate exact-cent matching (default: 7)")
+
     # --- calc ---
     p_calc = sub.add_parser("calc", help="Run any deterministic Decimal calculator")
     calc_sub = p_calc.add_subparsers(dest="calc_cmd", required=True)
@@ -349,7 +413,18 @@ def main(argv: Optional[List[str]] = None) -> None:
     led_sub = p_led.add_subparsers(dest="led_cmd", required=True)
 
     sp = led_sub.add_parser("init", help="Initialize ledger chart of accounts")
-    sp.add_argument("--template", choices=["gasb-municipal", "commercial", "schedule-c-cash"], default="gasb-municipal")
+    sp.add_argument(
+        "--template",
+        choices=[
+            "gasb-municipal",
+            "commercial",
+            "schedule-c-cash",
+            "s-corp-1120s",
+            "partnership-1065",
+            "schedule-e-rental",
+        ],
+        default="gasb-municipal",
+    )
 
     sp = led_sub.add_parser("post", help="Post balanced journal entry")
     sp.add_argument("--date", required=True)
@@ -613,7 +688,24 @@ def main(argv: Optional[List[str]] = None) -> None:
                 create_rule=args.create_rule,
                 rule_scope=args.rule_scope,
                 auto_approve_rule=args.auto_approve,
+                actor=args.actor,
                 data_dir=ddir,
+            )
+        elif sc == "review-signoff":
+            res = signoff_review_transactions(
+                args.slug,
+                _parse_id_csv(args.txn_ids),
+                reviewer=args.reviewer,
+                note=args.note,
+                data_dir=ddir,
+            )
+        elif sc == "set-policy":
+            paths = resolve_workspace_paths(args.slug, data_dir=ddir)
+            req_flag = str(args.require_two_step_signoff).strip().lower() in ("true", "1")
+            res = set_workspace_policy(
+                paths.books_db,
+                require_two_step_signoff=req_flag,
+                actor=args.actor,
             )
         elif sc == "split":
             raw_lines = json.loads(args.lines)
@@ -638,9 +730,33 @@ def main(argv: Optional[List[str]] = None) -> None:
         elif sc == "owner-draw":
             res = mark_owner_draw(args.slug, _parse_id_csv(args.txn_ids), data_dir=ddir)
         elif sc == "post-ready":
-            res = post_ready_transactions(args.slug, batch_id=args.batch_id, data_dir=ddir)
+            res = post_ready_transactions(
+                args.slug, batch_id=args.batch_id, actor=args.actor, data_dir=ddir
+            )
         elif sc == "reconcile":
-            if args.finalize:
+            if args.signoff_reviewer:
+                res = signoff_reconciliation(
+                    args.slug,
+                    args.account_id,
+                    period_start=args.start_date,
+                    period_end=args.end_date,
+                    reviewer=args.signoff_reviewer,
+                    note=args.note,
+                    data_dir=ddir,
+                )
+            elif args.save_draft:
+                res = save_draft_reconciliation(
+                    args.slug,
+                    args.account_id,
+                    period_start=args.start_date,
+                    period_end=args.end_date,
+                    opening_cents=to_cents(args.opening),
+                    closing_cents=to_cents(args.closing),
+                    prepared_by=args.actor,
+                    note=args.note,
+                    data_dir=ddir,
+                )
+            elif args.finalize:
                 res = finalize_reconciliation(
                     args.slug,
                     args.account_id,
@@ -648,6 +764,7 @@ def main(argv: Optional[List[str]] = None) -> None:
                     period_end=args.end_date,
                     opening_cents=to_cents(args.opening),
                     closing_cents=to_cents(args.closing),
+                    reconciled_by=args.actor,
                     note=args.note,
                     data_dir=ddir,
                 )
@@ -663,6 +780,14 @@ def main(argv: Optional[List[str]] = None) -> None:
                 )
         elif sc == "schedule-c":
             res = schedule_c_lead_sheet(args.slug, tax_year=args.tax_year, data_dir=ddir)
+        elif sc == "lead-sheet":
+            res = entity_lead_sheet(
+                args.slug,
+                tax_year=args.tax_year,
+                fund_code=args.fund,
+                template=args.template,
+                data_dir=ddir,
+            )
         elif sc == "cash-flow":
             sdate = args.start_date or f"{args.tax_year}-01-01"
             edate = args.end_date or f"{args.tax_year}-12-31"
@@ -734,6 +859,15 @@ def main(argv: Optional[List[str]] = None) -> None:
                 amount_cents=to_cents(args.amount) if args.amount is not None else None,
                 receipt_date=args.date,
                 vendor_hint=args.vendor,
+                window_days=args.window_days,
+                data_dir=ddir,
+            )
+        elif sc == "ocr-receipt":
+            res = ocr_receipt(
+                args.slug,
+                args.receipt_id,
+                model=args.model,
+                base_url=args.url,
                 window_days=args.window_days,
                 data_dir=ddir,
             )

@@ -24,7 +24,12 @@ from .ledger import (
     validate_iso_date,
     verify_chain,
 )
-from .schema_smb import ensure_smb_schema, has_smb_schema
+from .schema_smb import (
+    ensure_smb_schema,
+    get_workspace_policy,
+    has_signoff_columns,
+    has_smb_schema,
+)
 from .workspaces import (
     open_workspace_ledger,
     open_workspace_ledger_ro,
@@ -279,6 +284,7 @@ def save_draft_reconciliation(
     closing_cents: int,
     batch_id: Optional[int] = None,
     reconciled_by: str = "cpa",
+    prepared_by: Optional[str] = None,
     note: str = "",
     data_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
@@ -289,8 +295,9 @@ def save_draft_reconciliation(
     ba_id, p_start, p_end, o_cents, c_cents = _validate_recon_inputs(
         bank_account_id, period_start, period_end, opening_cents, closing_cents
     )
-    actor_clean = str(reconciled_by).strip() or "cpa"
+    actor_clean = str(prepared_by if prepared_by is not None else reconciled_by).strip() or "cpa"
     note_clean = str(note).strip()
+    now = _utc_now_iso()
 
     paths = resolve_workspace_paths(slug, data_dir=data_dir)
     chain = verify_chain(paths.books_db)
@@ -343,6 +350,10 @@ def save_draft_reconciliation(
                     status = 'draft',
                     head_hash = ?,
                     reconciled_by = ?,
+                    prepared_by = ?,
+                    prepared_at = ?,
+                    reviewed_by = '',
+                    reviewed_at = '',
                     note = ?,
                     reconciled_at = ''
                 WHERE id = ?
@@ -355,6 +366,8 @@ def save_draft_reconciliation(
                     metrics["variance_cents"],
                     head_hash,
                     actor_clean,
+                    actor_clean,
+                    now,
                     note_clean,
                     recon_id,
                 ),
@@ -365,8 +378,9 @@ def save_draft_reconciliation(
                 INSERT INTO recon_statements(
                     bank_account_id, batch_id, period_start, period_end,
                     opening_cents, closing_cents, gl_closing_cents, variance_cents,
-                    status, head_hash, reconciled_by, note, reconciled_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'draft', ?, ?, ?, '')
+                    status, head_hash, reconciled_by, prepared_by, prepared_at,
+                    reviewed_by, reviewed_at, note, reconciled_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'draft', ?, ?, ?, ?, '', '', ?, '')
                 """,
                 (
                     ba_id,
@@ -379,6 +393,8 @@ def save_draft_reconciliation(
                     metrics["variance_cents"],
                     head_hash,
                     actor_clean,
+                    actor_clean,
+                    now,
                     note_clean,
                 ),
             )
@@ -390,9 +406,98 @@ def save_draft_reconciliation(
             "id": recon_id,
             "status": "draft",
             "reconciled_by": actor_clean,
+            "prepared_by": actor_clean,
+            "prepared_at": now,
+            "reviewed_by": "",
+            "reviewed_at": "",
             "note": note_clean,
             "reconciled_at": "",
             **metrics,
+        }
+    except Exception:
+        _safe_rollback(con, in_tx)
+        raise
+    finally:
+        con.close()
+
+
+def signoff_reconciliation(
+    slug: str,
+    bank_account_id: int,
+    *,
+    period_start: str,
+    period_end: str,
+    reviewer: str,
+    note: str = "",
+    data_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """
+    Record independent Reviewer sign-off on a draft statement reconciliation.
+    Enforces segregation of duties: `reviewer` must be distinct from `prepared_by`.
+    """
+    ba_id = _validate_int_not_bool(bank_account_id, "bank_account_id")
+    p_start = validate_iso_date(period_start, "period_start")
+    p_end = validate_iso_date(period_end, "period_end")
+    reviewer_clean = str(reviewer or "").strip()
+    if not reviewer_clean:
+        raise ValueError("reviewer name is required for reconciliation sign-off.")
+    note_clean = str(note or "").strip()
+
+    con = open_workspace_ledger(slug, data_dir=data_dir)
+    in_tx = False
+    try:
+        con.execute("BEGIN IMMEDIATE")
+        in_tx = True
+        ensure_smb_schema(con)
+
+        existing = con.execute(
+            """
+            SELECT id, status, prepared_by, prepared_at, note
+            FROM recon_statements
+            WHERE bank_account_id = ? AND period_start = ? AND period_end = ?
+            """,
+            (ba_id, p_start, p_end),
+        ).fetchone()
+        if existing is None:
+            raise ValueError(
+                f"No draft reconciliation found for bank_account #{ba_id} ({p_start}..{p_end}). "
+                "Save a draft reconciliation first."
+            )
+        if existing["status"] == "reconciled":
+            raise ValueError(
+                f"Reconciliation for bank_account #{ba_id} ({p_start}..{p_end}) is already reconciled and immutable."
+            )
+        prep = str(existing["prepared_by"] or "").strip()
+        if prep and prep.lower() == reviewer_clean.lower():
+            raise ValueError(
+                f"Segregation of duties violation: reviewer ({reviewer_clean!r}) must be distinct from preparer ({prep!r})."
+            )
+
+        now = _utc_now_iso()
+        merged_note = note_clean or str(existing["note"] or "")
+        con.execute(
+            """
+            UPDATE recon_statements
+            SET reviewed_by = ?,
+                reviewed_at = ?,
+                note = ?
+            WHERE id = ?
+            """,
+            (reviewer_clean, now, merged_note, int(existing["id"])),
+        )
+        con.execute("COMMIT")
+        in_tx = False
+        return {
+            "id": int(existing["id"]),
+            "bank_account_id": ba_id,
+            "period_start": p_start,
+            "period_end": p_end,
+            "status": "draft",
+            "prepared_by": prep,
+            "prepared_at": str(existing["prepared_at"] or ""),
+            "reviewed_by": reviewer_clean,
+            "reviewed_at": now,
+            "note": merged_note,
         }
     except Exception:
         _safe_rollback(con, in_tx)
@@ -470,7 +575,8 @@ def finalize_reconciliation(
 
         existing = con.execute(
             """
-            SELECT id, status FROM recon_statements
+            SELECT id, status, prepared_by, prepared_at, reviewed_by, reviewed_at
+            FROM recon_statements
             WHERE bank_account_id = ? AND period_start = ? AND period_end = ?
             """,
             (ba_id, p_start, p_end),
@@ -480,7 +586,33 @@ def finalize_reconciliation(
                 f"Reconciliation for bank_account #{ba_id} ({p_start}..{p_end}) is already reconciled and immutable."
             )
 
+        policy = get_workspace_policy(con)
         now = _utc_now_iso()
+        final_prepared_by = str(existing["prepared_by"] or "").strip() if existing is not None else actor_clean
+        final_prepared_at = str(existing["prepared_at"] or "").strip() if existing is not None else now
+        final_reviewed_by = str(existing["reviewed_by"] or "").strip() if existing is not None else ""
+        final_reviewed_at = str(existing["reviewed_at"] or "").strip() if existing is not None else ""
+
+        if policy.get("require_two_step_signoff", False):
+            if existing is None or not final_prepared_by:
+                raise ValueError(
+                    "Two-step sign-off required by workspace policy: save a draft reconciliation "
+                    "as preparer and have a distinct reviewer sign off before finalizing."
+                )
+            if not final_reviewed_by:
+                if actor_clean.lower() == final_prepared_by.lower():
+                    raise ValueError(
+                        f"Two-step sign-off required: reconciliation prepared by {final_prepared_by!r} "
+                        "cannot be finalized by the same actor without distinct reviewer sign-off."
+                    )
+                final_reviewed_by = actor_clean
+                final_reviewed_at = now
+            elif final_reviewed_by.lower() == final_prepared_by.lower():
+                raise ValueError(
+                    f"Segregation of duties violation: reviewer ({final_reviewed_by!r}) "
+                    f"must be distinct from preparer ({final_prepared_by!r})."
+                )
+
         if existing is not None:
             recon_id = int(existing["id"])
             con.execute(
@@ -494,6 +626,10 @@ def finalize_reconciliation(
                     status = 'reconciled',
                     head_hash = ?,
                     reconciled_by = ?,
+                    prepared_by = ?,
+                    prepared_at = ?,
+                    reviewed_by = ?,
+                    reviewed_at = ?,
                     note = ?,
                     reconciled_at = ?
                 WHERE id = ?
@@ -505,6 +641,10 @@ def finalize_reconciliation(
                     metrics["gl_closing_cents"],
                     head_hash,
                     actor_clean,
+                    final_prepared_by,
+                    final_prepared_at,
+                    final_reviewed_by,
+                    final_reviewed_at,
                     note_clean,
                     now,
                     recon_id,
@@ -516,8 +656,9 @@ def finalize_reconciliation(
                 INSERT INTO recon_statements(
                     bank_account_id, batch_id, period_start, period_end,
                     opening_cents, closing_cents, gl_closing_cents, variance_cents,
-                    status, head_hash, reconciled_by, note, reconciled_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 'reconciled', ?, ?, ?, ?)
+                    status, head_hash, reconciled_by, prepared_by, prepared_at,
+                    reviewed_by, reviewed_at, note, reconciled_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 'reconciled', ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     ba_id,
@@ -529,6 +670,10 @@ def finalize_reconciliation(
                     metrics["gl_closing_cents"],
                     head_hash,
                     actor_clean,
+                    final_prepared_by,
+                    final_prepared_at,
+                    final_reviewed_by,
+                    final_reviewed_at,
                     note_clean,
                     now,
                 ),
@@ -541,6 +686,10 @@ def finalize_reconciliation(
             "id": recon_id,
             "status": "reconciled",
             "reconciled_by": actor_clean,
+            "prepared_by": final_prepared_by,
+            "prepared_at": final_prepared_at,
+            "reviewed_by": final_reviewed_by,
+            "reviewed_at": final_reviewed_at,
             "note": note_clean,
             "reconciled_at": now,
             **metrics,
@@ -566,13 +715,19 @@ def list_reconciliations(
     try:
         if not has_smb_schema(con):
             return []
-        sql = """
+        signoff_cols = has_signoff_columns(con, "recon_statements")
+        signoff_select = (
+            ", rs.prepared_by, rs.prepared_at, rs.reviewed_by, rs.reviewed_at"
+            if signoff_cols
+            else ", '' AS prepared_by, '' AS prepared_at, '' AS reviewed_by, '' AS reviewed_at"
+        )
+        sql = f"""
             SELECT rs.id, rs.bank_account_id, ba.account_code, a.name AS account_name,
                    ba.institution, ba.last4, ba.kind,
                    rs.batch_id, rs.period_start, rs.period_end,
                    rs.opening_cents, rs.closing_cents, rs.gl_closing_cents,
                    rs.variance_cents, rs.status, rs.head_hash,
-                   rs.reconciled_by, rs.note, rs.reconciled_at
+                   rs.reconciled_by, rs.note, rs.reconciled_at{signoff_select}
             FROM recon_statements rs
             JOIN bank_accounts ba ON ba.id = rs.bank_account_id
             JOIN accounts a ON a.code = ba.account_code
@@ -602,6 +757,10 @@ def list_reconciliations(
                 "status": r["status"],
                 "head_hash": r["head_hash"],
                 "reconciled_by": r["reconciled_by"],
+                "prepared_by": r["prepared_by"] or "",
+                "prepared_at": r["prepared_at"] or "",
+                "reviewed_by": r["reviewed_by"] or "",
+                "reviewed_at": r["reviewed_at"] or "",
                 "note": r["note"],
                 "reconciled_at": r["reconciled_at"],
             }

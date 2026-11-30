@@ -16,7 +16,7 @@ import sqlite3
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
-from .tax_tables import DEFAULT_SCHEDULE_C_TAX_MAP
+from .tax_tables import DEFAULT_SCHEDULE_C_TAX_MAP, get_default_tax_map_for_template
 
 SMB_SCHEMA_VERSION = "1"
 
@@ -239,6 +239,10 @@ SMB_DDL_STATEMENTS: Tuple[str, ...] = (
         client_question TEXT NOT NULL DEFAULT '',
         client_answer TEXT NOT NULL DEFAULT '',
         posted_entry_id INTEGER REFERENCES journal_entries(id),
+        prepared_by TEXT NOT NULL DEFAULT '',
+        prepared_at TEXT NOT NULL DEFAULT '',
+        reviewed_by TEXT NOT NULL DEFAULT '',
+        reviewed_at TEXT NOT NULL DEFAULT '',
         updated_at TEXT NOT NULL
     )
     """,
@@ -373,6 +377,10 @@ SMB_DDL_STATEMENTS: Tuple[str, ...] = (
         status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft', 'reconciled')),
         head_hash TEXT NOT NULL DEFAULT '',
         reconciled_by TEXT NOT NULL DEFAULT '',
+        prepared_by TEXT NOT NULL DEFAULT '',
+        prepared_at TEXT NOT NULL DEFAULT '',
+        reviewed_by TEXT NOT NULL DEFAULT '',
+        reviewed_at TEXT NOT NULL DEFAULT '',
         note TEXT NOT NULL DEFAULT '',
         reconciled_at TEXT NOT NULL DEFAULT '',
         UNIQUE(bank_account_id, period_start, period_end)
@@ -542,10 +550,89 @@ SMB_DDL_STATEMENTS: Tuple[str, ...] = (
 )
 
 
+def _ensure_column(con: sqlite3.Connection, table: str, column: str, col_def: str) -> None:
+    """Idempotently add an additive column to an existing sidecar table."""
+    cols = {r[1] for r in con.execute(f"PRAGMA table_info({table})").fetchall()}
+    if column not in cols:
+        con.execute(f"ALTER TABLE {table} ADD COLUMN {column} {col_def}")
+
+
+def has_signoff_columns(con: sqlite3.Connection, table: str = "txn_review") -> bool:
+    """Read-only check whether v0.5.0 two-step sign-off columns exist on `table`."""
+    cols = {r[1] for r in con.execute(f"PRAGMA table_info({table})").fetchall()}
+    return {"prepared_by", "prepared_at", "reviewed_by", "reviewed_at"}.issubset(cols)
+
+
+def get_workspace_policy(con: sqlite3.Connection) -> Dict[str, Any]:
+    """Read workspace workflow policies from `ext_meta` (strictly read-only)."""
+    if not has_smb_schema(con):
+        return {"require_two_step_signoff": False}
+    rows = {
+        r["key"]: r["value"]
+        for r in con.execute(
+            "SELECT key, value FROM ext_meta WHERE key IN ('require_two_step_signoff', 'policy_updated_by', 'policy_updated_at')"
+        ).fetchall()
+    }
+    return {
+        "require_two_step_signoff": rows.get("require_two_step_signoff", "0") == "1",
+        "policy_updated_by": rows.get("policy_updated_by", ""),
+        "policy_updated_at": rows.get("policy_updated_at", ""),
+    }
+
+
+def set_workspace_policy(
+    db_path: Path,
+    *,
+    require_two_step_signoff: bool,
+    actor: str = "cpa",
+) -> Dict[str, Any]:
+    """Update workspace sign-off policy in `ext_meta`."""
+    from .ledger import _safe_rollback, _utc_now_iso, open_ledger
+
+    if not isinstance(require_two_step_signoff, bool):
+        raise ValueError("require_two_step_signoff must be a boolean.")
+    actor_clean = str(actor).strip() or "cpa"
+    now = _utc_now_iso()
+    val = "1" if require_two_step_signoff else "0"
+
+    con = open_ledger(db_path)
+    in_tx = False
+    try:
+        con.execute("BEGIN IMMEDIATE")
+        in_tx = True
+        ensure_smb_schema(con)
+        con.execute(
+            "INSERT OR REPLACE INTO ext_meta(key, value) VALUES ('require_two_step_signoff', ?)",
+            (val,),
+        )
+        con.execute(
+            "INSERT OR REPLACE INTO ext_meta(key, value) VALUES ('policy_updated_by', ?)",
+            (actor_clean,),
+        )
+        con.execute(
+            "INSERT OR REPLACE INTO ext_meta(key, value) VALUES ('policy_updated_at', ?)",
+            (now,),
+        )
+        con.execute("COMMIT")
+        in_tx = False
+    except Exception:
+        _safe_rollback(con, in_tx)
+        raise
+    finally:
+        con.close()
+
+    return {
+        "require_two_step_signoff": require_two_step_signoff,
+        "policy_updated_by": actor_clean,
+        "policy_updated_at": now,
+    }
+
+
 def ensure_smb_schema(
     con: sqlite3.Connection,
     *,
     seed_schedule_c_tax_map: bool = False,
+    seed_template: Optional[str] = None,
 ) -> None:
     """
     Apply all SMB v1 sidecar tables, indexes, and triggers to an open ledger connection.
@@ -554,16 +641,35 @@ def ensure_smb_schema(
     for stmt in SMB_DDL_STATEMENTS:
         con.execute(stmt)
 
+    # Additive v0.5.0 migration for existing v0.3/v0.4 workspaces (safe inside BEGIN IMMEDIATE)
+    _ensure_column(con, "txn_review", "prepared_by", "TEXT NOT NULL DEFAULT ''")
+    _ensure_column(con, "txn_review", "prepared_at", "TEXT NOT NULL DEFAULT ''")
+    _ensure_column(con, "txn_review", "reviewed_by", "TEXT NOT NULL DEFAULT ''")
+    _ensure_column(con, "txn_review", "reviewed_at", "TEXT NOT NULL DEFAULT ''")
+    _ensure_column(con, "recon_statements", "prepared_by", "TEXT NOT NULL DEFAULT ''")
+    _ensure_column(con, "recon_statements", "prepared_at", "TEXT NOT NULL DEFAULT ''")
+    _ensure_column(con, "recon_statements", "reviewed_by", "TEXT NOT NULL DEFAULT ''")
+    _ensure_column(con, "recon_statements", "reviewed_at", "TEXT NOT NULL DEFAULT ''")
+
     con.execute(
         "INSERT OR IGNORE INTO ext_meta(key, value) VALUES ('smb_schema_version', ?)",
         (SMB_SCHEMA_VERSION,),
     )
+    con.execute(
+        "INSERT OR IGNORE INTO ext_meta(key, value) VALUES ('require_two_step_signoff', '0')"
+    )
 
-    if seed_schedule_c_tax_map:
+    tax_map_to_seed = None
+    if seed_template is not None:
+        tax_map_to_seed = get_default_tax_map_for_template(seed_template)
+    elif seed_schedule_c_tax_map:
+        tax_map_to_seed = DEFAULT_SCHEDULE_C_TAX_MAP
+
+    if tax_map_to_seed:
         existing_codes = {
             r[0] for r in con.execute("SELECT code FROM accounts").fetchall()
         }
-        for code, cfg in DEFAULT_SCHEDULE_C_TAX_MAP.items():
+        for code, cfg in tax_map_to_seed.items():
             if code in existing_codes:
                 con.execute(
                     """
