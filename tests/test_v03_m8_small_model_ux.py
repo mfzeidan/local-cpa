@@ -599,6 +599,99 @@ class TestM8SeedDemoHTTPAndStrictCSP(unittest.TestCase):
             self.assertEqual(res["reply"], "TY2026 threshold is $2,000.00.")
             self.assertEqual(res["reasoning_trace"], ["Checking 1099-NEC..."])
 
+    def test_chat_stream_ndjson_progress_and_deltas(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ddir = Path(tmp)
+            seed_demo_workspace(slug="apex-plumbing-demo", data_dir=ddir)
+            turn = {"n": 0}
+
+            class _StreamOllamaMock(BaseHTTPRequestHandler):
+                def log_message(self, *a):
+                    return
+
+                def do_POST(self):  # noqa: N802
+                    ln = int(self.headers.get("Content-Length", "0"))
+                    _ = json.loads(self.rfile.read(ln).decode("utf-8"))
+                    turn["n"] += 1
+                    if turn["n"] == 1:
+                        lines = [
+                            json.dumps({"message": {"role": "assistant", "thinking": "Checking schedule C..."}, "done": False}),
+                            json.dumps({
+                                "message": {
+                                    "role": "assistant",
+                                    "tool_calls": [
+                                        {
+                                            "id": "call_s1",
+                                            "function": {"index": 0, "name": "smb_schedule_c_lead_sheet", "arguments": {"tax_year": 2026}},
+                                        }
+                                    ],
+                                },
+                                "done": True,
+                            }),
+                        ]
+                    else:
+                        lines = [
+                            json.dumps({"message": {"role": "assistant", "content": "**Line 31:** "}, "done": False}),
+                            json.dumps({"message": {"role": "assistant", "content": "$90,627.00"}, "done": True}),
+                        ]
+                    raw = ("\n".join(lines) + "\n").encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/x-ndjson")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+            ollama_srv = HTTPServer(("127.0.0.1", 0), _StreamOllamaMock)
+            th_o = threading.Thread(target=ollama_srv.serve_forever, daemon=True)
+            th_o.start()
+
+            srv = create_server(
+                host="127.0.0.1",
+                port=0,
+                ledger_path=ddir / "legacy.sqlite",
+                rag_path=ddir / "rag.sqlite",
+                data_dir=ddir,
+            )
+            token = srv.session_token
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            base = f"http://127.0.0.1:{srv.server_address[1]}"
+            try:
+                req = urllib.request.Request(
+                    base + "/api/chat/stream",
+                    data=json.dumps({
+                        "base_url": f"http://127.0.0.1:{ollama_srv.server_address[1]}/api",
+                        "model": "qwen3:8b",
+                        "message": "Summarize Schedule C Line 31",
+                        "slug": "apex-plumbing-demo",
+                        "no_think": True,
+                    }).encode("utf-8"),
+                    headers={
+                        "Content-Type": "application/json",
+                        "X-LocalCPA-Token": token,
+                    },
+                )
+                with opener.open(req, timeout=15) as r:
+                    events = [json.loads(line.decode("utf-8")) for line in r if line.strip()]
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                th.join(timeout=2)
+                ollama_srv.shutdown()
+                ollama_srv.server_close()
+                th_o.join(timeout=2)
+
+            event_types = [e["event"] for e in events]
+            self.assertIn("start", event_types)
+            self.assertIn("tool_start", event_types)
+            self.assertIn("tool_done", event_types)
+            self.assertIn("delta", event_types)
+            self.assertEqual(event_types[-1], "done")
+            done_ev = events[-1]["result"]
+            self.assertEqual(done_ev["reply"], "**Line 31:** $90,627.00")
+            self.assertEqual(done_ev["tool_trace"][0]["tool"], "smb_schedule_c_lead_sheet")
+
 
 if __name__ == "__main__":
     unittest.main()

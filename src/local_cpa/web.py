@@ -21,13 +21,15 @@ import re
 import secrets
 import socket
 import sys
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import webbrowser
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from . import __version__, get_default_ledger_path, get_default_rag_db_path
 from .calc import TOOL_DEFINITIONS as CALC_TOOLS, dispatch_calc, to_bool
@@ -298,6 +300,7 @@ def run_local_llm_chat(
     allow_private_lan: bool = False,
     no_think: bool = False,
     tool_scope: Optional[str] = None,
+    on_event: Optional[Callable[[Dict[str, Any]], None]] = None,
 ) -> Dict[str, Any]:
     """
     Run a proxy-free, redirect-blocked, loopback-only (or opt-in RFC-1918 LAN) multi-turn
@@ -307,6 +310,10 @@ def run_local_llm_chat(
     the compact 7-tool read-only `SMB_ASK_TOOLS` + `SMB_SMALL_MODEL_SYSTEM_PROMPT` bound
     server-side to `workspace_slug` so 4B–8B laptop models remain fast and accurate.
     """
+    def _emit(ev: Dict[str, Any]) -> None:
+        if on_event is not None:
+            on_event(ev)
+
     if allow_private_lan:
         assert_allowed_llm_url(base_url, allow_private_lan=True)
     else:
@@ -317,7 +324,7 @@ def run_local_llm_chat(
     clean_slug = validate_workspace_slug(workspace_slug) if workspace_slug else None
 
     endpoint = base_url.rstrip("/") + "/chat/completions"
-    ollama_url = _ollama_native_chat_url(base_url) if no_think else None
+    ollama_url = _ollama_native_chat_url(base_url) if (no_think or on_event is not None) else None
     use_ollama_native = ollama_url is not None
 
     if use_smb_scope:
@@ -326,6 +333,14 @@ def run_local_llm_chat(
     else:
         sys_prompt = load_system_prompt() if system_prompt is None else system_prompt
         tools = _openai_tool_schemas(allow_ledger_writes=allow_ledger_writes)
+
+    _emit({
+        "event": "start",
+        "model": model,
+        "tool_scope": "smb" if use_smb_scope else "institutional",
+        "tool_count": len(tools),
+        "no_think": bool(no_think),
+    })
 
     openai_sys_prompt = sys_prompt
     if no_think and openai_sys_prompt and not openai_sys_prompt.lstrip().startswith("/no_think"):
@@ -348,17 +363,20 @@ def run_local_llm_chat(
     tool_trace: List[Dict[str, Any]] = []
     reasoning_trace: List[str] = []
 
-    for _ in range(max_turns):
+    for turn_zero in range(max_turns):
+        turn_num = turn_zero + 1
+        _emit({"event": "llm_turn", "turn": turn_num, "model": model})
         msg: Dict[str, Any] = {}
         used_native_this_turn = False
 
         if use_ollama_native and ollama_url is not None:
+            stream_native = on_event is not None
             ollama_payload = {
                 "model": model,
                 "messages": ollama_messages,
                 "tools": tools,
-                "think": False,
-                "stream": False,
+                "think": not no_think,
+                "stream": stream_native,
                 "options": {
                     "temperature": 0,
                     "num_predict": max_tokens,
@@ -371,8 +389,40 @@ def run_local_llm_chat(
             )
             try:
                 with opener.open(req_native, timeout=180) as r:
-                    resp = json.loads(r.read().decode("utf-8"))
-                msg = resp.get("message") or {}
+                    if stream_native:
+                        content_parts: List[str] = []
+                        thinking_parts: List[str] = []
+                        streamed_tcalls: List[Dict[str, Any]] = []
+                        thinking_chars = 0
+                        last_reported_thinking = 0
+                        for raw_line in r:
+                            line_str = raw_line.decode("utf-8", errors="replace").strip()
+                            if not line_str:
+                                continue
+                            chunk = json.loads(line_str)
+                            cmsg = chunk.get("message") or {}
+                            th_piece = cmsg.get("thinking") or ""
+                            if th_piece:
+                                thinking_parts.append(th_piece)
+                                thinking_chars += len(th_piece)
+                                if last_reported_thinking == 0 or (thinking_chars - last_reported_thinking) >= 120:
+                                    last_reported_thinking = thinking_chars
+                                    _emit({"event": "thinking", "chars": thinking_chars, "turn": turn_num})
+                            ct_piece = cmsg.get("content") or ""
+                            if ct_piece:
+                                content_parts.append(ct_piece)
+                                _emit({"event": "delta", "text": ct_piece, "turn": turn_num})
+                            if cmsg.get("tool_calls"):
+                                streamed_tcalls.extend(cmsg["tool_calls"])
+                        msg = {
+                            "role": "assistant",
+                            "content": "".join(content_parts),
+                            "thinking": "".join(thinking_parts),
+                            "tool_calls": streamed_tcalls,
+                        }
+                    else:
+                        resp = json.loads(r.read().decode("utf-8"))
+                        msg = resp.get("message") or {}
                 used_native_this_turn = True
             except urllib.error.HTTPError as exc:
                 if exc.code == 404:
@@ -416,6 +466,7 @@ def run_local_llm_chat(
             }
             if clean_slug:
                 out["workspace_slug"] = clean_slug
+            _emit({"event": "done", "result": out})
             return out
 
         openai_tcalls: List[Dict[str, Any]] = []
@@ -457,6 +508,8 @@ def run_local_llm_chat(
             parsed_args.pop("db_path", None)
             if use_smb_scope:
                 parsed_args.pop("slug", None)
+            _emit({"event": "tool_start", "tool": fn, "args": dict(parsed_args), "turn": turn_num})
+            t_tool0 = time.perf_counter()
             try:
                 if use_smb_scope:
                     assert clean_slug is not None
@@ -477,6 +530,14 @@ def run_local_llm_chat(
                     )
             except Exception as exc:
                 result = {"error": f"{type(exc).__name__}: {exc}"}
+            tool_ms = int(round((time.perf_counter() - t_tool0) * 1000))
+            _emit({
+                "event": "tool_done",
+                "tool": fn,
+                "elapsed_ms": tool_ms,
+                "has_error": isinstance(result, dict) and "error" in result,
+                "turn": turn_num,
+            })
             tool_trace.append({"tool": fn, "args": parsed_args, "result": result})
             result_json = json.dumps(result)
             messages.append({"role": "tool", "tool_call_id": call_id, "content": result_json})
@@ -490,6 +551,7 @@ def run_local_llm_chat(
     }
     if clean_slug:
         out["workspace_slug"] = clean_slug
+    _emit({"event": "done", "result": out})
     return out
 
 
@@ -1201,6 +1263,43 @@ def create_server(
                         tool_scope=body.get("tool_scope"),
                     )
                     self._send_json(res)
+                elif p == "/api/chat/stream":
+                    chat_ldb = ldb
+                    ws_slug_stream: Optional[str] = None
+                    if body.get("slug"):
+                        ws_slug_stream = validate_workspace_slug(str(body["slug"]))
+                        chat_ldb = resolve_workspace_paths(ws_slug_stream, data_dir=ddir).books_db
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+
+                    def _write_ndjson(ev: Dict[str, Any]) -> None:
+                        try:
+                            self.wfile.write((json.dumps(ev) + "\n").encode("utf-8"))
+                            self.wfile.flush()
+                        except BrokenPipeError:
+                            pass
+
+                    try:
+                        run_local_llm_chat(
+                            base_url=body["base_url"],
+                            model=body.get("model", "qwen3:8b"),
+                            user_message=body["message"],
+                            history=body.get("history"),
+                            ledger_path=chat_ldb,
+                            rag_path=rdb,
+                            allow_ledger_writes=to_bool(body.get("allow_ledger_writes", False)),
+                            workspace_slug=ws_slug_stream,
+                            data_dir=ddir,
+                            allow_private_lan=to_bool(body.get("allow_private_lan", False)),
+                            no_think=to_bool(body.get("no_think", False)),
+                            tool_scope=body.get("tool_scope"),
+                            on_event=_write_ndjson,
+                        )
+                    except Exception as exc:
+                        _write_ndjson({"event": "error", "error": str(exc)})
 
                 # --- v0.3 SMB CPA Workbench POST routes ---
                 elif p == "/api/smb/seed-demo":

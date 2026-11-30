@@ -1747,19 +1747,50 @@
 
     $("btn-run-classifier").addEventListener("click", async () => {
       if (!STATE.activeSlug) return;
+      const btn = $("btn-run-classifier");
+      const origLabel = btn.textContent;
+      const modelName = $("classify-llm-model").value.trim() || "local model";
+      const uncoveredCount = (STATE.visibleGroups || []).filter(
+        (g) => g.status === "needs_review" && !g.suggested_account_code
+      ).length || (STATE.visibleGroups || []).length;
+
       setInlineError("queue-action-error", "");
-      showBanner("Running local LLM classifier on uncovered payee groups...", "info");
+      btn.disabled = true;
+      const t0 = Date.now();
+      const updateClassifyTick = () => {
+        const sec = ((Date.now() - t0) / 1000).toFixed(1);
+        btn.textContent = "Classifying (" + sec + "s)...";
+        showBanner(
+          "Classifying uncovered payee groups locally with " + modelName +
+          (uncoveredCount ? " (~" + uncoveredCount + " groups)" : "") +
+          " · " + sec + "s elapsed...",
+          "info"
+        );
+      };
+      updateClassifyTick();
+      const timerId = setInterval(updateClassifyTick, 200);
+
       try {
         const res = await api("/api/smb/classify", {
           slug: STATE.activeSlug,
           base_url: $("classify-llm-url").value.trim(),
-          model: $("classify-llm-model").value.trim(),
+          model: modelName,
           allow_private_lan: $("classify-allow-lan").checked,
         });
-        showBanner("Local AI classified " + (res.groups_processed || 0) + " group(s) (" + (res.rows_updated || 0) + " rows, cache hits: " + (res.cache_hits || 0) + "). Review each badge before approving.", "ok");
+        const totalSec = ((Date.now() - t0) / 1000).toFixed(1);
+        showBanner(
+          "Local AI classified " + (res.groups_processed || 0) + " group(s) (" +
+          (res.rows_updated || 0) + " rows, cache hits: " + (res.cache_hits || 0) +
+          ") in " + totalSec + "s. Review each badge before approving.",
+          "ok"
+        );
         await loadReviewTab();
       } catch (err) {
         setInlineError("queue-action-error", "Local AI classifier failed: " + err.message);
+      } finally {
+        clearInterval(timerId);
+        btn.disabled = false;
+        btn.textContent = origLabel;
       }
     });
 
@@ -2001,20 +2032,87 @@
     $("chat-send").addEventListener("click", async () => {
       const msg = $("chat-input").value.trim();
       if (!msg) return;
+      const sendBtn = $("chat-send");
+      const origBtnLabel = sendBtn.textContent;
+      const modelName = $("llm-model").value.trim() || "qwen3:8b";
       const out = $("chat-out");
-      out.innerHTML = '<p class="hint">Thinking locally &amp; calling deterministic tools...</p>';
-      try {
-        const res = await api("/api/chat", {
-          base_url: $("llm-url").value.trim(),
-          model: $("llm-model").value.trim(),
-          message: msg,
-          history: STATE.chatHistory,
-          allow_ledger_writes: $("chat-allow-writes").checked,
-          allow_private_lan: $("chat-allow-lan").checked,
-          no_think: $("chat-no-think") ? $("chat-no-think").checked : true,
-          slug: STATE.activeSlug || null,
-        });
+
+      sendBtn.disabled = true;
+      sendBtn.textContent = "Working...";
+
+      out.innerHTML =
+        '<div class="agent-progress" id="chat-progress-card">' +
+          '<div class="agent-progress-head">' +
+            '<div class="agent-progress-left">' +
+              '<span class="spinner-ring" id="chat-spinner"></span>' +
+              '<span id="chat-status-label">Connecting to local model (' + esc(modelName) + ")...</span>" +
+            "</div>" +
+            '<span class="agent-timer" id="chat-timer">0.0s</span>' +
+          "</div>" +
+          '<ul class="agent-steps" id="chat-step-list"></ul>' +
+        "</div>" +
+        '<div id="chat-live-reply"></div>';
+
+      const statusEl = $("chat-status-label");
+      const timerEl = $("chat-timer");
+      const stepsEl = $("chat-step-list");
+      const liveReplyEl = $("chat-live-reply");
+      const progressCard = $("chat-progress-card");
+
+      const t0 = Date.now();
+      const timerId = setInterval(() => {
+        if (timerEl) {
+          timerEl.textContent = ((Date.now() - t0) / 1000).toFixed(1) + "s";
+        }
+      }, 100);
+
+      function addStep(text, isDone) {
+        if (!stepsEl) return null;
+        const li = document.createElement("li");
+        const icon = document.createElement("span");
+        icon.className = isDone ? "step-ok" : "step-run";
+        icon.textContent = isDone ? "✓" : "●";
+        const span = document.createElement("span");
+        span.textContent = text;
+        li.appendChild(icon);
+        li.appendChild(span);
+        stepsEl.appendChild(li);
+        return { li, icon, span };
+      }
+
+      const reqBody = {
+        base_url: $("llm-url").value.trim(),
+        model: modelName,
+        message: msg,
+        history: STATE.chatHistory,
+        allow_ledger_writes: $("chat-allow-writes").checked,
+        allow_private_lan: $("chat-allow-lan").checked,
+        no_think: $("chat-no-think") ? $("chat-no-think").checked : true,
+        slug: STATE.activeSlug || null,
+      };
+
+      let pendingToolStep = null;
+      let turnRaw = "";
+      let activeScope = STATE.activeSlug ? "SMB" : "INSTITUTIONAL";
+      let finalResult = null;
+
+      function renderFinalResult(res) {
         STATE.chatHistory.push({ role: "user", content: msg }, { role: "assistant", content: res.reply });
+        const totalSec = ((Date.now() - t0) / 1000).toFixed(1);
+        if (progressCard) progressCard.classList.add("done");
+        const spin = $("chat-spinner");
+        if (spin) {
+          spin.className = "step-ok";
+          spin.textContent = "✓";
+        }
+        if (statusEl) {
+          const toolCount = (res.tool_trace || []).length;
+          statusEl.textContent =
+            "Completed locally in " + totalSec + "s" +
+            (toolCount ? " · " + toolCount + " deterministic tool call(s) verified" : "");
+        }
+        if (timerEl) timerEl.textContent = totalSec + "s";
+
         let html = '<div class="hit"><div class="hit-meta">Assistant Reply' +
           (res.tool_scope ? " · " + esc(res.tool_scope.toUpperCase()) + " Mode" : "") +
           "</div>" + renderMarkdownSafe(res.reply) + "</div>";
@@ -2028,9 +2126,115 @@
           html += '<details class="reasoning-box"><summary>Model Reasoning Trace (' + esc(res.reasoning_trace.length) + ')</summary><pre class="code-out">' +
             esc(res.reasoning_trace.join("\n---\n")) + "</pre></details>";
         }
-        out.innerHTML = html;
+        if (liveReplyEl) liveReplyEl.innerHTML = html;
+      }
+
+      try {
+        const resp = await fetch("/api/chat/stream", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-LocalCPA-Token": SESSION_TOKEN,
+          },
+          body: JSON.stringify(reqBody),
+        });
+        if (!resp.ok || !resp.body) {
+          const errObj = await resp.json().catch(() => ({}));
+          throw new Error(errObj.error || ("HTTP " + resp.status));
+        }
+
+        const reader = resp.body.getReader();
+        const decoder = new TextDecoder();
+        let buf = "";
+
+        const handleEvent = (ev) => {
+          if (!ev || !ev.event) return;
+          if (ev.event === "start") {
+            activeScope = String(ev.tool_scope || "smb").toUpperCase();
+            addStep(
+              "Connected to " + ev.model + " · " + ev.tool_count + " " +
+              (ev.tool_scope === "smb" ? "read-only SMB" : "CPA") + " tools ready",
+              true
+            );
+            if (statusEl) statusEl.textContent = "Routing question with " + ev.model + "...";
+          } else if (ev.event === "llm_turn") {
+            turnRaw = "";
+            if (ev.turn > 1 && statusEl) {
+              statusEl.textContent = "Drafting CPA summary with " + ev.model + "...";
+            }
+          } else if (ev.event === "thinking") {
+            if (statusEl) {
+              statusEl.textContent = "Model reasoning locally... (" + Number(ev.chars || 0).toLocaleString("en-US") + " chars)";
+            }
+          } else if (ev.event === "tool_start") {
+            const argStr = ev.args && Object.keys(ev.args).length ? JSON.stringify(ev.args) : "{}";
+            if (statusEl) statusEl.textContent = "Running deterministic tool " + ev.tool + "...";
+            pendingToolStep = addStep("Running " + ev.tool + "(" + argStr + ")...", false);
+          } else if (ev.event === "tool_done") {
+            if (pendingToolStep) {
+              pendingToolStep.icon.className = "step-ok";
+              pendingToolStep.icon.textContent = "✓";
+              pendingToolStep.span.textContent =
+                "Verified " + ev.tool + " in " + ev.elapsed_ms + "ms";
+              pendingToolStep = null;
+            } else {
+              addStep("Verified " + ev.tool + " in " + ev.elapsed_ms + "ms", true);
+            }
+            if (statusEl) statusEl.textContent = "Drafting CPA summary from verified tool output...";
+          } else if (ev.event === "delta") {
+            turnRaw += String(ev.text || "");
+            let visible = turnRaw;
+            const closeIdx = turnRaw.toLowerCase().indexOf("</think>");
+            if (closeIdx !== -1) {
+              visible = turnRaw.slice(closeIdx + 8).trimStart();
+            } else if (turnRaw.trimStart().toLowerCase().startsWith("<think>")) {
+              if (statusEl) {
+                statusEl.textContent = "Model reasoning locally... (" + turnRaw.length.toLocaleString("en-US") + " chars)";
+              }
+              return;
+            }
+            if (visible && liveReplyEl) {
+              if (statusEl) statusEl.textContent = "Streaming CPA reply...";
+              liveReplyEl.innerHTML =
+                '<div class="hit"><div class="hit-meta">Assistant Reply · ' +
+                esc(activeScope) + " Mode · Streaming...</div>" +
+                renderMarkdownSafe(visible) + "</div>";
+            }
+          } else if (ev.event === "done" && ev.result) {
+            finalResult = ev.result;
+            renderFinalResult(ev.result);
+          } else if (ev.event === "error") {
+            throw new Error(ev.error || "Local LLM stream failed");
+          }
+        };
+
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buf += decoder.decode(value, { stream: true });
+          let nl = buf.indexOf("\n");
+          while (nl !== -1) {
+            const line = buf.slice(0, nl).trim();
+            buf = buf.slice(nl + 1);
+            if (line) {
+              handleEvent(JSON.parse(line));
+            }
+            nl = buf.indexOf("\n");
+          }
+        }
+        if (buf.trim()) {
+          handleEvent(JSON.parse(buf.trim()));
+        }
+        if (!finalResult) {
+          throw new Error("Stream ended before final reply arrived.");
+        }
       } catch (err) {
+        if (progressCard) progressCard.remove();
         out.innerHTML = '<span class="badge-err">' + esc(err.message) + "</span>";
+      } finally {
+        clearInterval(timerId);
+        sendBtn.disabled = false;
+        sendBtn.textContent = origBtnLabel;
       }
     });
 
