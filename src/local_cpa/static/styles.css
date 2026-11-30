@@ -157,13 +157,6 @@ body {
   padding: 0 20px 60px;
 }
 
-.panel { display: none; }
-.panel.active { display: block; }
-
-.adv-panel { display: none; }
-.adv-panel.active { display: grid; }
-#adv-rag.adv-panel.active { display: block; }
-
 .grid-2 {
   display: grid;
   grid-template-columns: 1fr 1fr;
@@ -173,6 +166,13 @@ body {
 @media (max-width: 960px) {
   .grid-2 { grid-template-columns: 1fr; }
 }
+
+.panel:not(.active) { display: none !important; }
+.panel.active { display: block; }
+
+.adv-panel:not(.active) { display: none !important; }
+.adv-panel.active { display: grid; }
+#adv-rag.adv-panel.active { display: block; }
 
 .card {
   background: var(--card);

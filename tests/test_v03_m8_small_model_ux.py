@@ -514,6 +514,7 @@ class TestM8SeedDemoHTTPAndStrictCSP(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, f"node --check failed: {proc.stderr}")
         self.assertIn("renderMarkdownSafe(", js)
         self.assertIn(".md-prose", css)
+        self.assertIn(".adv-panel:not(.active) { display: none !important; }", css)
 
     def test_ollama_native_chat_no_think_and_prefix_think_stripping(self):
         from local_cpa.web import _extract_think_blocks
