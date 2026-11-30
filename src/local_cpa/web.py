@@ -229,6 +229,121 @@ def assert_strict_loopback_url(url: str) -> None:
             raise ValueError(f"Privacy guard: host '{parsed.hostname}' resolved to non-loopback IP '{addr}'.")
 
 
+_INSTITUTIONAL_TOOL_KEYWORDS: Dict[str, tuple[str, ...]] = {
+    "calc_lease": ("lease", "842", "gasb 87", "rou", "right-of-use", "lessee", "annuity", "lessor"),
+    "calc_sbita": ("sbita", "gasb 96", "subscription", "preliminary", "implementation"),
+    "calc_single_audit": ("single audit", "2 cfr", "200.501", "200.518", "type a", "type b", "federal award", "sefa", "low-risk", "auditee", "omb"),
+    "calc_gasb34": ("gasb 34", "gasb34", "government-wide", "governmental fund", "modified accrual", "net position", "conversion bridge"),
+    "calc_gasb_tax": ("gasb 33", "60-day", "60 day", "property tax", "levy", "unavailable", "deferred inflow"),
+    "calc_bond": ("bond", "835", "effective interest", "coupon", "stated rate", "market rate", "premium", "discount", "face value"),
+    "calc_asc805_ppa": ("805", "ppa", "purchase price", "goodwill", "bargain purchase", "acquisition", "m&a", "business combination"),
+    "calc_asc740_tax": ("740", "deferred tax", "dta", "dtl", "valuation allowance", "nol", "temporary diff", "permanent diff", "effective tax rate"),
+    "calc_asc606_ssp": ("606", "ssp", "standalone selling", "performance obligation", "transaction price", "deferred revenue", "contract liability"),
+    "calc_asc230": ("230", "cash flow", "operating activities", "indirect method", "working capital"),
+    "calc_cecl": ("326", "cecl", "credit loss", "aging", "allowance for doubtful", "bad debt"),
+    "calc_depreciation": ("360", "depreciation", "straight-line", "ddb", "double-declining", "syd", "sum-of-the-years", "salvage", "useful life", "units of production"),
+    "calc_macrs": ("macrs", "168", "pub 946", "pub. 946", "half-year", "mid-quarter", "recovery period", "5-year", "7-year", "table a-"),
+    "calc_inventory": ("330", "inventory", "fifo", "lifo", "weighted average", "lcnrv", "lower of cost", "cogs", "ending inventory"),
+    "calc_payroll_je": ("payroll", "fica", "futa", "suta", "3101", "3111", "withholding", "gross wages", "net pay"),
+    "calc_tax1040": ("1040", "ordinary income", "taxable income", "standard deduction", "itemized", "salt", "obbba", "mortgage", "married filing", "mfj", "mfs", "head of household", "bracket", "federal income tax"),
+    "calc_schedule_se": ("schedule se", "self-employment", "se tax", "oasdi", "92.35", "8959", "additional medicare", "schedule c"),
+    "calc_cap_gains": ("capital gain", "ltcg", "qualified dividend", "8960", "niit", "3.8%", "1(h)", "preferential"),
+    "calc_qbi_199a": ("199a", "qbi", "qualified business", "sstb", "ubia", "w-2 wage"),
+    "calc_bank_recon": ("bank recon", "reconcil", "deposit in transit", "outstanding check", "nsf", "book balance", "bank balance"),
+    "calc_audit_sample": ("530", "mus", "monetary unit", "audit sampl", "tolerable misstatement", "tainting", "sampling interval", "upper misstatement"),
+    "audit_bank_csv": ("csv", "bank statement", "tie-out", "tie out"),
+    "audit_gl_anomalies": ("240", "anomaly", "anomalies", "benford", "weekend", "journal entry test", "jet"),
+    "ledger_init": ("init", "initialize ledger", "create ledger"),
+    "ledger_post": ("post entry", "post journal", "record journal", "post $"),
+    "ledger_reverse": ("reverse", "reversing"),
+    "ledger_trial_balance": ("trial balance", "ledger balance"),
+    "ledger_verify_chain": ("verify chain", "hash chain", "tamper"),
+    "ledger_gasb34_bridge": ("ledger bridge", "gasb34 bridge"),
+    "ledger_post_budget": ("budget", "appropriation", "estimated revenue"),
+    "ledger_encumber": ("encumber", "encumbrance", "purchase order"),
+    "ledger_liquidate_encumbrance": ("liquidate", "vouch"),
+    "ledger_budget_vs_actual": ("budget vs actual", "budget-to-actual", "variance"),
+    "ledger_export": ("beancount", "export"),
+    "rag_stats": ("rag stats", "corpus stats", "indexed documents"),
+}
+
+_CORE_INSTITUTIONAL_TOOLS = ("calc_expr", "check_je", "rag_search")
+
+
+def _select_institutional_tools(
+    query_text: str,
+    all_tools: List[Dict[str, Any]],
+    *,
+    max_tools: int = 10,
+) -> List[Dict[str, Any]]:
+    """
+    Deterministically select the most relevant Institutional CPA tools (`<= max_tools`)
+    for `query_text` so 4B–8B local models keep prompt prefill compact (<2K tokens)
+    and never overflow default 4K context windows.
+    """
+    if len(all_tools) <= max_tools:
+        return list(all_tools)
+
+    q_low = (query_text or "").lower()
+    q_words = set(re.findall(r"[a-z0-9]{3,}", q_low))
+    by_name = {t["function"]["name"]: t for t in all_tools}
+
+    scored: List[tuple[int, int, str]] = []
+    for idx, t in enumerate(all_tools):
+        name = t["function"]["name"]
+        if name in _CORE_INSTITUTIONAL_TOOLS:
+            continue
+        score = 0
+        if name.lower() in q_low:
+            score += 20
+        for kw in _INSTITUTIONAL_TOOL_KEYWORDS.get(name, ()):
+            if kw in q_low:
+                score += 8 if " " in kw or len(kw) >= 4 else 5
+        desc_words = set(re.findall(r"[a-z0-9]{4,}", (t["function"].get("description") or "").lower()))
+        overlap = len(q_words & desc_words)
+        score += min(overlap, 4)
+        if score > 0:
+            scored.append((score, -idx, name))
+
+    scored.sort(reverse=True)
+    chosen_names: List[str] = []
+    budget_specific = max(1, max_tools - len(_CORE_INSTITUTIONAL_TOOLS))
+    for _, _, name in scored[:budget_specific]:
+        if name not in chosen_names:
+            chosen_names.append(name)
+
+    # Always include lightweight universal helpers (`calc_expr`, `check_je`, `rag_search`)
+    for core_name in _CORE_INSTITUTIONAL_TOOLS:
+        if core_name in by_name and core_name not in chosen_names and len(chosen_names) < max_tools:
+            chosen_names.append(core_name)
+
+    # If the prompt was completely generic (0 specific hits), add common core calculators up to max_tools
+    if len(chosen_names) <= len(_CORE_INSTITUTIONAL_TOOLS):
+        for fallback_name in ("calc_tax1040", "calc_schedule_se", "calc_qbi_199a", "calc_lease", "calc_single_audit", "ledger_trial_balance"):
+            if fallback_name in by_name and fallback_name not in chosen_names and len(chosen_names) < max_tools:
+                chosen_names.append(fallback_name)
+
+    return [by_name[n] for n in chosen_names if n in by_name]
+
+
+def _format_tool_trace_fallback(tool_trace: List[Dict[str, Any]]) -> str:
+    """Format verified tool outputs deterministically if a small model emits an empty final prose turn."""
+    lines = ["**Verified Deterministic Tool Results:**", ""]
+    for item in tool_trace:
+        res = item.get("result")
+        lines.append(f"### `{item['tool']}`")
+        if isinstance(res, dict):
+            for k, v in list(res.items())[:16]:
+                if isinstance(v, (dict, list)):
+                    lines.append(f"- **{k}:** `{json.dumps(v)}`")
+                else:
+                    lines.append(f"- **{k}:** {v}")
+        else:
+            lines.append(f"- {res}")
+        lines.append("")
+    return "\n".join(lines).strip()
+
+
 def _openai_tool_schemas(allow_ledger_writes: bool) -> List[Dict[str, Any]]:
     return [
         {
@@ -332,7 +447,13 @@ def run_local_llm_chat(
         tools = list(SMB_ASK_TOOLS)
     else:
         sys_prompt = load_system_prompt() if system_prompt is None else system_prompt
-        tools = _openai_tool_schemas(allow_ledger_writes=allow_ledger_writes)
+        all_inst_tools = _openai_tool_schemas(allow_ledger_writes=allow_ledger_writes)
+        hist_tail = " ".join(
+            str(h.get("content", ""))
+            for h in (history or [])[-2:]
+            if isinstance(h.get("content"), str)
+        )
+        tools = _select_institutional_tools(f"{hist_tail}\n{user_message}", all_inst_tools, max_tools=10)
 
     _emit({
         "event": "start",
@@ -380,6 +501,7 @@ def run_local_llm_chat(
                 "options": {
                     "temperature": 0,
                     "num_predict": max_tokens,
+                    "num_ctx": 16384,
                 },
             }
             req_native = urllib.request.Request(
@@ -458,6 +580,14 @@ def run_local_llm_chat(
 
         tcalls = msg.get("tool_calls") or []
         if not tcalls:
+            if not clean_content:
+                if tool_trace:
+                    clean_content = _format_tool_trace_fallback(tool_trace)
+                else:
+                    raise RuntimeError(
+                        f"Local model '{model}' returned an empty response without calling any tools "
+                        "(check model context window or Ollama server status)."
+                    )
             out: Dict[str, Any] = {
                 "reply": clean_content,
                 "tool_trace": tool_trace,

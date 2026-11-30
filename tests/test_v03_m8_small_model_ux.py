@@ -694,6 +694,198 @@ class TestM8SeedDemoHTTPAndStrictCSP(unittest.TestCase):
             self.assertEqual(done_ev["reply"], "**Line 31:** $90,627.00")
             self.assertEqual(done_ev["tool_trace"][0]["tool"], "smb_schedule_c_lead_sheet")
 
+    def test_institutional_asc842_tool_selection_num_ctx_and_empty_reply_guard(self):
+        from local_cpa.web import _openai_tool_schemas, _select_institutional_tools
+
+        all_tools = _openai_tool_schemas(allow_ledger_writes=False)
+        self.assertEqual(len(all_tools), 32)
+
+        # 1. Verify all 7 Institutional demo chip prompts select the exact target calculator(s) in <= 10 compact tools
+        demo_cases = [
+            (
+                "Calculate an ASC 842 operating lease commencement JE and amortization schedule for a 5-year lease with $50,000 annual payments, 6% discount rate, paid at period end.",
+                {"calc_lease"},
+            ),
+            (
+                "Under the 2024 OMB 2 CFR Part 200 revision, if an entity expends $12,000,000 in federal awards and is a low-risk auditee, what is the Type A threshold and required percentage-of-coverage?",
+                {"calc_single_audit"},
+            ),
+            (
+                "Compute 2026 Schedule SE tax and IRC § 199A QBI deduction for a single non-SSTB consultant with $160,000 net Schedule C profit and $140,000 taxable income before QBI.",
+                {"calc_schedule_se", "calc_qbi_199a"},
+            ),
+            (
+                "Compute 2026 federal ordinary income tax for a Married Filing Jointly couple with $320,000 wages, $38,000 state and local taxes paid, and $18,000 charitable gifts.",
+                {"calc_tax1040"},
+            ),
+            (
+                "For a 3-year municipal GASB 96 SBITA ($40,000/yr at 4% rate) with $5,000 preliminary project cost, $12,000 initial implementation, and $3,000 training, what is capitalized vs. expensed?",
+                {"calc_sbita"},
+            ),
+            (
+                "Compute a Monetary Unit Sample (AU-C 530) for a $2,500,000 AR population with $75,000 tolerable misstatement, $10,000 expected misstatement, and 5% risk of incorrect acceptance.",
+                {"calc_audit_sample"},
+            ),
+            (
+                "Generate the IRS Pub. 946 MACRS 5-year Half-Year depreciation schedule for $85,000 of plumbing service equipment.",
+                {"calc_macrs"},
+            ),
+        ]
+        for prompt_text, expected_tools in demo_cases:
+            selected = _select_institutional_tools(prompt_text, all_tools, max_tools=10)
+            selected_names = {t["function"]["name"] for t in selected}
+            self.assertLessEqual(len(selected), 10)
+            self.assertLess(len(json.dumps(selected)), 8000)
+            self.assertTrue(
+                expected_tools.issubset(selected_names),
+                f"Expected {expected_tools} in {selected_names} for prompt: {prompt_text}",
+            )
+
+        # 2. Verify Ollama num_ctx >= 16384 + end-to-end Institutional ASC 842 calc_lease execution + post-tool empty fallback
+        seen_reqs: list[dict] = []
+        mode = {"behavior": "normal"}
+
+        class _InstOllamaMock(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                return
+
+            def do_POST(self):  # noqa: N802
+                ln = int(self.headers.get("Content-Length", "0"))
+                req_obj = json.loads(self.rfile.read(ln).decode("utf-8"))
+                seen_reqs.append(req_obj)
+
+                if mode["behavior"] == "empty_first_turn":
+                    # Simulates truncated/broken upstream returning empty content & zero tool_calls
+                    body = json.dumps({"message": {"role": "assistant", "content": ""}, "done": True}) + "\n"
+                elif len(seen_reqs) == 1:
+                    body = json.dumps({
+                        "message": {
+                            "role": "assistant",
+                            "tool_calls": [{
+                                "id": "call_lease_1",
+                                "function": {
+                                    "index": 0,
+                                    "name": "calc_lease",
+                                    "arguments": {
+                                        "pmt": 50000,
+                                        "years": 5,
+                                        "rate": 0.06,
+                                        "due": False,
+                                        "std": "ASC 842",
+                                        "schedule": True,
+                                    },
+                                },
+                            }],
+                        },
+                        "done": True,
+                    }) + "\n"
+                elif mode["behavior"] == "empty_after_tool":
+                    body = json.dumps({"message": {"role": "assistant", "content": ""}, "done": True}) + "\n"
+                else:
+                    tool_msg = [m for m in req_obj["messages"] if m.get("role") == "tool"][0]
+                    lease_res = json.loads(tool_msg["content"])
+                    body = json.dumps({
+                        "message": {
+                            "role": "assistant",
+                            "content": f"ASC 842 Lease Liability: ${lease_res['lease_liability']:,.2f}",
+                        },
+                        "done": True,
+                    }) + "\n"
+
+                raw = body.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/x-ndjson")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        ollama_srv = HTTPServer(("127.0.0.1", 0), _InstOllamaMock)
+        th_o = threading.Thread(target=ollama_srv.serve_forever, daemon=True)
+        th_o.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                ddir = Path(tmp)
+                asc842_q = demo_cases[0][0]
+
+                # 2a. Normal Institutional ASC 842 run
+                res = run_local_llm_chat(
+                    base_url=f"http://127.0.0.1:{ollama_srv.server_address[1]}/api",
+                    model="qwen3:8b",
+                    user_message=asc842_q,
+                    ledger_path=ddir / "legacy.sqlite",
+                    rag_path=ddir / "rag.sqlite",
+                    no_think=True,
+                )
+                self.assertEqual(res["tool_scope"], "institutional")
+                self.assertGreaterEqual(seen_reqs[0]["options"]["num_ctx"], 16384)
+                self.assertLessEqual(len(seen_reqs[0]["tools"]), 10)
+                self.assertEqual(res["tool_trace"][0]["tool"], "calc_lease")
+                self.assertIn("210,618.19", res["reply"])
+
+                # 2b. Empty final turn after tool call falls back to deterministic Markdown summary (never empty!)
+                seen_reqs.clear()
+                mode["behavior"] = "empty_after_tool"
+                res_fb = run_local_llm_chat(
+                    base_url=f"http://127.0.0.1:{ollama_srv.server_address[1]}/api",
+                    model="qwen3:8b",
+                    user_message=asc842_q,
+                    ledger_path=ddir / "legacy.sqlite",
+                    rag_path=ddir / "rag.sqlite",
+                    no_think=True,
+                )
+                self.assertIn("calc_lease", res_fb["reply"])
+                self.assertTrue(len(res_fb["reply"]) > 20)
+
+                # 2c. Empty first turn with zero tool calls MUST raise RuntimeError / stream error (never blank green card!)
+                seen_reqs.clear()
+                mode["behavior"] = "empty_first_turn"
+                with self.assertRaises(RuntimeError):
+                    run_local_llm_chat(
+                        base_url=f"http://127.0.0.1:{ollama_srv.server_address[1]}/api",
+                        model="qwen3:8b",
+                        user_message=asc842_q,
+                        ledger_path=ddir / "legacy.sqlite",
+                        rag_path=ddir / "rag.sqlite",
+                        no_think=True,
+                    )
+
+                srv = create_server(
+                    host="127.0.0.1",
+                    port=0,
+                    ledger_path=ddir / "legacy.sqlite",
+                    rag_path=ddir / "rag.sqlite",
+                    data_dir=ddir,
+                )
+                th = threading.Thread(target=srv.serve_forever, daemon=True)
+                th.start()
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                try:
+                    req = urllib.request.Request(
+                        f"http://127.0.0.1:{srv.server_address[1]}/api/chat/stream",
+                        data=json.dumps({
+                            "base_url": f"http://127.0.0.1:{ollama_srv.server_address[1]}/api",
+                            "model": "qwen3:8b",
+                            "message": asc842_q,
+                            "no_think": True,
+                        }).encode("utf-8"),
+                        headers={
+                            "Content-Type": "application/json",
+                            "X-LocalCPA-Token": srv.session_token,
+                        },
+                    )
+                    with opener.open(req, timeout=15) as r:
+                        events = [json.loads(line.decode("utf-8")) for line in r if line.strip()]
+                    self.assertEqual(events[-1]["event"], "error")
+                    self.assertNotIn("done", [e["event"] for e in events])
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+                    th.join(timeout=2)
+        finally:
+            ollama_srv.shutdown()
+            ollama_srv.server_close()
+            th_o.join(timeout=2)
+
 
 if __name__ == "__main__":
     unittest.main()
