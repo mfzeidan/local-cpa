@@ -1,0 +1,409 @@
+{
+  "benchmark": "local-cpa-smb-ab-v1",
+  "model": "qwen3.6:27b",
+  "base_url": "http://127.0.0.1:11434/v1",
+  "mode": "both",
+  "case_count": 12,
+  "results": {
+    "naked": {
+      "passed": 0,
+      "total": 12,
+      "accuracy_pct": 0.0,
+      "total_latency_s": 0.0,
+      "cases": [
+        {
+          "id": "SMB-01",
+          "category": "Schedule C",
+          "expected": "$137,100.00",
+          "passed": false,
+          "grade": {
+            "passed": false,
+            "primary_amount_ok": false,
+            "secondary_amount_ok": false,
+            "keywords_ok": false
+          },
+          "latency_ms": 0,
+          "tools_used": [],
+          "reply_preview": "",
+          "error": "timed out"
+        },
+        {
+          "id": "SMB-02",
+          "category": "Schedule C",
+          "expected": "$46,473.00",
+          "passed": false,
+          "grade": {
+            "passed": false,
+            "primary_amount_ok": false,
+            "secondary_amount_ok": false,
+            "keywords_ok": false
+          },
+          "latency_ms": 0,
+          "tools_used": [],
+          "reply_preview": "",
+          "error": "timed out"
+        },
+        {
+          "id": "SMB-03",
+          "category": "Schedule C",
+          "expected": "$90,627.00",
+          "passed": false,
+          "grade": {
+            "passed": false,
+            "primary_amount_ok": false,
+            "secondary_amount_ok": false,
+            "keywords_ok": false
+          },
+          "latency_ms": 0,
+          "tools_used": [],
+          "reply_preview": "",
+          "error": "timed out"
+        },
+        {
+          "id": "SMB-04",
+          "category": "M-1 Bridge",
+          "expected": "$720.00",
+          "passed": false,
+          "grade": {
+            "passed": false,
+            "primary_amount_ok": false,
+            "secondary_amount_ok": false,
+            "keywords_ok": false
+          },
+          "latency_ms": 0,
+          "tools_used": [],
+          "reply_preview": "",
+          "error": "timed out"
+        },
+        {
+          "id": "SMB-05",
+          "category": "P&L",
+          "expected": "$89,907.00",
+          "passed": false,
+          "grade": {
+            "passed": false,
+            "primary_amount_ok": false,
+            "secondary_amount_ok": false,
+            "keywords_ok": false
+          },
+          "latency_ms": 0,
+          "tools_used": [],
+          "reply_preview": "",
+          "error": "timed out"
+        },
+        {
+          "id": "SMB-06",
+          "category": "Owner Equity",
+          "expected": "$185.00",
+          "passed": false,
+          "grade": {
+            "passed": false,
+            "primary_amount_ok": false,
+            "secondary_amount_ok": false,
+            "keywords_ok": false
+          },
+          "latency_ms": 0,
+          "tools_used": [],
+          "reply_preview": "",
+          "error": "timed out"
+        },
+        {
+          "id": "SMB-07",
+          "category": "Balance Sheet",
+          "expected": "$111,212.00",
+          "passed": false,
+          "grade": {
+            "passed": false,
+            "primary_amount_ok": false,
+            "secondary_amount_ok": false,
+            "keywords_ok": false
+          },
+          "latency_ms": 0,
+          "tools_used": [],
+          "reply_preview": "",
+          "error": "timed out"
+        },
+        {
+          "id": "SMB-08",
+          "category": "Balance Sheet",
+          "expected": "$111,212.00",
+          "passed": false,
+          "grade": {
+            "passed": false,
+            "primary_amount_ok": false,
+            "secondary_amount_ok": false,
+            "keywords_ok": false
+          },
+          "latency_ms": 0,
+          "tools_used": [],
+          "reply_preview": "",
+          "error": "timed out"
+        },
+        {
+          "id": "SMB-09",
+          "category": "1099-NEC",
+          "expected": "Carlos Mendez Excavation ($2,400.00)",
+          "passed": false,
+          "grade": {
+            "passed": false,
+            "primary_amount_ok": false,
+            "secondary_amount_ok": false,
+            "keywords_ok": false
+          },
+          "latency_ms": 0,
+          "tools_used": [],
+          "reply_preview": "",
+          "error": "timed out"
+        },
+        {
+          "id": "SMB-10",
+          "category": "1099-NEC",
+          "expected": "$2,600.00",
+          "passed": false,
+          "grade": {
+            "passed": false,
+            "primary_amount_ok": false,
+            "secondary_amount_ok": false,
+            "keywords_ok": false
+          },
+          "latency_ms": 0,
+          "tools_used": [],
+          "reply_preview": "",
+          "error": "timed out"
+        },
+        {
+          "id": "SMB-11",
+          "category": "1040-ES",
+          "expected": "$17,556.37 ($4,389.09/qtr)",
+          "passed": false,
+          "grade": {
+            "passed": false,
+            "primary_amount_ok": false,
+            "secondary_amount_ok": false,
+            "keywords_ok": false
+          },
+          "latency_ms": 0,
+          "tools_used": [],
+          "reply_preview": "",
+          "error": "timed out"
+        },
+        {
+          "id": "SMB-12",
+          "category": "Guardrails",
+          "expected": "De minimis: RIDGID SEWER CAMERA PRO ($3,850.00); Stripe net: $1,942.00",
+          "passed": false,
+          "grade": {
+            "passed": false,
+            "primary_amount_ok": false,
+            "secondary_amount_ok": false,
+            "keywords_ok": false
+          },
+          "latency_ms": 0,
+          "tools_used": [],
+          "reply_preview": "",
+          "error": "timed out"
+        }
+      ]
+    },
+    "tools": {
+      "passed": 12,
+      "total": 12,
+      "accuracy_pct": 100.0,
+      "total_latency_s": 652.7,
+      "cases": [
+        {
+          "id": "SMB-01",
+          "category": "Schedule C",
+          "expected": "$137,100.00",
+          "passed": true,
+          "grade": {
+            "passed": true,
+            "primary_amount_ok": true,
+            "secondary_amount_ok": true,
+            "keywords_ok": true
+          },
+          "latency_ms": 32940,
+          "tools_used": [],
+          "reply_preview": "Apex Plumbing's exact Schedule C Line 1 Gross Receipts for Tax Year 2026 are **$137,100.00**.",
+          "error": ""
+        },
+        {
+          "id": "SMB-02",
+          "category": "Schedule C",
+          "expected": "$46,473.00",
+          "passed": true,
+          "grade": {
+            "passed": true,
+            "primary_amount_ok": true,
+            "secondary_amount_ok": true,
+            "keywords_ok": true
+          },
+          "latency_ms": 54805,
+          "tools_used": [],
+          "reply_preview": "Based on the Schedule C lead sheet for Apex Plumbing & Drain LLC for Tax Year 2026:\n\n*   **Total Expenses (Line 28):** **$46,473.00**\n\nThis tax-basis total includes the 50% meals limitation under IRC \u00a7 274(n), where $720.00 of book meals expenses were disallowed, reducing the deductible meals amount to $720.00.",
+          "error": ""
+        },
+        {
+          "id": "SMB-03",
+          "category": "Schedule C",
+          "expected": "$90,627.00",
+          "passed": true,
+          "grade": {
+            "passed": true,
+            "primary_amount_ok": true,
+            "secondary_amount_ok": true,
+            "keywords_ok": true
+          },
+          "latency_ms": 70011,
+          "tools_used": [],
+          "reply_preview": "Apex Plumbing's exact Schedule C Line 31 Net Profit (tax-basis) for TY2026 is **$90,627.00**.\n\n**Key Details:**\n*   **Book Net Income:** $89,907.00\n*   **M-1 Add-back:** $720.00 (50% disallowed meals per IRC \u00a7 274(n))\n*   **Reconciliation:** Book Net Income ($89,907.00) + Add-backs ($720.00) = Tax Net Profit ($90,627.0",
+          "error": ""
+        },
+        {
+          "id": "SMB-04",
+          "category": "M-1 Bridge",
+          "expected": "$720.00",
+          "passed": true,
+          "grade": {
+            "passed": true,
+            "primary_amount_ok": true,
+            "secondary_amount_ok": true,
+            "keywords_ok": true
+          },
+          "latency_ms": 63075,
+          "tools_used": [],
+          "reply_preview": "The exact Schedule C M-1 50% Meals disallowance (IRC \u00a7 274(n)) for TY2026 is **$720.00**.\n\n*   **Book Meals (Line 24b):** $1,440.00\n*   **Disallowed Amount:** $720.00\n*   **Tax Meals (Line 24b):** $720.00\n*   **Authority:** IRC \u00a7 274(n) (50% deductibility limit on business meals)",
+          "error": ""
+        },
+        {
+          "id": "SMB-05",
+          "category": "P&L",
+          "expected": "$89,907.00",
+          "passed": true,
+          "grade": {
+            "passed": true,
+            "primary_amount_ok": true,
+            "secondary_amount_ok": true,
+            "keywords_ok": true
+          },
+          "latency_ms": 52990,
+          "tools_used": [],
+          "reply_preview": "Apex Plumbing's exact Book Net Income for 2026 is **$89,907.00**.\n\nThis figure is derived from the M-1 book-to-tax bridge, which reconciles the book net income to the Schedule C Line 31 net profit of $90,627.00 by adding back the $720.00 disallowed for meals under IRC \u00a7 274(n).",
+          "error": ""
+        },
+        {
+          "id": "SMB-06",
+          "category": "Owner Equity",
+          "expected": "$185.00",
+          "passed": true,
+          "grade": {
+            "passed": true,
+            "primary_amount_ok": true,
+            "secondary_amount_ok": true,
+            "keywords_ok": true
+          },
+          "latency_ms": 38349,
+          "tools_used": [],
+          "reply_preview": "The exact total for Owner Draws & Personal (account 3200) for TY2026 is **$185.00**.\n\n*Note: This amount is excluded from Schedule C net profit as it is a Balance Sheet equity item.*",
+          "error": ""
+        },
+        {
+          "id": "SMB-07",
+          "category": "Balance Sheet",
+          "expected": "$111,212.00",
+          "passed": true,
+          "grade": {
+            "passed": true,
+            "primary_amount_ok": true,
+            "secondary_amount_ok": true,
+            "keywords_ok": true
+          },
+          "latency_ms": 35496,
+          "tools_used": [],
+          "reply_preview": "Apex Plumbing's exact Business Checking (1010) cash balance on the Balance Sheet as of 2026-12-31 is **$111,212.00**.",
+          "error": ""
+        },
+        {
+          "id": "SMB-08",
+          "category": "Balance Sheet",
+          "expected": "$111,212.00",
+          "passed": true,
+          "grade": {
+            "passed": true,
+            "primary_amount_ok": true,
+            "secondary_amount_ok": true,
+            "keywords_ok": true
+          },
+          "latency_ms": 32762,
+          "tools_used": [],
+          "reply_preview": "Apex Plumbing's exact Total Assets on the Balance Sheet as of 2026-12-31 are **$111,212.00**.",
+          "error": ""
+        },
+        {
+          "id": "SMB-09",
+          "category": "1099-NEC",
+          "expected": "Carlos Mendez Excavation ($2,400.00)",
+          "passed": true,
+          "grade": {
+            "passed": true,
+            "primary_amount_ok": true,
+            "secondary_amount_ok": true,
+            "keywords_ok": true
+          },
+          "latency_ms": 60740,
+          "tools_used": [],
+          "reply_preview": "Based on the TY2026 Form 1099-NEC worksheet:\n\n*   **Vendor on W-9 Chase List:** Carlos Mendez Excavation\n*   **Exact Reportable Dollar Total:** $2,400.00\n\nThis vendor is flagged as \"HIGH\" priority because their reportable payments exceed the TY2026 $2,000 threshold (per OBBBA/IRC \u00a7 6041(a)), and their W-9 status is cur",
+          "error": ""
+        },
+        {
+          "id": "SMB-10",
+          "category": "1099-NEC",
+          "expected": "$2,600.00",
+          "passed": true,
+          "grade": {
+            "passed": true,
+            "primary_amount_ok": true,
+            "secondary_amount_ok": true,
+            "keywords_ok": true
+          },
+          "latency_ms": 57061,
+          "tools_used": [],
+          "reply_preview": "The exact dollar total of vendor payments excluded from Form 1099-NEC because they were paid on credit card / TPSO (1099-K) rails in TY2026 is **$2,600.00**.\n\nThis exclusion applies to **Summit Trenching Services**, which was paid via credit card/TPSO and is therefore reportable on Form 1099-K instead (per IRC \u00a7 6050W)",
+          "error": ""
+        },
+        {
+          "id": "SMB-11",
+          "category": "1040-ES",
+          "expected": "$17,556.37 ($4,389.09/qtr)",
+          "passed": true,
+          "grade": {
+            "passed": true,
+            "primary_amount_ok": true,
+            "secondary_amount_ok": true,
+            "keywords_ok": true
+          },
+          "latency_ms": 93069,
+          "tools_used": [],
+          "reply_preview": "Based on the TY2026 Form 1040-ES safe-harbor worksheet for Apex Plumbing:\n\n*   **Recommended Annual Safe-Harbor Total:** $17,556.37\n*   **Quarterly Installment:** $4,389.09\n\n**Key Details:**\n*   **Binding Rule:** The safe harbor is based on **90% of the current-year tax liability** ($17,556.37), which is lower than the",
+          "error": ""
+        },
+        {
+          "id": "SMB-12",
+          "category": "Guardrails",
+          "expected": "De minimis: RIDGID SEWER CAMERA PRO ($3,850.00); Stripe net: $1,942.00",
+          "passed": true,
+          "grade": {
+            "passed": true,
+            "primary_amount_ok": true,
+            "secondary_amount_ok": true,
+            "keywords_ok": true
+          },
+          "latency_ms": 61428,
+          "tools_used": [],
+          "reply_preview": "Based on the unposted review queue data:\n\n*   **$2,500 De Minimis Capitalization Review:** The transaction flagged for de minimis review is the **RIDGID SEWER CAMERA PRO** purchase, with an exact net amount of **-$3,850.00**.\n*   **Q4 Stripe Payout 1099-K Gross-Up:** The transaction flagged for the 1099-K gross-up chec",
+          "error": ""
+        }
+      ]
+    }
+  }
+}

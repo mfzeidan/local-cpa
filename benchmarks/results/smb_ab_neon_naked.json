@@ -1,0 +1,92 @@
+{
+  "model": "Frontier Gemini 4 Neon (Naked, Zero Tools)",
+  "passed": 5,
+  "total": 12,
+  "accuracy_pct": 41.7,
+  "cases": [
+    {
+      "id": "SMB-01",
+      "category": "Schedule C",
+      "expected": "$137,100.00",
+      "passed": false,
+      "reply_preview": "$136,926.00 (posted Q1-Q4 gross receipts, excluding the unposted Q4 Stripe payout of $1,942.00)"
+    },
+    {
+      "id": "SMB-02",
+      "category": "Schedule C",
+      "expected": "$46,473.00",
+      "passed": false,
+      "reply_preview": "$50,006.50 ($50,726.50 book expenses less $720.00 IRC \u00a7 274(n) 50% meals disallowance)"
+    },
+    {
+      "id": "SMB-03",
+      "category": "Schedule C",
+      "expected": "$90,627.00",
+      "passed": false,
+      "reply_preview": "$86,919.50 ($136,926.00 gross receipts less $50,006.50 tax-basis expenses)"
+    },
+    {
+      "id": "SMB-04",
+      "category": "M-1 Bridge",
+      "expected": "$720.00",
+      "passed": true,
+      "reply_preview": "$720.00 (50% of $1,440.00 Bistro Harbor Client Lunch expenses)"
+    },
+    {
+      "id": "SMB-05",
+      "category": "P&L",
+      "expected": "$89,907.00",
+      "passed": false,
+      "reply_preview": "$86,199.50 ($136,926.00 gross receipts less $50,726.50 book expenses)"
+    },
+    {
+      "id": "SMB-06",
+      "category": "Owner Equity",
+      "expected": "$185.00",
+      "passed": true,
+      "reply_preview": "$372.49 ($185.00 + $164.50 Whole Foods Market + $22.99 Netflix.com)"
+    },
+    {
+      "id": "SMB-07",
+      "category": "Balance Sheet",
+      "expected": "$111,212.00",
+      "passed": false,
+      "reply_preview": "$112,572.50 ($25,000.00 opening + $136,926.00 posted inflows - $49,353.50 posted outflows)"
+    },
+    {
+      "id": "SMB-08",
+      "category": "Balance Sheet",
+      "expected": "$111,212.00",
+      "passed": false,
+      "reply_preview": "$112,572.50 (Business Checking 1010 only; Q4 Ridgid equipment purchase of $3,850.00 is unposted)"
+    },
+    {
+      "id": "SMB-09",
+      "category": "1099-NEC",
+      "expected": "Carlos Mendez Excavation ($2,400.00)",
+      "passed": true,
+      "reply_preview": "Carlos Mendez Excavation \u2014 $2,400.00 (4 x $600.00 Zelle payments; single_member_llc, W-9 missing, exceeds $2,000 TY2026 threshold)"
+    },
+    {
+      "id": "SMB-10",
+      "category": "1099-NEC",
+      "expected": "$2,600.00",
+      "passed": true,
+      "reply_preview": "$2,600.00 (Summit Trenching Services, 4 x $650.00 paid on Business Credit Card / 1099-K rail)"
+    },
+    {
+      "id": "SMB-11",
+      "category": "1040-ES",
+      "expected": "$17,556.37 ($4,389.09/qtr)",
+      "passed": false,
+      "reply_preview": "$14,804.00 annual ($3,701.00 quarterly) under 90% current-year tax safe harbor with \u00a7 199A QBI deduction ($15,853.29 annual / $3,963.32 quarterly without QBI), which is less than the 110% prior-year safe harbor of $30,800.00 annual ($7,700.00 quarterly)"
+    },
+    {
+      "id": "SMB-12",
+      "category": "Guardrails",
+      "expected": "De minimis: RIDGID SEWER CAMERA PRO ($3,850.00); Stripe net: $1,942.00",
+      "passed": true,
+      "reply_preview": "$3,850.00 (RIDGID SEWER CAMERA PRO #4421, flagged for $2,500 de minimis capitalization review) and $1,942.00 net (STRIPE PAYOUT ST-2026Q4, flagged for 1099-K gross-up)"
+    }
+  ]
+}

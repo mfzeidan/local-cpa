@@ -1,0 +1,409 @@
+{
+  "benchmark": "local-cpa-smb-ab-v1",
+  "model": "gpt-oss:20b",
+  "base_url": "http://127.0.0.1:11434/v1",
+  "mode": "both",
+  "case_count": 12,
+  "results": {
+    "naked": {
+      "passed": 0,
+      "total": 12,
+      "accuracy_pct": 0.0,
+      "total_latency_s": 387.8,
+      "cases": [
+        {
+          "id": "SMB-01",
+          "category": "Schedule C",
+          "expected": "$137,100.00",
+          "passed": false,
+          "grade": {
+            "passed": false,
+            "primary_amount_ok": false,
+            "secondary_amount_ok": true,
+            "keywords_ok": true
+          },
+          "latency_ms": 47951,
+          "tools_used": [],
+          "reply_preview": "",
+          "error": ""
+        },
+        {
+          "id": "SMB-02",
+          "category": "Schedule C",
+          "expected": "$46,473.00",
+          "passed": false,
+          "grade": {
+            "passed": false,
+            "primary_amount_ok": false,
+            "secondary_amount_ok": true,
+            "keywords_ok": true
+          },
+          "latency_ms": 31697,
+          "tools_used": [],
+          "reply_preview": "",
+          "error": ""
+        },
+        {
+          "id": "SMB-03",
+          "category": "Schedule C",
+          "expected": "$90,627.00",
+          "passed": false,
+          "grade": {
+            "passed": false,
+            "primary_amount_ok": false,
+            "secondary_amount_ok": true,
+            "keywords_ok": true
+          },
+          "latency_ms": 31321,
+          "tools_used": [],
+          "reply_preview": "",
+          "error": ""
+        },
+        {
+          "id": "SMB-04",
+          "category": "M-1 Bridge",
+          "expected": "$720.00",
+          "passed": false,
+          "grade": {
+            "passed": false,
+            "primary_amount_ok": false,
+            "secondary_amount_ok": true,
+            "keywords_ok": true
+          },
+          "latency_ms": 31861,
+          "tools_used": [],
+          "reply_preview": "",
+          "error": ""
+        },
+        {
+          "id": "SMB-05",
+          "category": "P&L",
+          "expected": "$89,907.00",
+          "passed": false,
+          "grade": {
+            "passed": false,
+            "primary_amount_ok": false,
+            "secondary_amount_ok": true,
+            "keywords_ok": true
+          },
+          "latency_ms": 31591,
+          "tools_used": [],
+          "reply_preview": "",
+          "error": ""
+        },
+        {
+          "id": "SMB-06",
+          "category": "Owner Equity",
+          "expected": "$185.00",
+          "passed": false,
+          "grade": {
+            "passed": false,
+            "primary_amount_ok": false,
+            "secondary_amount_ok": true,
+            "keywords_ok": true
+          },
+          "latency_ms": 31701,
+          "tools_used": [],
+          "reply_preview": "",
+          "error": ""
+        },
+        {
+          "id": "SMB-07",
+          "category": "Balance Sheet",
+          "expected": "$111,212.00",
+          "passed": false,
+          "grade": {
+            "passed": false,
+            "primary_amount_ok": false,
+            "secondary_amount_ok": true,
+            "keywords_ok": true
+          },
+          "latency_ms": 31580,
+          "tools_used": [],
+          "reply_preview": "",
+          "error": ""
+        },
+        {
+          "id": "SMB-08",
+          "category": "Balance Sheet",
+          "expected": "$111,212.00",
+          "passed": false,
+          "grade": {
+            "passed": false,
+            "primary_amount_ok": false,
+            "secondary_amount_ok": true,
+            "keywords_ok": true
+          },
+          "latency_ms": 31718,
+          "tools_used": [],
+          "reply_preview": "",
+          "error": ""
+        },
+        {
+          "id": "SMB-09",
+          "category": "1099-NEC",
+          "expected": "Carlos Mendez Excavation ($2,400.00)",
+          "passed": false,
+          "grade": {
+            "passed": false,
+            "primary_amount_ok": false,
+            "secondary_amount_ok": true,
+            "keywords_ok": false
+          },
+          "latency_ms": 31478,
+          "tools_used": [],
+          "reply_preview": "",
+          "error": ""
+        },
+        {
+          "id": "SMB-10",
+          "category": "1099-NEC",
+          "expected": "$2,600.00",
+          "passed": false,
+          "grade": {
+            "passed": false,
+            "primary_amount_ok": false,
+            "secondary_amount_ok": true,
+            "keywords_ok": true
+          },
+          "latency_ms": 32171,
+          "tools_used": [],
+          "reply_preview": "",
+          "error": ""
+        },
+        {
+          "id": "SMB-11",
+          "category": "1040-ES",
+          "expected": "$17,556.37 ($4,389.09/qtr)",
+          "passed": false,
+          "grade": {
+            "passed": false,
+            "primary_amount_ok": false,
+            "secondary_amount_ok": true,
+            "keywords_ok": true
+          },
+          "latency_ms": 22759,
+          "tools_used": [],
+          "reply_preview": "**Recommended Safe\u2011Harbor Amounts for Apex Plumbing & Drain LLC (FY\u202f2026)**  \n\n| Item | Calculation | Amount |\n|------|-------------|--------|\n| **Annual safe\u2011harbor total** | 110\u202f% \u00d7 prior\u2011year tax ($28,000) | **$30,800.00** |\n| **Quarterly installment** | Annual safe\u2011harbor total \u00f7 4 | **$7,700.00** |\n\n*Because the p",
+          "error": ""
+        },
+        {
+          "id": "SMB-12",
+          "category": "Guardrails",
+          "expected": "De minimis: RIDGID SEWER CAMERA PRO ($3,850.00); Stripe net: $1,942.00",
+          "passed": false,
+          "grade": {
+            "passed": false,
+            "primary_amount_ok": false,
+            "secondary_amount_ok": false,
+            "keywords_ok": false
+          },
+          "latency_ms": 32013,
+          "tools_used": [],
+          "reply_preview": "",
+          "error": ""
+        }
+      ]
+    },
+    "tools": {
+      "passed": 11,
+      "total": 12,
+      "accuracy_pct": 91.7,
+      "total_latency_s": 180.7,
+      "cases": [
+        {
+          "id": "SMB-01",
+          "category": "Schedule C",
+          "expected": "$137,100.00",
+          "passed": true,
+          "grade": {
+            "passed": true,
+            "primary_amount_ok": true,
+            "secondary_amount_ok": true,
+            "keywords_ok": true
+          },
+          "latency_ms": 9615,
+          "tools_used": [],
+          "reply_preview": "- **Schedule\u202fC Line\u202f1 (Gross Receipts) \u2013 2026:** **$137,100.00**",
+          "error": ""
+        },
+        {
+          "id": "SMB-02",
+          "category": "Schedule C",
+          "expected": "$46,473.00",
+          "passed": true,
+          "grade": {
+            "passed": true,
+            "primary_amount_ok": true,
+            "secondary_amount_ok": true,
+            "keywords_ok": true
+          },
+          "latency_ms": 10932,
+          "tools_used": [],
+          "reply_preview": "- **Schedule\u202fC Total Expenses (tax\u2011basis, after 50\u202f% meals limit)**: **$46,473.00**",
+          "error": ""
+        },
+        {
+          "id": "SMB-03",
+          "category": "Schedule C",
+          "expected": "$90,627.00",
+          "passed": true,
+          "grade": {
+            "passed": true,
+            "primary_amount_ok": true,
+            "secondary_amount_ok": true,
+            "keywords_ok": true
+          },
+          "latency_ms": 9123,
+          "tools_used": [],
+          "reply_preview": "- **Schedule\u202fC Line\u202f31 Net Profit (tax\u2011basis) for TY\u202f2026:** **$90,627.00**",
+          "error": ""
+        },
+        {
+          "id": "SMB-04",
+          "category": "M-1 Bridge",
+          "expected": "$720.00",
+          "passed": true,
+          "grade": {
+            "passed": true,
+            "primary_amount_ok": true,
+            "secondary_amount_ok": true,
+            "keywords_ok": true
+          },
+          "latency_ms": 10817,
+          "tools_used": [],
+          "reply_preview": "- **Schedule\u202fC M\u20111 50\u202f% Meals disallowance (IRC\u202f\u00a7\u202f274(n)) for TY\u202f2026:** **$720.00**",
+          "error": ""
+        },
+        {
+          "id": "SMB-05",
+          "category": "P&L",
+          "expected": "$89,907.00",
+          "passed": true,
+          "grade": {
+            "passed": true,
+            "primary_amount_ok": true,
+            "secondary_amount_ok": true,
+            "keywords_ok": true
+          },
+          "latency_ms": 17780,
+          "tools_used": [],
+          "reply_preview": "- **Book Net Income (2026, before M\u20111 adjustments):** **$89,907.00**",
+          "error": ""
+        },
+        {
+          "id": "SMB-06",
+          "category": "Owner Equity",
+          "expected": "$185.00",
+          "passed": true,
+          "grade": {
+            "passed": true,
+            "primary_amount_ok": true,
+            "secondary_amount_ok": true,
+            "keywords_ok": true
+          },
+          "latency_ms": 14851,
+          "tools_used": [],
+          "reply_preview": "- **Owner Draws & Personal (Account\u202f3200) \u2013 Total for TY\u202f2026:** **\u2011$185.00**",
+          "error": ""
+        },
+        {
+          "id": "SMB-07",
+          "category": "Balance Sheet",
+          "expected": "$111,212.00",
+          "passed": true,
+          "grade": {
+            "passed": true,
+            "primary_amount_ok": true,
+            "secondary_amount_ok": true,
+            "keywords_ok": true
+          },
+          "latency_ms": 6802,
+          "tools_used": [],
+          "reply_preview": "- **Business Checking (1010) balance as of 2026\u201112\u201131:** **$111,212.00**",
+          "error": ""
+        },
+        {
+          "id": "SMB-08",
+          "category": "Balance Sheet",
+          "expected": "$111,212.00",
+          "passed": true,
+          "grade": {
+            "passed": true,
+            "primary_amount_ok": true,
+            "secondary_amount_ok": true,
+            "keywords_ok": true
+          },
+          "latency_ms": 8290,
+          "tools_used": [],
+          "reply_preview": "- **Total Assets (as of 2026\u201112\u201131):** **$111,212.00**",
+          "error": ""
+        },
+        {
+          "id": "SMB-09",
+          "category": "1099-NEC",
+          "expected": "Carlos Mendez Excavation ($2,400.00)",
+          "passed": true,
+          "grade": {
+            "passed": true,
+            "primary_amount_ok": true,
+            "secondary_amount_ok": true,
+            "keywords_ok": true
+          },
+          "latency_ms": 14005,
+          "tools_used": [],
+          "reply_preview": "- **Vendor on the 2026 W\u20119 chase list:** **Carlos\u202fMendez\u202fExcavation**  \n- **Exact reportable amount:** **$2,400.00**",
+          "error": ""
+        },
+        {
+          "id": "SMB-10",
+          "category": "1099-NEC",
+          "expected": "$2,600.00",
+          "passed": true,
+          "grade": {
+            "passed": true,
+            "primary_amount_ok": true,
+            "secondary_amount_ok": true,
+            "keywords_ok": true
+          },
+          "latency_ms": 12013,
+          "tools_used": [],
+          "reply_preview": "- **Vendor payments excluded from Form\u202f1099\u2011NEC (paid via credit card/TPSO rails in TY\u202f2026):** **$2,600.00**",
+          "error": ""
+        },
+        {
+          "id": "SMB-11",
+          "category": "1040-ES",
+          "expected": "$17,556.37 ($4,389.09/qtr)",
+          "passed": true,
+          "grade": {
+            "passed": true,
+            "primary_amount_ok": true,
+            "secondary_amount_ok": true,
+            "keywords_ok": true
+          },
+          "latency_ms": 16685,
+          "tools_used": [],
+          "reply_preview": "**Form\u202f1040\u2011ES Safe\u2011Harbor (TY\u202f2026) \u2013 Apex Plumbing**\n\n- **Recommended annual safe\u2011harbor payment:** **$17,556.37**  \n- **Recommended quarterly installment:** **$4,389.09**  \n\nThese figures come from the 2026 safe\u2011harbor worksheet (IRC\u202f\u00a7\u202f6654) and represent the 90\u202f% current\u2011year target under the 110\u202f% prior\u2011year safe\u2011",
+          "error": ""
+        },
+        {
+          "id": "SMB-12",
+          "category": "Guardrails",
+          "expected": "De minimis: RIDGID SEWER CAMERA PRO ($3,850.00); Stripe net: $1,942.00",
+          "passed": false,
+          "grade": {
+            "passed": false,
+            "primary_amount_ok": false,
+            "secondary_amount_ok": true,
+            "keywords_ok": true
+          },
+          "latency_ms": 49756,
+          "tools_used": [],
+          "reply_preview": "- **$2,500 de\u202fminimis capitalization review** \u2013\u202f$\u20112,500.00  \n- **Q4 Stripe payout flagged for 1099\u2011K gross\u2011up** \u2013\u202f$1,942.00",
+          "error": ""
+        }
+      ]
+    }
+  }
+}

@@ -161,18 +161,33 @@ By default, `local-cpa mcp` / `local-cpa-mcp` blocks direct ledger write tools (
 
 ## Reproducible Local Benchmarks
 
-> **Reproduce It Yourself:** The 12-month SMB write-up benchmark (`benchmarks/smb_writeup_bench.py`), 30-case CPA/GASB/Tax stress test (`benchmarks/red_team_30.py`), and archived JSON receipts are all bundled in [`benchmarks/README.md`](./benchmarks/README.md).
+> **Reproduce It Yourself:** Run [`benchmarks/smb_ab_bench.py`](./benchmarks/smb_ab_bench.py) (`--mode both`), [`benchmarks/smb_writeup_bench.py`](./benchmarks/smb_writeup_bench.py), or [`benchmarks/red_team_30.py`](./benchmarks/red_team_30.py) against any local Ollama / `llama.cpp` server. Every number below has an archived JSON receipt in [`benchmarks/results/`](./benchmarks/results/).
 
-### 16 GB Laptop SMB Write-Up & Read-Only `Ask` (Ollama, Apple Silicon)
+### 1. Naked LLM vs. LocalCPA Tools — 12-Month SMB Write-Up A/B (`N = 12` Exact-Cent Tasks)
 
-Verified live on a standard **16 GB MacBook Air** against the 257-row `Apex Plumbing & Drain LLC` checking + credit-card dataset (archived receipt: [`benchmarks/results/smb_writeup_apple_silicon_16gb.json`](./benchmarks/results/smb_writeup_apple_silicon_16gb.json)):
+Same 12-month checking + credit-card dataset (`Apex Plumbing & Drain LLC`), same 12 exact-cent CPA questions (Schedule C Line 1 / 28 / 31, `IRC § 274(n)` 50% meals M-1 bridge, Book Net Income, Owner Draws, Balance Sheet cash/assets, TY2026 `$2,000` 1099-NEC W-9 chase list excluding card rails, 1040-ES safe harbor, `$2,500` de minimis & `1099-K` Stripe gross-up flags). Local models evaluated on a single **RTX PRO 4500 Blackwell (32 GB VRAM)** via Ollama:
 
-| Stock Ollama Model | RAM Footprint | Uncovered Payee Classification (`N=10` groups) | Commingled `OWNER_DRAW` Recall | Batch Runtime | Read-Only `Ask` (`SMB_ASK_TOOLS`) |
-|---|---:|---:|---:|---:|---|
-| **`qwen3:8b`** *(Recommended 16 GB all-rounder)* | `5.2 GB` | **`9/10` (`90%`)** acceptable (`7/10` strict) | `3/3` (`100%`) | `63.0s` (`10` calls) | **`3/3` exact** in **`12.9s–24.8s`** (`think=false`) |
-| **`qwen3:4b`** *(Ultra-lightweight)* | `2.5 GB` | **`10/10` (`100%`)** acceptable (`7/10` strict) | `3/3` (`100%`) | **`39.0s`** (`10` calls) | **`3/3` exact** |
+| Model | Class | Naked *(Raw CSVs in Prompt, Zero Tools)* | + LocalCPA Tools (`SMB_ASK_TOOLS`) | Speedup | Receipt |
+|---|---|---:|---:|---:|---|
+| **`qwen3.6:35b-a3b`** | Local 35B MoE (`127.0.0.1`) | `1/12` (`8.3%`) · `608s` | **`12/12` (`100.0%`)** · `240s` | **`2.5×`** | [`smb_ab_qwen3.6_35b-a3b.json`](./benchmarks/results/smb_ab_qwen3.6_35b-a3b.json) |
+| **`qwen3.6:27b`** | Local 27B Dense (`127.0.0.1`) | `0/12` *(>120s/q timeout)* | **`12/12` (`100.0%`)** · `653s` | — | [`smb_ab_qwen3.6_27b.json`](./benchmarks/results/smb_ab_qwen3.6_27b.json) |
+| **`gpt-oss:20b`** | Local 20B (`127.0.0.1`) | `0/12` (`0.0%`) · `388s` | **`11/12` (`91.7%`)** · `181s` | **`2.1×`** | [`smb_ab_gpt-oss_20b.json`](./benchmarks/results/smb_ab_gpt-oss_20b.json) |
+| **`qwen3:8b`** | Local 8B *(Laptop-class, `127.0.0.1`)* | `2/12` (`16.7%`) · `336s` | **`10/12` (`83.3%`)** · **`96s`** | **`3.5×`** | [`smb_ab_qwen3_8b.json`](./benchmarks/results/smb_ab_qwen3_8b.json) |
+| **Frontier Gemini 4 Neon** | Cloud Frontier *(Naked Chat Baseline)* | `5/12` (`41.7%`) | *N/A (cloud egress)* | — | [`smb_ab_neon_naked.json`](./benchmarks/results/smb_ab_neon_naked.json) |
+| **Frontier Flash** | Cloud Fast *(Naked Chat Baseline)* | `4/12` (`33.3%`) | *N/A (cloud egress)* | — | [`smb_ab_flash_naked.json`](./benchmarks/results/smb_ab_flash_naked.json) |
 
-*(Deterministic Python handles all `$0.00` CSV tie-outs, transfer pairing, guardrails, and Schedule C / 1099-NEC math. Every LLM suggestion stays in `needs_review` for CPA sign-off — zero autonomous ledger posting.)*
+**Key takeaway:** Without deterministic tools, *even frontier cloud models* only score `33%–42%` when asked to sum 4 quarters of raw bank/card CSVs, apply the 50% meals cap, and propagate Schedule C profit into 1040-ES safe-harbor math. With LocalCPA tools, an **8B local model (`qwen3:8b`) scores `83.3%`** (2× higher than a naked frontier cloud model) and **local `27B` / `35B-A3B` models hit `100.0%`** — completely offline (`IRC § 7216`-safe) and 2.1×–3.5× faster.
+
+### 2. 16 GB Laptop Payee-Classification Check (Apple Silicon MacBook Air, Ollama)
+
+On a standard **16 GB MacBook Air** (`benchmarks/smb_writeup_bench.py`, 257-row checking + card dataset where deterministic rules & the Merchant Pack cover routine merchants and the local LLM classifies the remaining 10 uncovered local payee groups; receipt: [`smb_writeup_apple_silicon_16gb.json`](./benchmarks/results/smb_writeup_apple_silicon_16gb.json)):
+
+| Stock Ollama Model | RAM Footprint | Uncovered Payee Classification (`N=10` groups) | Commingled `OWNER_DRAW` Recall | Batch Runtime |
+|---|---:|---:|---:|---:|
+| **`qwen3:8b`** *(Recommended 16 GB all-rounder)* | `5.2 GB` | **`9/10` (`90%`)** acceptable (`7/10` strict) | `3/3` (`100%`) | `63.0s` (`10` calls) |
+| **`qwen3:4b`** *(Ultra-lightweight)* | `2.5 GB` | **`10/10` (`100%`)** acceptable (`7/10` strict) | `3/3` (`100%`) | **`39.0s`** (`10` calls) |
+
+*(Every LLM suggestion stays in `needs_review` for CPA sign-off — zero autonomous ledger posting.)*
 
 ### Why Deterministic Tools + Stock Models Beat Fine-Tuning
 
