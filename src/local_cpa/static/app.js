@@ -949,6 +949,9 @@
       } else if (STATE.activeReport === "balance-sheet") {
         const d = await api("/api/smb/reports/balance-sheet?slug=" + slug + "&as_of=" + encodeURIComponent(edate));
         renderBalanceSheet(d);
+      } else if (STATE.activeReport === "cash-flow") {
+        const d = await api("/api/smb/reports/cash-flow?slug=" + slug + "&start_date=" + encodeURIComponent(sdate) + "&end_date=" + encodeURIComponent(edate));
+        renderCashFlowDirect(d);
       } else {
         const d = await api("/api/smb/reports/trial-balance?slug=" + slug + "&as_of=" + encodeURIComponent(edate));
         renderTrialBalance(d);
@@ -956,6 +959,38 @@
     } catch (err) {
       box.innerHTML = '<div class="banner banner-err">' + esc(err.message) + "</div>";
     }
+  }
+
+  function renderCashFlowDirect(d) {
+    function secTable(title, items, netFmt) {
+      const rows = (items || []).length
+        ? items.map((r) =>
+            "<tr><td>" + esc(r.account_code) + "</td><td>" + esc(r.account_name) + "</td>" +
+            '<td class="num">' + esc(r.inflows_formatted) + "</td>" +
+            '<td class="num">' + esc(r.outflows_formatted) + "</td>" +
+            '<td class="num"><strong>' + esc(r.net_formatted) + "</strong></td></tr>"
+          ).join("")
+        : '<tr><td colspan="5" class="hint">No cash activity in period.</td></tr>';
+      return '<h3 class="mt-14">' + esc(title) + "</h3>" +
+        '<table class="data-table"><thead><tr><th>Code</th><th>Account</th><th class="num">Inflows</th><th class="num">Outflows</th><th class="num">Net Cash</th></tr></thead><tbody>' +
+        rows +
+        '<tr class="row-total"><td colspan="4">Net Cash from ' + esc(title) + '</td><td class="num">' + esc(netFmt) + "</td></tr></tbody></table>";
+    }
+    const badge = d.reconciles
+      ? '<span class="badge badge-ok">TIED ($0.00 variance)</span>'
+      : '<span class="badge badge-err">VARIANCE ' + esc(d.variance_formatted) + "</span>";
+    $("report-output-container").innerHTML =
+      '<div class="card-head"><div><h2>Statement of Cash Flows — Direct Method (' + esc(d.start_date) + " to " + esc(d.end_date) + ")</h2>" +
+      '<p class="hint">' + esc(d.standard) + " · Fund: " + esc(d.fund_code) + "</p></div><div>" + badge + "</div></div>" +
+      secTable("Operating Activities", d.operating_activities, d.net_cash_operating_formatted) +
+      secTable("Investing Activities", d.investing_activities, d.net_cash_investing_formatted) +
+      secTable("Financing Activities", d.financing_activities, d.net_cash_financing_formatted) +
+      '<h3 class="mt-14">Cash Reconciliation (ASC 230)</h3>' +
+      '<table class="data-table"><tbody>' +
+      "<tr><td>Opening Cash (&lt; " + esc(d.start_date) + ')</td><td class="num">' + esc(d.opening_cash_formatted) + "</td></tr>" +
+      '<tr><td>Net Change in Cash (Operating + Investing + Financing)</td><td class="num">' + esc(d.net_change_in_cash_formatted) + "</td></tr>" +
+      '<tr class="row-total"><td>Ending Cash (&le; ' + esc(d.end_date) + ')</td><td class="num">' + esc(d.ending_cash_formatted) + "</td></tr>" +
+      "</tbody></table>";
   }
 
   function renderScheduleC(d) {
@@ -1637,13 +1672,15 @@
       const banner = $("import-tieout-banner");
       banner.classList.add("hidden");
       try {
-        if (!STATE.selectedCsvFile) throw new Error("Choose or drop a CSV file first.");
+        if (!STATE.selectedCsvFile) throw new Error("Choose or drop a CSV or digital PDF file first.");
         const baId = $("csv-bank-account").value;
         if (!baId) throw new Error("Select a bank/card account first.");
+        const fileName = STATE.selectedCsvFile.name || "statement.csv";
+        const isPdf = fileName.toLowerCase().endsWith(".pdf") || STATE.selectedCsvFile.type === "application/pdf";
         const params = new URLSearchParams({
           slug: STATE.activeSlug,
           bank_account_id: baId,
-          filename: STATE.selectedCsvFile.name || "statement.csv",
+          filename: fileName,
         });
         const oCents = parseDollarsToCents($("csv-opening").value);
         const cCents = parseDollarsToCents($("csv-closing").value);
@@ -1651,13 +1688,16 @@
         if (cCents != null) params.set("closing_cents", String(cCents));
         if ($("csv-start").value) params.set("period_start", $("csv-start").value);
         if ($("csv-end").value) params.set("period_end", $("csv-end").value);
-        if ($("csv-preset") && $("csv-preset").value) params.set("csv_preset", $("csv-preset").value);
+        if (!isPdf && $("csv-preset") && $("csv-preset").value) {
+          params.set("csv_preset", $("csv-preset").value);
+        }
 
-        const resp = await fetch("/api/smb/import-csv?" + params.toString(), {
+        const endpoint = isPdf ? "/api/smb/import-pdf?" : "/api/smb/import-csv?";
+        const resp = await fetch(endpoint + params.toString(), {
           method: "POST",
           headers: {
             "X-LocalCPA-Token": SESSION_TOKEN,
-            "Content-Type": "text/csv",
+            "Content-Type": isPdf ? "application/pdf" : "text/csv",
           },
           body: STATE.selectedCsvFile,
         });
@@ -1689,6 +1729,152 @@
         banner.classList.remove("hidden");
       }
     });
+
+    // Receipt Drop & Exact-Cent Matching (v0.4.0)
+    const rcptDrop = $("receipt-dropzone");
+    const rcptInput = $("receipt-file-input");
+    const rcptLabel = $("receipt-file-label");
+    if (rcptDrop && rcptInput) {
+      rcptDrop.addEventListener("click", () => rcptInput.click());
+      rcptDrop.addEventListener("dragover", (e) => { e.preventDefault(); rcptDrop.classList.add("drag-over"); });
+      rcptDrop.addEventListener("dragleave", () => rcptDrop.classList.remove("drag-over"));
+      rcptDrop.addEventListener("drop", (e) => {
+        e.preventDefault();
+        rcptDrop.classList.remove("drag-over");
+        if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0]) {
+          STATE.selectedReceiptFile = e.dataTransfer.files[0];
+          if (rcptLabel) rcptLabel.textContent = "Selected: " + STATE.selectedReceiptFile.name;
+        }
+      });
+      rcptInput.addEventListener("change", () => {
+        if (rcptInput.files && rcptInput.files[0]) {
+          STATE.selectedReceiptFile = rcptInput.files[0];
+          if (rcptLabel) rcptLabel.textContent = "Selected: " + STATE.selectedReceiptFile.name;
+        }
+      });
+    }
+
+    async function loadReceiptsAndMatches() {
+      if (!STATE.activeSlug) return;
+      const box = $("receipt-matches-container");
+      if (!box) return;
+      try {
+        const matchRes = await apiGet("/api/smb/receipts/match?slug=" + encodeURIComponent(STATE.activeSlug) + "&window_days=7");
+        const listRes = await apiGet("/api/smb/receipts?slug=" + encodeURIComponent(STATE.activeSlug));
+        const receipts = listRes.receipts || [];
+        const matchesById = {};
+        (matchRes.matches || []).forEach((m) => { matchesById[m.receipt_id] = m.candidates || []; });
+        if (!receipts.length) {
+          box.innerHTML = '<p class="hint">No receipts uploaded yet for this workspace.</p>';
+          return;
+        }
+        let html = '<table class="data-table"><thead><tr><th>Receipt</th><th>Amount</th><th>Date</th><th>Status / Exact-Cent Matches (±7d)</th></tr></thead><tbody>';
+        receipts.forEach((r) => {
+          const amtTxt = r.amount_cents != null ? fmtCents(r.amount_cents) : "—";
+          let statusHtml = "";
+          if (r.bank_txn_id != null || r.entry_id != null) {
+            statusHtml = '<span class="badge badge-ok">Attached</span>' +
+              (r.bank_txn_id != null ? " Txn #" + esc(r.bank_txn_id) : "") +
+              (r.entry_id != null ? " · JE #" + esc(r.entry_id) : "");
+          } else {
+            const cands = matchesById[r.receipt_id] || [];
+            if (!cands.length) {
+              statusHtml = '<span class="hint">Unmatched (no exact-cent ±7d candidate)</span>';
+            } else {
+              statusHtml = cands.slice(0, 3).map((c) =>
+                '<div class="mt-4">' +
+                  '<button type="button" class="btn btn-sec btn-xs" data-action="attach-receipt" data-receipt-id="' + esc(r.receipt_id) + '" data-txn-id="' + esc(c.bank_txn_id) + '">Attach</button> ' +
+                  '<span>' + esc(c.txn_date) + ' · ' + esc(c.raw_description) + ' (' + fmtCents(c.signed_cents) + (c.days_apart != null ? ', ±' + c.days_apart + 'd' : '') + ')</span>' +
+                '</div>'
+              ).join("");
+            }
+          }
+          html += '<tr><td>' + esc(r.filename) + '</td><td class="num">' + amtTxt + '</td><td>' + esc(r.receipt_date || "—") + '</td><td>' + statusHtml + '</td></tr>';
+        });
+        html += "</tbody></table>";
+        box.innerHTML = html;
+      } catch (err) {
+        box.innerHTML = '<p class="hint">Could not load receipts: ' + esc(err.message) + "</p>";
+      }
+    }
+
+    if ($("btn-refresh-receipts")) {
+      $("btn-refresh-receipts").addEventListener("click", loadReceiptsAndMatches);
+    }
+
+    if ($("receipt-matches-container")) {
+      $("receipt-matches-container").addEventListener("click", async (e) => {
+        const btn = e.target.closest('button[data-action="attach-receipt"]');
+        if (!btn || !STATE.activeSlug) return;
+        const banner = $("receipt-status-banner");
+        try {
+          await api("/api/smb/receipts/attach", {
+            slug: STATE.activeSlug,
+            receipt_id: parseInt(btn.dataset.receiptId, 10),
+            bank_txn_id: parseInt(btn.dataset.txnId, 10),
+          });
+          if (banner) {
+            banner.className = "banner banner-ok mt-10";
+            banner.textContent = "Receipt #" + btn.dataset.receiptId + " attached to bank_txn #" + btn.dataset.txnId + ".";
+            banner.classList.remove("hidden");
+          }
+          await loadReceiptsAndMatches();
+        } catch (err) {
+          if (banner) {
+            banner.className = "banner banner-err mt-10";
+            banner.textContent = "Attach failed: " + err.message;
+            banner.classList.remove("hidden");
+          }
+        }
+      });
+    }
+
+    if ($("form-upload-receipt")) {
+      $("form-upload-receipt").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        if (!STATE.activeSlug) return;
+        const banner = $("receipt-status-banner");
+        if (banner) banner.classList.add("hidden");
+        try {
+          if (!STATE.selectedReceiptFile) throw new Error("Choose or drop a receipt file (PDF/PNG/JPG) first.");
+          const fname = STATE.selectedReceiptFile.name || "receipt.pdf";
+          const params = new URLSearchParams({ slug: STATE.activeSlug, filename: fname });
+          const amtCents = parseDollarsToCents($("receipt-amount").value);
+          if (amtCents != null) params.set("amount_cents", String(amtCents));
+          if ($("receipt-date").value) params.set("receipt_date", $("receipt-date").value);
+          if ($("receipt-vendor").value.trim()) params.set("vendor_hint", $("receipt-vendor").value.trim());
+          if ($("receipt-txn-id").value.trim()) params.set("bank_txn_id", $("receipt-txn-id").value.trim());
+
+          const ctype = STATE.selectedReceiptFile.type || "application/octet-stream";
+          const resp = await fetch("/api/smb/receipts/upload?" + params.toString(), {
+            method: "POST",
+            headers: {
+              "X-LocalCPA-Token": SESSION_TOKEN,
+              "Content-Type": ctype,
+            },
+            body: STATE.selectedReceiptFile,
+          });
+          const res = await resp.json();
+          if (!resp.ok) throw new Error(res.error || "HTTP " + resp.status);
+          if (banner) {
+            banner.className = "banner banner-ok mt-10";
+            banner.textContent = "Uploaded receipt #" + res.receipt_id + " (" + fname + ")." +
+              (res.bank_txn_id != null ? " Attached to Txn #" + res.bank_txn_id + "." : " Showing exact-cent ±7d match suggestions below.");
+            banner.classList.remove("hidden");
+          }
+          STATE.selectedReceiptFile = null;
+          if (rcptInput) rcptInput.value = "";
+          if (rcptLabel) rcptLabel.textContent = "Drop receipt (PDF / PNG / JPG) here or click to browse (max 25 MiB)";
+          await loadReceiptsAndMatches();
+        } catch (err) {
+          if (banner) {
+            banner.className = "banner banner-err mt-10";
+            banner.textContent = "Receipt upload failed: " + err.message;
+            banner.classList.remove("hidden");
+          }
+        }
+      });
+    }
 
     // Review queue filters & actions
     $("queue-status-filter").addEventListener("change", loadReviewTab);

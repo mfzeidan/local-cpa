@@ -174,8 +174,8 @@
         </div>
 
         <div class="card">
-          <h2>Import Bank / Card Statement CSV</h2>
-          <p class="hint">Exact integer-cent tie-out (<code>Opening + Σ = Closing</code>), prior-statement continuity check, cross-batch dedupe, and transfer pairing.</p>
+          <h2>Import Bank / Card Statement (CSV or Digital PDF)</h2>
+          <p class="hint">Exact integer-cent tie-out (<code>Opening + Σ = Closing</code>), prior-statement continuity check, cross-batch dedupe, and transfer pairing. Digital PDFs require optional <code>local-cpa[pdf-intake]</code>.</p>
           <form id="form-import-csv" class="form-grid">
             <div>
               <label for="csv-bank-account">Statement Account</label>
@@ -213,8 +213,8 @@
             </div>
             <div class="span-2">
               <div id="csv-dropzone" class="dropzone" tabindex="0">
-                <input id="csv-file-input" type="file" accept=".csv,text/csv" class="sr-only" />
-                <span id="csv-file-label">Drop statement CSV here or click to browse (max 25 MiB)</span>
+                <input id="csv-file-input" type="file" accept=".csv,.pdf,text/csv,application/pdf" class="sr-only" />
+                <span id="csv-file-label">Drop statement CSV or digital PDF here or click to browse (max 25 MiB)</span>
               </div>
             </div>
             <div class="span-2">
@@ -292,6 +292,47 @@
         <div id="queue-status-counts" class="status-bar mb-10"></div>
         <div id="queue-action-error" class="banner banner-err hidden mb-10"></div>
         <div id="review-queue-container"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>Receipt Drop &amp; Exact-Cent Matching</h2>
+            <p class="hint">Drop PDF, PNG, or JPG receipts (stored content-addressed with <code>0600</code> perms) and match deterministically by exact cents within <code>±7</code> days.</p>
+          </div>
+          <div class="btn-row">
+            <button type="button" class="btn btn-sec" id="btn-refresh-receipts">Refresh Receipts &amp; Matches</button>
+          </div>
+        </div>
+        <form id="form-upload-receipt" class="form-grid">
+          <div>
+            <label for="receipt-amount">Receipt Amount ($)</label>
+            <input id="receipt-amount" type="text" placeholder="e.g. 142.50" />
+          </div>
+          <div>
+            <label for="receipt-date">Receipt Date</label>
+            <input id="receipt-date" type="date" />
+          </div>
+          <div>
+            <label for="receipt-vendor">Vendor Hint (optional)</label>
+            <input id="receipt-vendor" type="text" placeholder="e.g. Home Depot" />
+          </div>
+          <div>
+            <label for="receipt-txn-id">Direct Txn ID (optional)</label>
+            <input id="receipt-txn-id" type="number" min="1" placeholder="Leave blank to match" />
+          </div>
+          <div class="span-2">
+            <div id="receipt-dropzone" class="dropzone" tabindex="0">
+              <input id="receipt-file-input" type="file" accept=".pdf,.png,.jpg,.jpeg,application/pdf,image/png,image/jpeg" class="sr-only" />
+              <span id="receipt-file-label">Drop receipt (PDF / PNG / JPG) here or click to browse (max 25 MiB)</span>
+            </div>
+          </div>
+          <div class="span-2">
+            <button type="submit" class="btn btn-primary">Upload Receipt &amp; Find Matches</button>
+          </div>
+        </form>
+        <div id="receipt-status-banner" class="banner hidden mt-10"></div>
+        <div id="receipt-matches-container" class="mt-10"></div>
       </div>
     </div>
   </section>
@@ -376,6 +417,7 @@
             <button type="button" class="subtab active" data-report="schedule-c">Schedule C Lead Sheet</button>
             <button type="button" class="subtab" data-report="pnl">Profit &amp; Loss (Book vs Tax)</button>
             <button type="button" class="subtab" data-report="balance-sheet">Balance Sheet</button>
+            <button type="button" class="subtab" data-report="cash-flow">Cash Flow (Direct)</button>
             <button type="button" class="subtab" data-report="trial-balance">Trial Balance</button>
           </div>
           <div class="toolbar-group">

@@ -33,6 +33,7 @@ from .packet import build_year_end_packet
 from .rag import ingest_path, rag_stats, search_index
 from .reconcile import compute_reconciliation, finalize_reconciliation
 from .reports import (
+    cash_flow_direct,
     estimate_1040_es_safe_harbor,
     firm_overview_dashboard,
     schedule_c_lead_sheet,
@@ -50,6 +51,8 @@ from .review import (
 )
 from .schema_smb import set_period_lock
 from .setup_wizard import configure_mcp_client, run_doctor
+from .pdf_intake import PdfIntakeDependencyError, import_bank_pdf
+from .receipts import attach_receipt, list_receipts, match_receipts
 from .smb_intake import import_bank_csv
 from .tax_1099 import compute_1099_nec_worksheet, export_ask_client_sheet
 from .web import serve_web
@@ -156,6 +159,21 @@ def main(argv: Optional[List[str]] = None) -> None:
         help="Bank CSV format preset (default: auto-detect)",
     )
 
+    sp = smb_sub.add_parser("import-pdf", help="Import a digital bank or credit-card PDF statement (requires optional pdfplumber extra)")
+    sp.add_argument("--slug", required=True)
+    sp.add_argument("--account-id", type=int, required=True)
+    sp.add_argument("pdf_file", type=Path)
+    sp.add_argument("--opening", default=None, help="Statement opening balance in dollars (overrides PDF header)")
+    sp.add_argument("--closing", default=None, help="Statement closing balance in dollars (overrides PDF header)")
+    sp.add_argument("--start-date", default=None)
+    sp.add_argument("--end-date", default=None)
+    sp.add_argument(
+        "--bank",
+        default="auto",
+        choices=["auto", "chase", "bofa", "amex", "wells_fargo", "generic"],
+        help="Bank PDF parser hint (default: auto-detect)",
+    )
+
     sp = smb_sub.add_parser("review-queue", help="Show payee-grouped review queue")
     sp.add_argument("--slug", required=True)
     sp.add_argument("--status", default=None, choices=["needs_review", "ready", "ask_client", "posted", "excluded_dup"])
@@ -245,6 +263,13 @@ def main(argv: Optional[List[str]] = None) -> None:
     sp.add_argument("--slug", required=True)
     sp.add_argument("--tax-year", type=int, default=2026)
 
+    sp = smb_sub.add_parser("cash-flow", help="Generate ASC 230 Direct-Method Statement of Cash Flows")
+    sp.add_argument("--slug", required=True)
+    sp.add_argument("--tax-year", type=int, default=2026)
+    sp.add_argument("--start-date", default=None, help="Period start YYYY-MM-DD (default: <tax-year>-01-01)")
+    sp.add_argument("--end-date", default=None, help="Period end YYYY-MM-DD (default: <tax-year>-12-31)")
+    sp.add_argument("--fund", default=None, help="Optional fund code filter (default: all funds)")
+
     sp = smb_sub.add_parser("1099-nec", help="Generate Form 1099-NEC Prep Worksheet & W-9 Chase List")
     sp.add_argument("--slug", required=True)
     sp.add_argument("--tax-year", type=int, default=2026)
@@ -288,6 +313,25 @@ def main(argv: Optional[List[str]] = None) -> None:
     sp.add_argument("--slug", required=True)
     sp.add_argument("--tax-year", type=int, default=2026)
     sp.add_argument("--out", type=Path, default=None)
+
+    sp = smb_sub.add_parser("attach-receipt", help="Upload and/or attach a receipt (PDF/PNG/JPG) to a bank transaction or journal entry")
+    sp.add_argument("--slug", required=True)
+    sp.add_argument("receipt_file", type=Path, nargs="?", default=None, help="Receipt file path (PDF/PNG/JPG)")
+    sp.add_argument("--receipt-id", type=int, default=None, help="Existing uploaded receipt ID to attach")
+    sp.add_argument("--txn-id", type=int, default=None, help="Target bank_txn ID")
+    sp.add_argument("--entry-id", type=int, default=None, help="Target posted journal_entry ID")
+    sp.add_argument("--amount", default=None, help="Receipt dollar amount (exact Decimal -> cents)")
+    sp.add_argument("--date", default=None, help="Receipt date YYYY-MM-DD")
+    sp.add_argument("--vendor", default="", help="Optional vendor name hint")
+    sp.add_argument("--note", default="", help="Optional preparer note")
+
+    sp = smb_sub.add_parser("match-receipts", help="Find deterministic exact-cent (±7 day) bank transaction match suggestions for receipts")
+    sp.add_argument("--slug", required=True)
+    sp.add_argument("--receipt-id", type=int, default=None, help="Specific receipt attachment ID")
+    sp.add_argument("--amount", default=None, help="Ad-hoc dollar amount to match")
+    sp.add_argument("--date", default=None, help="Ad-hoc receipt date YYYY-MM-DD")
+    sp.add_argument("--vendor", default="", help="Optional vendor name hint")
+    sp.add_argument("--window-days", type=int, default=7, help="Date window in calendar days (default: 7)")
 
     # --- calc ---
     p_calc = sub.add_parser("calc", help="Run any deterministic Decimal calculator")
@@ -491,6 +535,21 @@ def main(argv: Optional[List[str]] = None) -> None:
                 csv_preset=args.preset,
                 data_dir=ddir,
             )
+        elif sc == "import-pdf":
+            pdf_path = args.pdf_file.expanduser()
+            raw = pdf_path.read_bytes()
+            res = import_bank_pdf(
+                args.slug,
+                args.account_id,
+                raw,
+                filename=pdf_path.name,
+                opening_balance_cents=to_cents(args.opening) if args.opening is not None else None,
+                closing_balance_cents=to_cents(args.closing) if args.closing is not None else None,
+                period_start=args.start_date,
+                period_end=args.end_date,
+                bank_hint=args.bank,
+                data_dir=ddir,
+            )
         elif sc == "review-queue":
             res = get_review_queue(
                 args.slug,
@@ -604,6 +663,16 @@ def main(argv: Optional[List[str]] = None) -> None:
                 )
         elif sc == "schedule-c":
             res = schedule_c_lead_sheet(args.slug, tax_year=args.tax_year, data_dir=ddir)
+        elif sc == "cash-flow":
+            sdate = args.start_date or f"{args.tax_year}-01-01"
+            edate = args.end_date or f"{args.tax_year}-12-31"
+            res = cash_flow_direct(
+                args.slug,
+                start_date=sdate,
+                end_date=edate,
+                fund_code=args.fund,
+                data_dir=ddir,
+            )
         elif sc == "1099-nec":
             res = compute_1099_nec_worksheet(args.slug, tax_year=args.tax_year, data_dir=ddir)
         elif sc == "1040-es":
@@ -640,6 +709,32 @@ def main(argv: Optional[List[str]] = None) -> None:
                 args.slug,
                 tax_year=args.tax_year,
                 output_path=args.out,
+                data_dir=ddir,
+            )
+        elif sc == "attach-receipt":
+            raw_rcpt = args.receipt_file.expanduser().read_bytes() if args.receipt_file else None
+            rcpt_name = args.receipt_file.name if args.receipt_file else None
+            res = attach_receipt(
+                args.slug,
+                file_bytes=raw_rcpt,
+                filename=rcpt_name,
+                receipt_id=args.receipt_id,
+                bank_txn_id=args.txn_id,
+                entry_id=args.entry_id,
+                amount_cents=to_cents(args.amount) if args.amount is not None else None,
+                receipt_date=args.date,
+                vendor_hint=args.vendor,
+                note=args.note,
+                data_dir=ddir,
+            )
+        elif sc == "match-receipts":
+            res = match_receipts(
+                args.slug,
+                receipt_id=args.receipt_id,
+                amount_cents=to_cents(args.amount) if args.amount is not None else None,
+                receipt_date=args.date,
+                vendor_hint=args.vendor,
+                window_days=args.window_days,
                 data_dir=ddir,
             )
         else:

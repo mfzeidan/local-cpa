@@ -29,6 +29,7 @@ from .rag import search_index
 from .reconcile import finalize_reconciliation, list_reconciliations
 from .reports import (
     balance_sheet,
+    cash_flow_direct,
     estimate_1040_es_safe_harbor,
     profit_and_loss,
     schedule_c_lead_sheet,
@@ -107,6 +108,21 @@ SMB_ASK_TOOLS: List[Dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "smb_cash_flow_direct",
+            "description": "Get ASC 230 Direct-Method Cash Flow Statement (Operating, Investing, Financing, Opening/Ending Cash tie-out).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "start_date": {"type": "string", "description": "Start YYYY-MM-DD"},
+                    "end_date": {"type": "string", "description": "End YYYY-MM-DD"},
+                },
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "smb_1099_nec_worksheet",
             "description": "Get Form 1099-NEC prep worksheet: statutory threshold ($2,000 TY2026 OBBBA / $600 TY2025), reportable vendors, card/1099-K exclusions, W-9 chase list, and unmapped payees.",
             "parameters": {
@@ -176,8 +192,8 @@ SMB_SMALL_MODEL_SYSTEM_PROMPT = (
     "You are LocalCPA, a private offline Small Business CPA assistant operating in READ-ONLY mode.\n"
     "Rules:\n"
     "1. ZERO mental math. ALWAYS call the relevant tool (`smb_schedule_c_lead_sheet`, `smb_profit_and_loss`, "
-    "`smb_balance_sheet`, `smb_1099_nec_worksheet`, `smb_1040_es_safe_harbor`, `smb_review_and_exceptions`, "
-    "or `rag_search`) before answering any question about balances, profit, vendors, 1099s, estimated taxes, or open items.\n"
+    "`smb_balance_sheet`, `smb_cash_flow_direct`, `smb_1099_nec_worksheet`, `smb_1040_es_safe_harbor`, `smb_review_and_exceptions`, "
+    "or `rag_search`) before answering any question about balances, cash flow, profit, vendors, 1099s, estimated taxes, or open items.\n"
     "2. Report ONLY exact dollar amounts, counts, vendor names, and statutory rules returned by the tool "
     "(such as IRC § 274(n) 50% meals add-back, OBBBA $2,000 TY2026 1099-NEC threshold, IRC § 6050W 1099-K card exclusion, "
     "IRC § 6045(f) legal/medical override, and IRC § 6654 1040-ES safe harbor). NEVER fabricate numbers.\n"
@@ -538,6 +554,36 @@ def dispatch_smb_ask_tool(
         as_of = str(safe_args.get("as_of") or f"{default_year}-12-31").strip()
         raw = balance_sheet(clean_slug, as_of=as_of, data_dir=data_dir)
         return _compact_balance_sheet(raw)
+
+    if name == "smb_cash_flow_direct":
+        sdate = str(safe_args.get("start_date") or f"{default_year}-01-01").strip()
+        edate = str(safe_args.get("end_date") or f"{default_year}-12-31").strip()
+        raw = cash_flow_direct(clean_slug, start_date=sdate, end_date=edate, data_dir=data_dir)
+        return {
+            "standard": raw["standard"],
+            "start_date": raw["start_date"],
+            "end_date": raw["end_date"],
+            "opening_cash": raw["opening_cash_formatted"],
+            "net_cash_operating": raw["net_cash_operating_formatted"],
+            "net_cash_investing": raw["net_cash_investing_formatted"],
+            "net_cash_financing": raw["net_cash_financing_formatted"],
+            "net_change_in_cash": raw["net_change_in_cash_formatted"],
+            "ending_cash": raw["ending_cash_formatted"],
+            "reconciles": raw["reconciles"],
+            "variance": raw["variance_formatted"],
+            "operating_items": [
+                {"code": r["account_code"], "name": r["account_name"], "net": r["net_formatted"]}
+                for r in raw["operating_activities"]
+            ],
+            "investing_items": [
+                {"code": r["account_code"], "name": r["account_name"], "net": r["net_formatted"]}
+                for r in raw["investing_activities"]
+            ],
+            "financing_items": [
+                {"code": r["account_code"], "name": r["account_name"], "net": r["net_formatted"]}
+                for r in raw["financing_activities"]
+            ],
+        }
 
     if name == "smb_1099_nec_worksheet":
         ty = _coerce_tax_year(safe_args.get("tax_year"), default_year)

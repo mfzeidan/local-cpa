@@ -977,6 +977,282 @@ def _fetch_existing_fingerprints(con: sqlite3.Connection, fps: List[str]) -> set
     return existing
 
 
+def _ingest_parsed_statement_rows(
+    slug: str,
+    bank_acct: Dict[str, Any],
+    parsed_rows: List[Dict[str, Any]],
+    raw_bytes: bytes,
+    filename: str,
+    *,
+    mime_type: str,
+    parser_version: str,
+    opening_balance_cents: Optional[int] = None,
+    closing_balance_cents: Optional[int] = None,
+    period_start: Optional[str] = None,
+    period_end: Optional[str] = None,
+    effective_col_map: Optional[Dict[str, str]] = None,
+    save_column_map: bool = False,
+    format_meta: Optional[Dict[str, Any]] = None,
+    run_transfer_pairing: bool = True,
+    data_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """
+    Shared deterministic ingestion pipeline for both CSV (`import_bank_csv`) and
+    digital PDF (`import_bank_pdf`) statements.
+
+    Computes `duplicate_ordinal`, SHA-256 fingerprints, exact integer-cent tie-outs
+    (`Opening + Σ == Closing` for checking/savings, `Opening - Σ == Closing` for credit cards),
+    prior-statement continuity, content-addressed `source_documents`, `import_batches`,
+    `bank_txns` (preserving `source_page`), waterfall suggestions, and transfer pairing.
+    """
+    if not parsed_rows:
+        raise ValueError("Statement contains no parsed transaction rows.")
+
+    acct_id = int(bank_acct["id"])
+    kind = bank_acct["kind"]
+    sign_conv = bank_acct["sign_convention"]
+    fmeta = format_meta or {
+        "effective_sign_convention": sign_conv,
+        "detected_format": "generic",
+        "preamble_lines_stripped": 0,
+        "skipped_non_posted_rows": 0,
+    }
+
+    # Compute duplicate_ordinal within this statement, fingerprints, and normalized payees
+    seen_in_batch: Dict[Tuple[str, int, str], int] = {}
+    within_batch_repeats = 0
+    enriched_rows: List[Dict[str, Any]] = []
+
+    for r in parsed_rows:
+        iso_date = r["iso_date"]
+        signed_cents = strict_int(r["signed_cents"], "signed_cents")
+        raw_desc = r["raw_description"]
+        norm_raw = _normalize_raw_desc_for_fp(raw_desc)
+        key = (iso_date, signed_cents, norm_raw)
+        ordinal = seen_in_batch.get(key, 0) + 1
+        seen_in_batch[key] = ordinal
+        is_repeat = 1 if ordinal > 1 else 0
+        if is_repeat:
+            within_batch_repeats += 1
+        fp = compute_txn_fingerprint(acct_id, iso_date, signed_cents, norm_raw, ordinal)
+        norm_payee = normalize_payee(raw_desc)
+        src_page = r.get("source_page")
+        if src_page is not None:
+            src_page = strict_int(src_page, "source_page")
+        enriched_rows.append(
+            {
+                "row_num": strict_int(r["row_num"], "row_num"),
+                "iso_date": iso_date,
+                "raw_description": raw_desc,
+                "norm_payee": norm_payee,
+                "signed_cents": signed_cents,
+                "duplicate_ordinal": ordinal,
+                "within_batch_repeat": is_repeat,
+                "fingerprint": fp,
+                "source_page": src_page,
+            }
+        )
+
+    eff_period_start = period_start if period_start is not None else min(r["iso_date"] for r in enriched_rows)
+    eff_period_end = period_end if period_end is not None else max(r["iso_date"] for r in enriched_rows)
+
+    # Exact integer-cent tie-out computed over ALL rows in the statement
+    total_signed_cents = sum(r["signed_cents"] for r in enriched_rows)
+    computed_closing_cents: Optional[int] = None
+    variance_cents = 0
+    reconciled_tie_out = 0
+    if opening_balance_cents is not None and closing_balance_cents is not None:
+        if kind == "credit_card":
+            computed_closing_cents = opening_balance_cents - total_signed_cents
+        else:
+            computed_closing_cents = opening_balance_cents + total_signed_cents
+        variance_cents = closing_balance_cents - computed_closing_cents
+        reconciled_tie_out = 1 if variance_cents == 0 else 0
+
+    # Store source file content-addressed on disk & in source_documents
+    doc = store_source_document(
+        slug,
+        bytes(raw_bytes),
+        filename,
+        mime_type=mime_type,
+        data_dir=data_dir,
+    )
+
+    # Load firm-wide active rules from firm.sqlite
+    fcon = open_firm_db(_firm_db_for(data_dir))
+    try:
+        firm_rules = [
+            dict(r)
+            for r in fcon.execute(
+                """
+                SELECT id, pattern, match_type, target_account_code, vendor_name,
+                       auto_approve, priority, active, hit_count
+                FROM firm_rules
+                WHERE active = 1
+                ORDER BY priority ASC, id ASC
+                """
+            ).fetchall()
+        ]
+    finally:
+        fcon.close()
+
+    now = _utc_now_iso()
+    con = open_workspace_ledger(slug, data_dir=data_dir)
+    in_tx = False
+    try:
+        con.execute("BEGIN IMMEDIATE")
+        in_tx = True
+        ensure_smb_schema(con)
+
+        if save_column_map and effective_col_map and fmeta.get("detected_format") != "wells_fargo":
+            con.execute(
+                "UPDATE bank_accounts SET column_map_json = ? WHERE id = ?",
+                (json.dumps(effective_col_map, sort_keys=True), acct_id),
+            )
+
+        prior_batch = con.execute(
+            """
+            SELECT id, period_start, period_end, opening_cents, closing_cents
+            FROM import_batches
+            WHERE bank_account_id = ?
+            ORDER BY period_end DESC, id DESC
+            LIMIT 1
+            """,
+            (acct_id,),
+        ).fetchone()
+        continuity_status, continuity_note = _check_continuity(
+            prior_batch,
+            eff_period_start,
+            eff_period_end,
+            opening_balance_cents,
+        )
+
+        existing_fps = _fetch_existing_fingerprints(
+            con, [r["fingerprint"] for r in enriched_rows]
+        )
+
+        cur = con.execute(
+            """
+            INSERT INTO import_batches(
+                bank_account_id, source_document_id, period_start, period_end,
+                opening_cents, closing_cents, computed_closing_cents, variance_cents,
+                reconciled_tie_out, continuity_status, continuity_note,
+                parser_version, row_count, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                acct_id,
+                doc["id"],
+                eff_period_start,
+                eff_period_end,
+                opening_balance_cents,
+                closing_balance_cents,
+                computed_closing_cents,
+                variance_cents,
+                reconciled_tie_out,
+                continuity_status,
+                continuity_note,
+                parser_version,
+                len(enriched_rows),
+                now,
+            ),
+        )
+        batch_id = int(cur.lastrowid)
+
+        rows_inserted = 0
+        cross_batch_duplicates_skipped = 0
+
+        for r in enriched_rows:
+            if r["fingerprint"] in existing_fps:
+                cross_batch_duplicates_skipped += 1
+                continue
+            tx_cur = con.execute(
+                """
+                INSERT INTO bank_txns(
+                    batch_id, bank_account_id, row_num, txn_date, raw_description,
+                    norm_payee, signed_cents, duplicate_ordinal, within_batch_repeat,
+                    fingerprint, source_page, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    batch_id,
+                    acct_id,
+                    r["row_num"],
+                    r["iso_date"],
+                    r["raw_description"],
+                    r["norm_payee"],
+                    r["signed_cents"],
+                    r["duplicate_ordinal"],
+                    r["within_batch_repeat"],
+                    r["fingerprint"],
+                    r["source_page"],
+                    now,
+                ),
+            )
+            bank_txn_id = int(tx_cur.lastrowid)
+            con.execute(
+                """
+                INSERT INTO txn_review(
+                    bank_txn_id, status, suggestion_source, updated_at
+                ) VALUES (?, 'needs_review', 'none', ?)
+                """,
+                (bank_txn_id, now),
+            )
+            existing_fps.add(r["fingerprint"])
+            rows_inserted += 1
+
+        waterfall_counts = apply_waterfall_suggestions(
+            con,
+            firm_rules=firm_rules,
+            batch_id=batch_id,
+        )
+
+        con.execute("COMMIT")
+        in_tx = False
+    except Exception:
+        _safe_rollback(con, in_tx)
+        raise
+    finally:
+        con.close()
+
+    pairing_result: Optional[Dict[str, Any]] = None
+    if run_transfer_pairing:
+        pairing_result = pair_transfers(slug, data_dir=data_dir)
+
+    return {
+        "batch_id": batch_id,
+        "bank_account_id": acct_id,
+        "account_code": bank_acct["account_code"],
+        "bank_kind": kind,
+        "sign_convention": sign_conv,
+        "effective_sign_convention": fmeta["effective_sign_convention"],
+        "detected_format": fmeta["detected_format"],
+        "preamble_lines_stripped": fmeta["preamble_lines_stripped"],
+        "skipped_non_posted_rows": fmeta["skipped_non_posted_rows"],
+        "source_document": doc,
+        "period_start": eff_period_start,
+        "period_end": eff_period_end,
+        "column_map": effective_col_map or {},
+        "rows_in_csv": len(enriched_rows),
+        "rows_in_statement": len(enriched_rows),
+        "rows_inserted": rows_inserted,
+        "within_batch_repeats": within_batch_repeats,
+        "cross_batch_duplicates_skipped": cross_batch_duplicates_skipped,
+        "total_signed_cents": total_signed_cents,
+        "opening_balance_cents": opening_balance_cents,
+        "closing_balance_cents": closing_balance_cents,
+        "computed_closing_cents": computed_closing_cents,
+        "variance_cents": variance_cents,
+        "reconciled_tie_out": bool(reconciled_tie_out),
+        "continuity_status": continuity_status,
+        "continuity_note": continuity_note,
+        "parser_version": parser_version,
+        "waterfall": waterfall_counts,
+        "transfer_pairing": pairing_result,
+        "created_at": now,
+    }
+
+
 def import_bank_csv(
     slug: str,
     bank_account_id: int,
@@ -1039,7 +1315,6 @@ def import_bank_csv(
     finally:
         ro_con.close()
 
-    kind = bank_acct["kind"]
     sign_conv = bank_acct["sign_convention"]
 
     # Strict parse & validation BEFORE storing source file or mutating DB
@@ -1051,232 +1326,24 @@ def import_bank_csv(
         csv_preset=csv_preset,
     )
 
-    # Compute duplicate_ordinal within this CSV, fingerprints, and normalized payees
-    seen_in_batch: Dict[Tuple[str, int, str], int] = {}
-    within_batch_repeats = 0
-    enriched_rows: List[Dict[str, Any]] = []
-
-    for r in parsed_rows:
-        iso_date = r["iso_date"]
-        signed_cents = r["signed_cents"]
-        raw_desc = r["raw_description"]
-        norm_raw = _normalize_raw_desc_for_fp(raw_desc)
-        key = (iso_date, signed_cents, norm_raw)
-        ordinal = seen_in_batch.get(key, 0) + 1
-        seen_in_batch[key] = ordinal
-        is_repeat = 1 if ordinal > 1 else 0
-        if is_repeat:
-            within_batch_repeats += 1
-        fp = compute_txn_fingerprint(acct_id, iso_date, signed_cents, norm_raw, ordinal)
-        norm_payee = normalize_payee(raw_desc)
-        enriched_rows.append(
-            {
-                "row_num": r["row_num"],
-                "iso_date": iso_date,
-                "raw_description": raw_desc,
-                "norm_payee": norm_payee,
-                "signed_cents": signed_cents,
-                "duplicate_ordinal": ordinal,
-                "within_batch_repeat": is_repeat,
-                "fingerprint": fp,
-            }
-        )
-
-    eff_period_start = p_start if p_start is not None else min(r["iso_date"] for r in enriched_rows)
-    eff_period_end = p_end if p_end is not None else max(r["iso_date"] for r in enriched_rows)
-
-    # Exact integer-cent tie-out computed over ALL rows in the CSV file
-    total_signed_cents = sum(r["signed_cents"] for r in enriched_rows)
-    computed_closing_cents: Optional[int] = None
-    variance_cents = 0
-    reconciled_tie_out = 0
-    if opening_balance_cents is not None and closing_balance_cents is not None:
-        if kind == "credit_card":
-            computed_closing_cents = opening_balance_cents - total_signed_cents
-        else:
-            computed_closing_cents = opening_balance_cents + total_signed_cents
-        variance_cents = closing_balance_cents - computed_closing_cents
-        reconciled_tie_out = 1 if variance_cents == 0 else 0
-
-    # Store source CSV content-addressed on disk & in source_documents
-    doc = store_source_document(
+    return _ingest_parsed_statement_rows(
         slug,
-        bytes(csv_bytes),
+        bank_acct,
+        parsed_rows,
+        csv_bytes,
         filename,
         mime_type="text/csv",
+        parser_version=PARSER_VERSION,
+        opening_balance_cents=opening_balance_cents,
+        closing_balance_cents=closing_balance_cents,
+        period_start=p_start,
+        period_end=p_end,
+        effective_col_map=effective_col_map,
+        save_column_map=save_column_map,
+        format_meta=format_meta,
+        run_transfer_pairing=run_transfer_pairing,
         data_dir=data_dir,
     )
-
-    # Load firm-wide active rules from firm.sqlite
-    fcon = open_firm_db(_firm_db_for(data_dir))
-    try:
-        firm_rules = [
-            dict(r)
-            for r in fcon.execute(
-                """
-                SELECT id, pattern, match_type, target_account_code, vendor_name,
-                       auto_approve, priority, active, hit_count
-                FROM firm_rules
-                WHERE active = 1
-                ORDER BY priority ASC, id ASC
-                """
-            ).fetchall()
-        ]
-    finally:
-        fcon.close()
-
-    now = _utc_now_iso()
-    con = open_workspace_ledger(slug, data_dir=data_dir)
-    in_tx = False
-    try:
-        con.execute("BEGIN IMMEDIATE")
-        in_tx = True
-        ensure_smb_schema(con)
-
-        if save_column_map and format_meta.get("detected_format") != "wells_fargo":
-            con.execute(
-                "UPDATE bank_accounts SET column_map_json = ? WHERE id = ?",
-                (json.dumps(effective_col_map, sort_keys=True), acct_id),
-            )
-
-        prior_batch = con.execute(
-            """
-            SELECT id, period_start, period_end, opening_cents, closing_cents
-            FROM import_batches
-            WHERE bank_account_id = ?
-            ORDER BY period_end DESC, id DESC
-            LIMIT 1
-            """,
-            (acct_id,),
-        ).fetchone()
-        continuity_status, continuity_note = _check_continuity(
-            prior_batch,
-            eff_period_start,
-            eff_period_end,
-            opening_balance_cents,
-        )
-
-        existing_fps = _fetch_existing_fingerprints(
-            con, [r["fingerprint"] for r in enriched_rows]
-        )
-
-        cur = con.execute(
-            """
-            INSERT INTO import_batches(
-                bank_account_id, source_document_id, period_start, period_end,
-                opening_cents, closing_cents, computed_closing_cents, variance_cents,
-                reconciled_tie_out, continuity_status, continuity_note,
-                parser_version, row_count, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                acct_id,
-                doc["id"],
-                eff_period_start,
-                eff_period_end,
-                opening_balance_cents,
-                closing_balance_cents,
-                computed_closing_cents,
-                variance_cents,
-                reconciled_tie_out,
-                continuity_status,
-                continuity_note,
-                PARSER_VERSION,
-                len(enriched_rows),
-                now,
-            ),
-        )
-        batch_id = int(cur.lastrowid)
-
-        rows_inserted = 0
-        cross_batch_duplicates_skipped = 0
-
-        for r in enriched_rows:
-            if r["fingerprint"] in existing_fps:
-                cross_batch_duplicates_skipped += 1
-                continue
-            tx_cur = con.execute(
-                """
-                INSERT INTO bank_txns(
-                    batch_id, bank_account_id, row_num, txn_date, raw_description,
-                    norm_payee, signed_cents, duplicate_ordinal, within_batch_repeat,
-                    fingerprint, source_page, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
-                """,
-                (
-                    batch_id,
-                    acct_id,
-                    r["row_num"],
-                    r["iso_date"],
-                    r["raw_description"],
-                    r["norm_payee"],
-                    r["signed_cents"],
-                    r["duplicate_ordinal"],
-                    r["within_batch_repeat"],
-                    r["fingerprint"],
-                    now,
-                ),
-            )
-            bank_txn_id = int(tx_cur.lastrowid)
-            con.execute(
-                """
-                INSERT INTO txn_review(
-                    bank_txn_id, status, suggestion_source, updated_at
-                ) VALUES (?, 'needs_review', 'none', ?)
-                """,
-                (bank_txn_id, now),
-            )
-            existing_fps.add(r["fingerprint"])
-            rows_inserted += 1
-
-        waterfall_counts = apply_waterfall_suggestions(
-            con,
-            firm_rules=firm_rules,
-            batch_id=batch_id,
-        )
-
-        con.execute("COMMIT")
-        in_tx = False
-    except Exception:
-        _safe_rollback(con, in_tx)
-        raise
-    finally:
-        con.close()
-
-    pairing_result: Optional[Dict[str, Any]] = None
-    if run_transfer_pairing:
-        pairing_result = pair_transfers(slug, data_dir=data_dir)
-
-    return {
-        "batch_id": batch_id,
-        "bank_account_id": acct_id,
-        "account_code": bank_acct["account_code"],
-        "bank_kind": kind,
-        "sign_convention": sign_conv,
-        "effective_sign_convention": format_meta["effective_sign_convention"],
-        "detected_format": format_meta["detected_format"],
-        "preamble_lines_stripped": format_meta["preamble_lines_stripped"],
-        "skipped_non_posted_rows": format_meta["skipped_non_posted_rows"],
-        "source_document": doc,
-        "period_start": eff_period_start,
-        "period_end": eff_period_end,
-        "column_map": effective_col_map,
-        "rows_in_csv": len(enriched_rows),
-        "rows_inserted": rows_inserted,
-        "within_batch_repeats": within_batch_repeats,
-        "cross_batch_duplicates_skipped": cross_batch_duplicates_skipped,
-        "total_signed_cents": total_signed_cents,
-        "opening_balance_cents": opening_balance_cents,
-        "closing_balance_cents": closing_balance_cents,
-        "computed_closing_cents": computed_closing_cents,
-        "variance_cents": variance_cents,
-        "reconciled_tie_out": bool(reconciled_tie_out),
-        "continuity_status": continuity_status,
-        "continuity_note": continuity_note,
-        "waterfall": waterfall_counts,
-        "transfer_pairing": pairing_result,
-        "created_at": now,
-    }
 
 
 def list_import_batches(

@@ -14,6 +14,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import tempfile
 import zipfile
 from decimal import Decimal
@@ -31,10 +32,11 @@ from .ledger import (
 from .primitives import fmt_money
 from .reports import (
     balance_sheet,
+    cash_flow_direct,
     profit_and_loss,
     schedule_c_lead_sheet,
 )
-from .schema_smb import get_active_period_lock, has_smb_schema
+from .schema_smb import get_active_period_lock, has_receipt_attachments_table, has_smb_schema
 from .tax_1099 import compute_1099_nec_worksheet, export_ask_client_sheet
 from .workspaces import (
     get_workspace,
@@ -448,6 +450,55 @@ def _render_balance_sheet_md(bs: Dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _render_cash_flow_md(cf: Dict[str, Any]) -> str:
+    lines = [
+        f"# Statement of Cash Flows — Direct Method ({cf['start_date']} to {cf['end_date']})",
+        "",
+        f"- **Standard:** `{cf['standard']}`",
+        f"- **Fund:** `{cf['fund_code']}`",
+        f"- **Cash Tie-Out:** `{'RECONCILED' if cf['reconciles'] else 'DISCREPANCY'}` (Variance: {cf['variance_formatted']})",
+        "",
+    ]
+    for title, rows, net_fmt in (
+        ("Operating Activities", cf["operating_activities"], cf["net_cash_operating_formatted"]),
+        ("Investing Activities", cf["investing_activities"], cf["net_cash_investing_formatted"]),
+        ("Financing Activities", cf["financing_activities"], cf["net_cash_financing_formatted"]),
+    ):
+        lines.extend(
+            [
+                f"## {title}",
+                "",
+                "| Code | Account | Cash Inflows | Cash Outflows | Net Cash |",
+                "|---|---|---:|---:|---:|",
+            ]
+        )
+        if rows:
+            for r in rows:
+                lines.append(
+                    f"| {r['account_code']} | {_md_escape(r['account_name'])} "
+                    f"| {r['inflows_formatted']} | {r['outflows_formatted']} | {r['net_formatted']} |"
+                )
+        else:
+            lines.append("| — | *No cash activity in period* | $0.00 | $0.00 | $0.00 |")
+        lines.append(f"| **Net Cash from {title}** | | | | **{net_fmt}** |")
+        lines.append("")
+
+    lines.extend(
+        [
+            "## Cash Reconciliation (ASC 230)",
+            "",
+            "| Line | Amount |",
+            "|---|---:|",
+            f"| Opening Cash (`< {cf['start_date']}`) | {cf['opening_cash_formatted']} |",
+            f"| Net Change in Cash (`Operating + Investing + Financing`) | {cf['net_change_in_cash_formatted']} |",
+            f"| **Ending Cash (`<= {cf['end_date']}`)** | **{cf['ending_cash_formatted']}** |",
+            f"| Tie-Out Variance | {cf['variance_formatted']} |",
+            "",
+        ]
+    )
+    return "\n".join(lines)
+
+
 def _render_1099_csv(ws_1099: Dict[str, Any]) -> str:
     buf = io.StringIO()
     writer = csv.writer(buf)
@@ -537,6 +588,12 @@ def build_year_end_packet(
         paths.slug,
         as_of=end_date,
         fiscal_year_start=start_date,
+        data_dir=data_dir,
+    )
+    cf = cash_flow_direct(
+        paths.slug,
+        start_date=start_date,
+        end_date=end_date,
         data_dir=data_dir,
     )
     tb_md = export_trial_balance_md(paths.books_db, as_of=end_date)
@@ -636,6 +693,109 @@ def build_year_end_packet(
                 """
             ).fetchall()
             recon_payload["import_batches"] = [dict(r) for r in batch_rows]
+
+        # Collect attached receipts scoped to [start_date, end_date]
+        receipt_index_rows: List[Dict[str, Any]] = []
+        receipt_zip_entries: Dict[str, bytes] = {}
+
+        def _safe_zip_receipt_name(raw_filename: Any, doc_id: int) -> str:
+            leaf = Path(str(raw_filename or "").replace("\\", "/")).name
+            cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", leaf).strip("._")
+            return cleaned or f"receipt_{doc_id}"
+
+        if smb:
+            seen_doc_ids: set[int] = set()
+            el_rows = con.execute(
+                """
+                SELECT el.id AS link_id, el.entry_id, el.bank_txn_id, el.source_document_id,
+                       sd.sha256, sd.filename, sd.mime_type, sd.byte_size, sd.rel_path,
+                       je.entry_date
+                FROM entry_links el
+                JOIN source_documents sd ON sd.id = el.source_document_id
+                JOIN journal_entries je ON je.id = el.entry_id
+                WHERE el.link_type = 'receipt'
+                  AND je.entry_date >= ?
+                  AND je.entry_date <= ?
+                ORDER BY el.source_document_id ASC, el.id ASC
+                """,
+                (start_date, end_date),
+            ).fetchall()
+            for r in el_rows:
+                doc_id = int(r["source_document_id"])
+                safe_name = _safe_zip_receipt_name(r["filename"], doc_id)
+                arc_name = f"receipts/{doc_id:04d}_{safe_name}"
+                receipt_index_rows.append(
+                    {
+                        "archive_path": arc_name,
+                        "source_document_id": doc_id,
+                        "sha256": r["sha256"],
+                        "filename": r["filename"],
+                        "mime_type": r["mime_type"],
+                        "byte_size": int(r["byte_size"]),
+                        "entry_id": int(r["entry_id"]),
+                        "bank_txn_id": int(r["bank_txn_id"]) if r["bank_txn_id"] is not None else None,
+                        "entry_date": r["entry_date"],
+                        "source": "entry_links",
+                    }
+                )
+                if doc_id not in seen_doc_ids:
+                    src_file = (paths.documents_dir / str(r["rel_path"])).resolve()
+                    if src_file.is_file():
+                        src_file.relative_to(paths.documents_dir.resolve())
+                        receipt_zip_entries[arc_name] = src_file.read_bytes()
+                        seen_doc_ids.add(doc_id)
+
+            if has_receipt_attachments_table(con):
+                ra_rows = con.execute(
+                    """
+                    SELECT ra.id AS receipt_id, ra.source_document_id, ra.bank_txn_id, ra.entry_id,
+                           ra.receipt_date, ra.amount_cents, ra.vendor_hint, ra.note,
+                           sd.sha256, sd.filename, sd.mime_type, sd.byte_size, sd.rel_path,
+                           COALESCE(je.entry_date, bt.txn_date, ra.receipt_date, '') AS eff_date
+                    FROM receipt_attachments ra
+                    JOIN source_documents sd ON sd.id = ra.source_document_id
+                    LEFT JOIN journal_entries je ON je.id = ra.entry_id
+                    LEFT JOIN bank_txns bt ON bt.id = ra.bank_txn_id
+                    WHERE (ra.bank_txn_id IS NOT NULL OR ra.entry_id IS NOT NULL)
+                      AND (
+                          COALESCE(je.entry_date, bt.txn_date, ra.receipt_date, '') = ''
+                          OR (
+                              COALESCE(je.entry_date, bt.txn_date, ra.receipt_date, '') >= ?
+                              AND COALESCE(je.entry_date, bt.txn_date, ra.receipt_date, '') <= ?
+                          )
+                      )
+                    ORDER BY ra.source_document_id ASC, ra.id ASC
+                    """,
+                    (start_date, end_date),
+                ).fetchall()
+                for r in ra_rows:
+                    doc_id = int(r["source_document_id"])
+                    if doc_id in seen_doc_ids:
+                        continue
+                    safe_name = _safe_zip_receipt_name(r["filename"], doc_id)
+                    arc_name = f"receipts/{doc_id:04d}_{safe_name}"
+                    src_file = (paths.documents_dir / str(r["rel_path"])).resolve()
+                    if src_file.is_file():
+                        src_file.relative_to(paths.documents_dir.resolve())
+                        receipt_zip_entries[arc_name] = src_file.read_bytes()
+                        seen_doc_ids.add(doc_id)
+                        receipt_index_rows.append(
+                            {
+                                "archive_path": arc_name,
+                                "source_document_id": doc_id,
+                                "sha256": r["sha256"],
+                                "filename": r["filename"],
+                                "mime_type": r["mime_type"],
+                                "byte_size": int(r["byte_size"]),
+                                "entry_id": int(r["entry_id"]) if r["entry_id"] is not None else None,
+                                "bank_txn_id": int(r["bank_txn_id"]) if r["bank_txn_id"] is not None else None,
+                                "receipt_date": r["receipt_date"],
+                                "amount_cents": r["amount_cents"],
+                                "vendor_hint": r["vendor_hint"],
+                                "note": r["note"],
+                                "source": "receipt_attachments",
+                            }
+                        )
     finally:
         con.close()
 
@@ -658,6 +818,7 @@ def build_year_end_packet(
         ("01_SCHEDULE_C_LEAD_SHEET.csv", _render_schedule_c_csv(lead).encode("utf-8")),
         ("02_PROFIT_AND_LOSS.md", _render_pnl_md(pnl).encode("utf-8")),
         ("03_BALANCE_SHEET.md", _render_balance_sheet_md(bs).encode("utf-8")),
+        ("03b_CASH_FLOW_DIRECT.md", _render_cash_flow_md(cf).encode("utf-8")),
         ("04_TRIAL_BALANCE.md", tb_md.encode("utf-8")),
         ("05_GENERAL_LEDGER.csv", gl_csv.encode("utf-8")),
         (
@@ -668,6 +829,27 @@ def build_year_end_packet(
         ("08_OPEN_CLIENT_QUESTIONS.md", ask_client_md.encode("utf-8")),
         ("09_LEDGER.beancount", beancount_txt.encode("utf-8")),
     ]
+    if receipt_zip_entries:
+        workpaper_files.append(
+            (
+                "receipts/INDEX.json",
+                (
+                    json.dumps(
+                        {
+                            "slug": paths.slug,
+                            "tax_year": tax_year,
+                            "receipt_count": len(receipt_zip_entries),
+                            "receipts": receipt_index_rows,
+                        },
+                        indent=2,
+                        sort_keys=True,
+                    )
+                    + "\n"
+                ).encode("utf-8"),
+            )
+        )
+        for arc_name, raw_rcpt in sorted(receipt_zip_entries.items()):
+            workpaper_files.append((arc_name, raw_rcpt))
     workpaper_files.sort(key=lambda item: item[0])
 
     manifest_files = [

@@ -62,6 +62,7 @@ from .reconcile import (
 )
 from .reports import (
     balance_sheet,
+    cash_flow_direct,
     estimate_1040_es_safe_harbor,
     firm_overview_dashboard,
     general_ledger_detail,
@@ -93,6 +94,14 @@ from .smb_chat_tools import (
     SMB_SMALL_MODEL_SYSTEM_PROMPT,
     dispatch_smb_ask_tool,
     seed_demo_workspace,
+)
+from .pdf_intake import PDF_MAGIC, PdfIntakeDependencyError, import_bank_pdf
+from .receipts import (
+    ALLOWED_RECEIPT_MIMES,
+    attach_receipt,
+    detect_receipt_mime,
+    list_receipts,
+    match_receipts,
 )
 from .smb_intake import import_bank_csv, list_bank_csv_presets, list_import_batches, pair_transfers
 from .tax_1099 import compute_1099_nec_worksheet, export_ask_client_sheet
@@ -245,7 +254,28 @@ _INSTITUTIONAL_TOOL_KEYWORDS: Dict[str, tuple[str, ...]] = {
     "calc_macrs": ("macrs", "168", "pub 946", "pub. 946", "half-year", "mid-quarter", "recovery period", "5-year", "7-year", "table a-"),
     "calc_inventory": ("330", "inventory", "fifo", "lifo", "weighted average", "lcnrv", "lower of cost", "cogs", "ending inventory"),
     "calc_payroll_je": ("payroll", "fica", "futa", "suta", "3101", "3111", "withholding", "gross wages", "net pay"),
-    "calc_tax1040": ("1040", "ordinary income", "taxable income", "standard deduction", "itemized", "salt", "obbba", "mortgage", "married filing", "mfj", "mfs", "head of household", "bracket", "federal income tax"),
+    "calc_tax1040": (
+        "form 1040",
+        "1040",
+        "ordinary-income bracket",
+        "ordinary-income",
+        "ordinary income",
+        "taxable income",
+        "tax bracket",
+        "standard deduction",
+        "itemized",
+        "salt",
+        "obbba",
+        "mortgage",
+        "married filing",
+        "single filer",
+        "filing status",
+        "mfj",
+        "mfs",
+        "head of household",
+        "bracket",
+        "federal income tax",
+    ),
     "calc_schedule_se": ("schedule se", "self-employment", "se tax", "oasdi", "92.35", "8959", "additional medicare", "schedule c"),
     "calc_cap_gains": ("capital gain", "ltcg", "qualified dividend", "8960", "niit", "3.8%", "1(h)", "preferential"),
     "calc_qbi_199a": ("199a", "qbi", "qualified business", "sstb", "ubia", "w-2 wage"),
@@ -454,6 +484,17 @@ def run_local_llm_chat(
             if isinstance(h.get("content"), str)
         )
         tools = _select_institutional_tools(f"{hist_tail}\n{user_message}", all_inst_tools, max_tools=10)
+        # Nudge small models (4B-8B) when Form 1040 / ordinary-income bracket tax is routed
+        # so they invoke `calc_tax1040` instead of attempting mental bracket arithmetic.
+        if tools and tools[0].get("function", {}).get("name") == "calc_tax1040":
+            nudge = (
+                "\n\nMANDATORY TOOL ROUTING: For Form 1040, Taxable Income, or ordinary-income "
+                "bracket tax calculations, you MUST call `calc_tax1040` first with the exact "
+                "`taxable_income` (or `agi`), `year`, and `status` (`single`, `mfj`, `hoh`, `mfs`). "
+                "NEVER compute federal tax brackets from memory."
+            )
+            if "MANDATORY TOOL ROUTING" not in (sys_prompt or ""):
+                sys_prompt = (sys_prompt or "") + nudge
 
     _emit({
         "event": "start",
@@ -1214,6 +1255,22 @@ def create_server(
                     fy_start = _qs_first(qs, "fiscal_year_start")
                     assert as_of
                     self._send_json(balance_sheet(slug, as_of=as_of, fiscal_year_start=fy_start, data_dir=ddir))
+                elif p in ("/api/smb/reports/cash-flow", "/api/smb/cash-flow"):
+                    slug = _require_slug_from_qs(qs)
+                    ty = _qs_first(qs, "tax_year", "2026")
+                    sdate = _qs_first(qs, "start_date", f"{ty}-01-01")
+                    edate = _qs_first(qs, "end_date", f"{ty}-12-31")
+                    fund = _qs_first(qs, "fund_code")
+                    assert sdate and edate
+                    self._send_json(
+                        cash_flow_direct(
+                            slug,
+                            start_date=sdate,
+                            end_date=edate,
+                            fund_code=fund,
+                            data_dir=ddir,
+                        )
+                    )
                 elif p == "/api/smb/reports/trial-balance":
                     slug = _require_slug_from_qs(qs)
                     as_of = _qs_first(qs, "as_of")
@@ -1253,6 +1310,45 @@ def create_server(
                     self._send_json(calibration_report(slug, min_decisions=min_dec, data_dir=ddir))
                 elif p == "/api/smb/csv-presets":
                     self._send_json({"presets": list_bank_csv_presets()})
+                elif p == "/api/smb/receipts":
+                    slug = _require_slug_from_qs(qs)
+                    raw_tid = _qs_first(qs, "bank_txn_id")
+                    tid = _parse_int_strict(raw_tid, "bank_txn_id") if raw_tid is not None else None
+                    unmatched_only = to_bool(_qs_first(qs, "unmatched_only", "false"))
+                    self._send_json(
+                        {
+                            "slug": slug,
+                            "receipts": list_receipts(
+                                slug,
+                                bank_txn_id=tid,
+                                unmatched_only=unmatched_only,
+                                data_dir=ddir,
+                            ),
+                        }
+                    )
+                elif p == "/api/smb/receipts/match":
+                    slug = _require_slug_from_qs(qs)
+                    raw_rid = _qs_first(qs, "receipt_id")
+                    rid = _parse_int_strict(raw_rid, "receipt_id") if raw_rid is not None else None
+                    amt_cents = _parse_cents_field(
+                        {"amount_cents": _qs_first(qs, "amount_cents"), "amount": _qs_first(qs, "amount")},
+                        "amount_cents",
+                        "amount",
+                    )
+                    r_date = _qs_first(qs, "receipt_date")
+                    vendor_hint = _qs_first(qs, "vendor_hint", "") or ""
+                    win = _parse_int_strict(_qs_first(qs, "window_days", "7"), "window_days")
+                    self._send_json(
+                        match_receipts(
+                            slug,
+                            receipt_id=rid,
+                            amount_cents=amt_cents,
+                            receipt_date=r_date,
+                            vendor_hint=vendor_hint,
+                            window_days=win,
+                            data_dir=ddir,
+                        )
+                    )
                 elif p == "/api/smb/packet/download":
                     slug = _require_slug_from_qs(qs)
                     ty = _parse_int_strict(_qs_first(qs, "tax_year", "2026"), "tax_year")
@@ -1326,6 +1422,92 @@ def create_server(
                         period_start=period_start,
                         period_end=period_end,
                         csv_preset=csv_preset,
+                        data_dir=ddir,
+                    )
+                    self._send_json(res)
+                    return
+
+                # Dedicated digital PDF statement upload endpoint capped at 25 MiB
+                if p == "/api/smb/import-pdf":
+                    ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+                    if ctype not in ("application/pdf", "application/octet-stream"):
+                        raise _UnsupportedMediaTypeError(
+                            "Content-Type for PDF upload must be application/pdf or application/octet-stream"
+                        )
+                    clen = self._parse_content_length(MAX_UPLOAD_BYTES)
+                    slug = _require_slug_from_qs(qs)
+                    ba_id = _parse_int_strict(_qs_first(qs, "bank_account_id"), "bank_account_id")
+                    filename = _qs_first(qs, "filename", "statement.pdf") or "statement.pdf"
+                    opening_cents = _parse_cents_field(
+                        {"opening_cents": _qs_first(qs, "opening_cents"), "opening": _qs_first(qs, "opening")},
+                        "opening_cents",
+                        "opening",
+                    )
+                    closing_cents = _parse_cents_field(
+                        {"closing_cents": _qs_first(qs, "closing_cents"), "closing": _qs_first(qs, "closing")},
+                        "closing_cents",
+                        "closing",
+                    )
+                    period_start = _qs_first(qs, "period_start")
+                    period_end = _qs_first(qs, "period_end")
+                    bank_hint = _qs_first(qs, "bank_hint", "auto") or "auto"
+                    pdf_bytes = self.rfile.read(clen)
+                    if not pdf_bytes[:5] == PDF_MAGIC:
+                        raise _UnsupportedMediaTypeError(
+                            "Invalid PDF upload: payload must begin with '%PDF-' magic bytes."
+                        )
+                    res = import_bank_pdf(
+                        slug,
+                        ba_id,
+                        pdf_bytes,
+                        filename=filename,
+                        opening_balance_cents=opening_cents,
+                        closing_balance_cents=closing_cents,
+                        period_start=period_start,
+                        period_end=period_end,
+                        bank_hint=bank_hint,
+                        data_dir=ddir,
+                    )
+                    self._send_json(res)
+                    return
+
+                # Dedicated receipt upload endpoint (PDF / PNG / JPEG) capped at 25 MiB
+                if p == "/api/smb/receipts/upload":
+                    ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+                    if ctype not in (ALLOWED_RECEIPT_MIMES | {"application/octet-stream"}):
+                        raise _UnsupportedMediaTypeError(
+                            "Content-Type for receipt upload must be application/pdf, image/png, image/jpeg, or application/octet-stream"
+                        )
+                    clen = self._parse_content_length(MAX_UPLOAD_BYTES)
+                    slug = _require_slug_from_qs(qs)
+                    filename = _qs_first(qs, "filename", "receipt.pdf") or "receipt.pdf"
+                    raw_tid = _qs_first(qs, "bank_txn_id")
+                    tid = _parse_int_strict(raw_tid, "bank_txn_id") if raw_tid is not None else None
+                    raw_eid = _qs_first(qs, "entry_id")
+                    eid = _parse_int_strict(raw_eid, "entry_id") if raw_eid is not None else None
+                    amt_cents = _parse_cents_field(
+                        {"amount_cents": _qs_first(qs, "amount_cents"), "amount": _qs_first(qs, "amount")},
+                        "amount_cents",
+                        "amount",
+                    )
+                    r_date = _qs_first(qs, "receipt_date")
+                    vendor_hint = _qs_first(qs, "vendor_hint", "") or ""
+                    note = _qs_first(qs, "note", "") or ""
+                    rcpt_bytes = self.rfile.read(clen)
+                    try:
+                        detect_receipt_mime(rcpt_bytes)
+                    except ValueError as exc:
+                        raise _UnsupportedMediaTypeError(str(exc)) from exc
+                    res = attach_receipt(
+                        slug,
+                        file_bytes=rcpt_bytes,
+                        filename=filename,
+                        bank_txn_id=tid,
+                        entry_id=eid,
+                        amount_cents=amt_cents,
+                        receipt_date=r_date,
+                        vendor_hint=vendor_hint,
+                        note=note,
                         data_dir=ddir,
                     )
                     self._send_json(res)
@@ -1740,12 +1922,44 @@ def create_server(
                     slug = _require_slug_from_body(body)
                     ty = _parse_int_strict(body.get("tax_year", 2026), "tax_year")
                     self._send_json(build_year_end_packet(slug, tax_year=ty, data_dir=ddir))
+                elif p == "/api/smb/receipts/attach":
+                    slug = _require_slug_from_body(body)
+                    rid = _parse_int_strict(body.get("receipt_id"), "receipt_id")
+                    tid = (
+                        _parse_int_strict(body.get("bank_txn_id"), "bank_txn_id")
+                        if body.get("bank_txn_id") is not None
+                        else None
+                    )
+                    eid = (
+                        _parse_int_strict(body.get("entry_id"), "entry_id")
+                        if body.get("entry_id") is not None
+                        else None
+                    )
+                    self._send_json(
+                        attach_receipt(
+                            slug,
+                            receipt_id=rid,
+                            bank_txn_id=tid,
+                            entry_id=eid,
+                            note=str(body.get("note", "")),
+                            data_dir=ddir,
+                        )
+                    )
                 else:
                     self._send_json({"error": "Not found"}, HTTPStatus.NOT_FOUND)
             except _PayloadTooLargeError as exc:
                 self._send_json({"error": str(exc)}, HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
             except (_UnsupportedMediaTypeError, PermissionError) as exc:
                 self._send_json({"error": str(exc)}, HTTPStatus.UNSUPPORTED_MEDIA_TYPE)
+            except PdfIntakeDependencyError as exc:
+                self._send_json(
+                    {
+                        "error": str(exc),
+                        "missing_optional_dependency": "pdfplumber",
+                        "install_hint": "pip install 'local-cpa[pdf-intake]'",
+                    },
+                    HTTPStatus.NOT_IMPLEMENTED,
+                )
             except FileNotFoundError as exc:
                 self._send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
             except Exception as exc:

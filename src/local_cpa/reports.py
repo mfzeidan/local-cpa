@@ -1513,3 +1513,249 @@ def firm_overview_dashboard(data_dir: Optional[Path] = None) -> Dict[str, Any]:
         },
         "clients": clients,
     }
+
+
+def cash_flow_direct(
+    slug_or_db: Union[str, Path],
+    start_date: str,
+    end_date: str,
+    *,
+    fund_code: Optional[str] = None,
+    data_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """
+    ASC 230 Direct-Method Statement of Cash Flows using `account_tax_map.cash_flow_section`
+    (`operating`, `investing`, `financing`, `cash`) with exact integer-cent tie-out:
+      `opening_cash_cents + net_change_in_cash_cents == ending_cash_cents` (`variance_cents == 0`).
+
+    Double-entry exactness:
+      For every balanced journal entry in `[start_date, end_date]` touching any `cash` account,
+      `sum_cash(debit - credit) == sum_noncash(credit - debit)` holds identically in exact cents.
+      Pure cash-to-cash transfers (e.g., Checking <-> Savings) have `cash_delta == 0` and are
+      excluded from section totals while reported in `internal_cash_transfers_excluded_count`.
+    """
+    s_date = validate_iso_date(start_date, "start_date")
+    e_date = validate_iso_date(end_date, "end_date")
+    if s_date > e_date:
+        raise ValueError(f"start_date ({s_date}) cannot be after end_date ({e_date}).")
+
+    con, _, _ = _open_ro(slug_or_db, data_dir=data_dir)
+    try:
+        smb = has_smb_schema(con)
+        acct_rows = con.execute(
+            "SELECT code, name, acct_type FROM accounts ORDER BY code ASC"
+        ).fetchall()
+        acct_info: Dict[str, Dict[str, str]] = {
+            r["code"]: {"name": r["name"], "acct_type": r["acct_type"]} for r in acct_rows
+        }
+
+        cf_map: Dict[str, str] = {}
+        for code, cfg in DEFAULT_SCHEDULE_C_TAX_MAP.items():
+            cf_map[code] = str(cfg.get("cash_flow_section", "operating"))
+        if smb:
+            for r in con.execute(
+                "SELECT account_code, cash_flow_section FROM account_tax_map"
+            ).fetchall():
+                cf_map[r["account_code"]] = str(r["cash_flow_section"] or "operating")
+            # Ensure every checking/savings bank_account is treated as 'cash'
+            for r in con.execute(
+                "SELECT account_code FROM bank_accounts WHERE kind IN ('checking', 'savings')"
+            ).fetchall():
+                cf_map[r["account_code"]] = "cash"
+
+        cash_codes = sorted(
+            code
+            for code in acct_info
+            if cf_map.get(code) == "cash"
+        )
+        cash_code_set = set(cash_codes)
+
+        def _cash_balance_as_of(date_op: str, cutoff_date: str) -> Tuple[int, List[Dict[str, Any]]]:
+            if not cash_codes:
+                return 0, []
+            placeholders = ",".join("?" for _ in cash_codes)
+            fund_clause = "AND je.fund_code = ?" if fund_code else ""
+            params: List[Any] = [cutoff_date]
+            if fund_code:
+                params.append(fund_code)
+            params.extend(cash_codes)
+            rows = con.execute(
+                f"""
+                SELECT jl.account_code,
+                       COALESCE(SUM(jl.debit_cents), 0) AS dr,
+                       COALESCE(SUM(jl.credit_cents), 0) AS cr
+                FROM journal_lines jl
+                JOIN journal_entries je ON je.id = jl.entry_id
+                WHERE je.entry_date {date_op} ?
+                  {fund_clause}
+                  AND jl.account_code IN ({placeholders})
+                GROUP BY jl.account_code
+                ORDER BY jl.account_code ASC
+                """,
+                params,
+            ).fetchall()
+            bal_by_code = {r["account_code"]: int(r["dr"]) - int(r["cr"]) for r in rows}
+            total = 0
+            breakdown: List[Dict[str, Any]] = []
+            for code in cash_codes:
+                bal = bal_by_code.get(code, 0)
+                total += bal
+                breakdown.append(
+                    {
+                        "account_code": code,
+                        "account_name": acct_info[code]["name"],
+                        "balance_cents": bal,
+                        "balance_formatted": _fmt_cents(bal),
+                    }
+                )
+            return total, breakdown
+
+        opening_cash_cents, opening_cash_accounts = _cash_balance_as_of("<", s_date)
+        ending_cash_cents, ending_cash_accounts = _cash_balance_as_of("<=", e_date)
+
+        # Fetch all journal lines in [s_date, e_date]
+        period_sql = """
+            SELECT je.id AS entry_id,
+                   je.entry_date,
+                   jl.account_code,
+                   jl.debit_cents,
+                   jl.credit_cents
+            FROM journal_entries je
+            JOIN journal_lines jl ON jl.entry_id = je.id
+            WHERE je.entry_date >= ?
+              AND je.entry_date <= ?
+        """
+        period_params: List[Any] = [s_date, e_date]
+        if fund_code:
+            period_sql += " AND je.fund_code = ?"
+            period_params.append(fund_code)
+        period_sql += " ORDER BY je.id ASC, jl.id ASC"
+        period_lines = con.execute(period_sql, period_params).fetchall()
+
+        entries_map: Dict[int, List[sqlite3.Row]] = {}
+        for row in period_lines:
+            entries_map.setdefault(int(row["entry_id"]), []).append(row)
+
+        # Aggregate non-cash counterpart cash effects by (section, account_code)
+        section_buckets: Dict[str, Dict[str, Dict[str, int]]] = {
+            "operating": {},
+            "investing": {},
+            "financing": {},
+        }
+        internal_cash_transfers_excluded_count = 0
+        non_cash_activity_entry_count = 0
+        cash_affecting_entry_count = 0
+
+        for eid, lines in entries_map.items():
+            has_cash_line = any(r["account_code"] in cash_code_set for r in lines)
+            if not has_cash_line:
+                non_cash_activity_entry_count += 1
+                continue
+            cash_delta = sum(
+                int(r["debit_cents"]) - int(r["credit_cents"])
+                for r in lines
+                if r["account_code"] in cash_code_set
+            )
+            if cash_delta == 0:
+                internal_cash_transfers_excluded_count += 1
+                continue
+
+            cash_affecting_entry_count += 1
+            for r in lines:
+                code = r["account_code"]
+                if code in cash_code_set:
+                    continue
+                # Non-cash counterpart cash effect = credit - debit
+                effect = int(r["credit_cents"]) - int(r["debit_cents"])
+                if effect == 0:
+                    continue
+                sec = cf_map.get(code, "operating")
+                if sec not in section_buckets:
+                    sec = "operating"
+                agg = section_buckets[sec].setdefault(
+                    code, {"inflows_cents": 0, "outflows_cents": 0, "net_cents": 0, "entry_count": 0}
+                )
+                if effect > 0:
+                    agg["inflows_cents"] += effect
+                else:
+                    agg["outflows_cents"] += -effect
+                agg["net_cents"] += effect
+                agg["entry_count"] += 1
+
+        def _finalize_section(sec_name: str) -> Tuple[List[Dict[str, Any]], int, int, int]:
+            items: List[Dict[str, Any]] = []
+            tot_in = 0
+            tot_out = 0
+            tot_net = 0
+            for code in sorted(section_buckets[sec_name].keys()):
+                agg = section_buckets[sec_name][code]
+                if agg["net_cents"] == 0 and agg["inflows_cents"] == 0 and agg["outflows_cents"] == 0:
+                    continue
+                tot_in += agg["inflows_cents"]
+                tot_out += agg["outflows_cents"]
+                tot_net += agg["net_cents"]
+                items.append(
+                    {
+                        "account_code": code,
+                        "account_name": acct_info.get(code, {}).get("name", code),
+                        "acct_type": acct_info.get(code, {}).get("acct_type", ""),
+                        "inflows_cents": agg["inflows_cents"],
+                        "inflows_formatted": _fmt_cents(agg["inflows_cents"]),
+                        "outflows_cents": agg["outflows_cents"],
+                        "outflows_formatted": _fmt_cents(agg["outflows_cents"]),
+                        "net_cents": agg["net_cents"],
+                        "net_formatted": _fmt_cents(agg["net_cents"]),
+                        "entry_count": agg["entry_count"],
+                    }
+                )
+            return items, tot_in, tot_out, tot_net
+
+        op_items, op_in, op_out, op_net = _finalize_section("operating")
+        inv_items, inv_in, inv_out, inv_net = _finalize_section("investing")
+        fin_items, fin_in, fin_out, fin_net = _finalize_section("financing")
+
+        net_change_in_cash_cents = op_net + inv_net + fin_net
+        computed_ending_cash_cents = opening_cash_cents + net_change_in_cash_cents
+        variance_cents = ending_cash_cents - computed_ending_cash_cents
+        reconciles = variance_cents == 0
+
+        return {
+            "standard": "ASC 230 (Direct Method)",
+            "fund_code": fund_code or "ALL",
+            "start_date": s_date,
+            "end_date": e_date,
+            "cash_account_codes": cash_codes,
+            "operating_activities": op_items,
+            "operating_inflows_cents": op_in,
+            "operating_outflows_cents": op_out,
+            "net_cash_operating_cents": op_net,
+            "net_cash_operating_formatted": _fmt_cents(op_net),
+            "investing_activities": inv_items,
+            "investing_inflows_cents": inv_in,
+            "investing_outflows_cents": inv_out,
+            "net_cash_investing_cents": inv_net,
+            "net_cash_investing_formatted": _fmt_cents(inv_net),
+            "financing_activities": fin_items,
+            "financing_inflows_cents": fin_in,
+            "financing_outflows_cents": fin_out,
+            "net_cash_financing_cents": fin_net,
+            "net_cash_financing_formatted": _fmt_cents(fin_net),
+            "net_change_in_cash_cents": net_change_in_cash_cents,
+            "net_change_in_cash_formatted": _fmt_cents(net_change_in_cash_cents),
+            "opening_cash_cents": opening_cash_cents,
+            "opening_cash_formatted": _fmt_cents(opening_cash_cents),
+            "opening_cash_accounts": opening_cash_accounts,
+            "ending_cash_cents": ending_cash_cents,
+            "ending_cash_formatted": _fmt_cents(ending_cash_cents),
+            "ending_cash_accounts": ending_cash_accounts,
+            "computed_ending_cash_cents": computed_ending_cash_cents,
+            "computed_ending_cash_formatted": _fmt_cents(computed_ending_cash_cents),
+            "variance_cents": variance_cents,
+            "variance_formatted": _fmt_cents(variance_cents),
+            "reconciles": reconciles,
+            "cash_affecting_entry_count": cash_affecting_entry_count,
+            "internal_cash_transfers_excluded_count": internal_cash_transfers_excluded_count,
+            "non_cash_activity_entry_count": non_cash_activity_entry_count,
+        }
+    finally:
+        con.close()

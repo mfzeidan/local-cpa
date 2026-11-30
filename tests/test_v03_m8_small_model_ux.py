@@ -54,7 +54,7 @@ def _http_json(
 
 class TestM8SmbAskToolbeltAndSmallModelChat(unittest.TestCase):
     def test_smb_ask_tools_compact_and_read_only_schema(self):
-        self.assertEqual(len(SMB_ASK_TOOLS), 7)
+        self.assertEqual(len(SMB_ASK_TOOLS), 8)
         schema_json = json.dumps(SMB_ASK_TOOLS)
         self.assertLess(
             len(schema_json),
@@ -68,6 +68,7 @@ class TestM8SmbAskToolbeltAndSmallModelChat(unittest.TestCase):
                 "smb_schedule_c_lead_sheet",
                 "smb_profit_and_loss",
                 "smb_balance_sheet",
+                "smb_cash_flow_direct",
                 "smb_1099_nec_worksheet",
                 "smb_1040_es_safe_harbor",
                 "smb_review_and_exceptions",
@@ -240,10 +241,10 @@ class TestM8SmbAskToolbeltAndSmallModelChat(unittest.TestCase):
                 llm_srv.server_close()
                 th.join(timeout=2)
 
-            # Verify compact 7-tool payload + /no_think + generous max_tokens
+            # Verify compact 8-tool payload (<= 8) + /no_think + generous max_tokens
             self.assertEqual(len(captured_payloads), 2)
             first_req = captured_payloads[0]
-            self.assertEqual(len(first_req["tools"]), 7)
+            self.assertEqual(len(first_req["tools"]), 8)
             self.assertEqual(first_req["max_tokens"], 4096)
             self.assertTrue(first_req["messages"][0]["content"].startswith("/no_think"))
 

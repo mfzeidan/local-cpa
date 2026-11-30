@@ -1178,6 +1178,7 @@ class TestYearEndCpaPacket(unittest.TestCase):
             "01_SCHEDULE_C_LEAD_SHEET.md",
             "02_PROFIT_AND_LOSS.md",
             "03_BALANCE_SHEET.md",
+            "03b_CASH_FLOW_DIRECT.md",
             "04_TRIAL_BALANCE.md",
             "05_GENERAL_LEDGER.csv",
             "06_RECONCILIATIONS.json",

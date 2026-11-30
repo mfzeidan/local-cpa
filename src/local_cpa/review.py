@@ -1714,6 +1714,43 @@ def exclude_duplicate(
 # ---------------- Atomic Batch Posting ----------------
 
 
+def _propagate_receipt_links(
+    con: sqlite3.Connection,
+    bank_txn_id: int,
+    entry_id: int,
+    vendor_id: Optional[int],
+    now: str,
+) -> None:
+    """Propagate any pre-attached `receipt_attachments` for `bank_txn_id` into append-only `entry_links`."""
+    rows = con.execute(
+        "SELECT id, source_document_id FROM receipt_attachments WHERE bank_txn_id = ?",
+        (bank_txn_id,),
+    ).fetchall()
+    for r in rows:
+        doc_id = int(r["source_document_id"])
+        existing = con.execute(
+            """
+            SELECT 1 FROM entry_links
+            WHERE entry_id = ? AND source_document_id = ? AND link_type = 'receipt'
+            LIMIT 1
+            """,
+            (entry_id, doc_id),
+        ).fetchone()
+        if existing is None:
+            con.execute(
+                """
+                INSERT INTO entry_links(
+                    entry_id, bank_txn_id, source_document_id, vendor_id, link_type, created_at
+                ) VALUES (?, ?, ?, ?, 'receipt', ?)
+                """,
+                (entry_id, bank_txn_id, doc_id, vendor_id, now),
+            )
+        con.execute(
+            "UPDATE receipt_attachments SET entry_id = ?, matched_at = CASE WHEN matched_at = '' THEN ? ELSE matched_at END WHERE id = ?",
+            (entry_id, now, int(r["id"])),
+        )
+
+
 def post_ready_transactions(
     slug: str,
     *,
@@ -1876,6 +1913,7 @@ def post_ready_transactions(
                         """,
                         (entry_id, sid, side["source_document_id"], side["vendor_id"], now),
                     )
+                    _propagate_receipt_links(con, sid, entry_id, side["vendor_id"], now)
                     con.execute(
                         """
                         UPDATE txn_review
@@ -1996,6 +2034,13 @@ def post_ready_transactions(
                         (entry_id, bid, row["source_document_id"], link_vid, now),
                     )
 
+                _propagate_receipt_links(
+                    con,
+                    bid,
+                    entry_id,
+                    split_vendors[0] if split_vendors else row["vendor_id"],
+                    now,
+                )
                 before = _review_snapshot(row)
                 con.execute(
                     """
@@ -2082,6 +2127,7 @@ def post_ready_transactions(
                 """,
                 (entry_id, bid, row["source_document_id"], row["vendor_id"], now),
             )
+            _propagate_receipt_links(con, bid, entry_id, row["vendor_id"], now)
             before = _review_snapshot(row)
             con.execute(
                 """

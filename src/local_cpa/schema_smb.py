@@ -500,6 +500,45 @@ SMB_DDL_STATEMENTS: Tuple[str, ...] = (
         SELECT RAISE(ABORT, 'NoCRUD violation: llm_runs is append-only.');
     END
     """,
+    # 16. receipt_attachments (v0.4.0 receipt drop & exact-cent matching metadata)
+    """
+    CREATE TABLE IF NOT EXISTS receipt_attachments (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        source_document_id INTEGER NOT NULL REFERENCES source_documents(id),
+        bank_txn_id INTEGER REFERENCES bank_txns(id),
+        entry_id INTEGER REFERENCES journal_entries(id),
+        receipt_date TEXT NOT NULL DEFAULT '',
+        amount_cents INTEGER,
+        vendor_hint TEXT NOT NULL DEFAULT '',
+        note TEXT NOT NULL DEFAULT '',
+        matched_at TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_receipt_attachments_bank_txn
+    ON receipt_attachments(bank_txn_id)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_receipt_attachments_entry
+    ON receipt_attachments(entry_id)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_receipt_attachments_amount
+    ON receipt_attachments(amount_cents)
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS prevent_posted_receipt_attachment_delete
+    BEFORE DELETE ON receipt_attachments
+    WHEN OLD.entry_id IS NOT NULL
+      AND NOT EXISTS (
+          SELECT 1 FROM journal_entries
+          WHERE reverses_entry_id = OLD.entry_id
+      )
+    BEGIN
+        SELECT RAISE(ABORT, 'NoCRUD violation: posted receipt_attachments cannot be deleted unless the linked journal entry has been reversed.');
+    END
+    """,
 )
 
 
@@ -554,6 +593,16 @@ def has_smb_schema(con: sqlite3.Connection) -> bool:
         ).fetchall()
     }
     return set(SMB_TABLES).issubset(existing)
+
+
+def has_receipt_attachments_table(con: sqlite3.Connection) -> bool:
+    """Return True if `receipt_attachments` sidecar table exists (strictly read-only)."""
+    return (
+        con.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='receipt_attachments'"
+        ).fetchone()
+        is not None
+    )
 
 
 def get_active_period_lock(con: sqlite3.Connection) -> Optional[Dict[str, Any]]:
