@@ -262,6 +262,7 @@ def _render_entity_lead_sheet_md(lead: Dict[str, Any]) -> str:
             f"| Book Net Income | {bridge['book_net_income_formatted']} |",
             f"| Add-Back: 50% Meals Disallowed (`IRC § 274(n)`) | {bridge['meals_50pct_disallowed_formatted']} |",
             f"| Add-Back: Nondeductible Penalties (`IRC § 162(f)`) | {bridge['nondeductible_penalties_formatted']} |",
+            f"| Add-Back: Other Nondeductible / M-1 Adjustments | {bridge.get('other_disallowed_formatted', '$0.00')} |",
             f"| Total Adjustments | {bridge['total_addbacks_formatted']} |",
             f"| **Reconciled Tax Net Income** (`reconciles={bridge['reconciles']}`) | **{lead.get('tax_net_income_formatted', '$0.00')}** |",
             "",

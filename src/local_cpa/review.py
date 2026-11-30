@@ -1978,15 +1978,20 @@ def post_ready_transactions(
         if policy.get("require_two_step_signoff", False) and eligible_rows:
             unsigned_ids: List[int] = []
             same_actor_ids: List[int] = []
+            missing_prep_ids: List[int] = []
             for row in eligible_rows:
                 prep = str(row["prepared_by"] or "").strip()
                 rev = str(row["reviewed_by"] or "").strip()
+                if not prep:
+                    missing_prep_ids.append(int(row["bank_txn_id"]))
                 if not rev:
                     unsigned_ids.append(int(row["bank_txn_id"]))
                 elif prep and rev.lower() == prep.lower():
                     same_actor_ids.append(int(row["bank_txn_id"]))
-            if unsigned_ids or same_actor_ids:
+            if unsigned_ids or same_actor_ids or missing_prep_ids:
                 parts: List[str] = []
+                if missing_prep_ids:
+                    parts.append(f"missing preparer attribution on bank_txn(s): {missing_prep_ids}")
                 if unsigned_ids:
                     parts.append(f"missing reviewer sign-off on bank_txn(s): {unsigned_ids}")
                 if same_actor_ids:
@@ -2017,6 +2022,19 @@ def post_ready_transactions(
                         f"Cannot post paired transfer #{bid} <-> #{other_id}: "
                         f"counterpart #{other_id} has status={other['status']!r}, expected 'ready'."
                     )
+                if policy.get("require_two_step_signoff", False):
+                    other_prep = str(other["prepared_by"] or "").strip()
+                    other_rev = str(other["reviewed_by"] or "").strip()
+                    if not other_prep or not other_rev:
+                        raise ValueError(
+                            f"Two-step sign-off required by workspace policy before posting paired transfer "
+                            f"#{bid} <-> #{other_id}: counterpart #{other_id} is missing preparer or reviewer sign-off."
+                        )
+                    if other_rev.lower() == other_prep.lower():
+                        raise ValueError(
+                            f"Two-step sign-off required by workspace policy before posting paired transfer "
+                            f"#{bid} <-> #{other_id}: counterpart #{other_id} has identical preparer and reviewer ({other_prep!r})."
+                        )
                 if other["paired_bank_txn_id"] != bid:
                     raise ValueError(
                         f"Broken transfer pairing: bank_txn #{bid} points to #{other_id}, "
@@ -2645,6 +2663,8 @@ def reverse_and_reopen_txn(
                 UPDATE txn_review
                 SET status = 'needs_review',
                     posted_entry_id = NULL,
+                    reviewed_by = '',
+                    reviewed_at = '',
                     reason = ?,
                     updated_at = ?
                 WHERE bank_txn_id = ?

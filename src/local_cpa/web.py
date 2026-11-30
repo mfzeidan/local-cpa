@@ -1948,7 +1948,7 @@ def create_server(
                 elif p == "/api/smb/policy":
                     slug = _require_slug_from_body(body)
                     paths = resolve_workspace_paths(slug, data_dir=ddir)
-                    req_flag = bool(body.get("require_two_step_signoff", False))
+                    req_flag = to_bool(body.get("require_two_step_signoff", False))
                     self._send_json(
                         set_workspace_policy(
                             paths.books_db,

@@ -1028,14 +1028,22 @@ def _aggregate_entity_rows(
             continue
 
         tmap = tax_map.get(code)
+        target_form = next(
+            (str(v.get("tax_form", "")) for v in default_tax_map.values() if v.get("tax_form")),
+            "",
+        )
+        if tmap is not None and target_form and str(tmap.get("tax_form", "")) not in ("", target_form):
+            tmap = None
         if tmap is None and code in default_tax_map:
             tmap = dict(default_tax_map[code])
 
         tax_line = str(tmap["tax_line"]) if tmap is not None else None
         bps = int(tmap["deductibility_bps"]) if tmap is not None else 10000
+        if tax_line == "NONE_nondeductible":
+            bps = 0
 
         if acct_type in _INCOME_TYPES:
-            if (contra_revenue_line_key and tax_line == contra_revenue_line_key) or acct_type == "CONTRA_REVENUE":
+            if contra_revenue_line_key and tax_line == contra_revenue_line_key:
                 book_cents = dr_cents - cr_cents
             else:
                 book_cents = cr_cents - dr_cents
@@ -2432,6 +2440,8 @@ def cash_flow_direct(
         cf_map: Dict[str, str] = {}
         for code, cfg in DEFAULT_SCHEDULE_C_TAX_MAP.items():
             cf_map[code] = str(cfg.get("cash_flow_section", "operating"))
+        if "1000" in acct_info and acct_info["1000"]["acct_type"] == "ASSET":
+            cf_map.setdefault("1000", "cash")
         if smb:
             for r in con.execute(
                 "SELECT account_code, cash_flow_section FROM account_tax_map"

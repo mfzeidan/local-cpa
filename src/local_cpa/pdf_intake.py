@@ -125,7 +125,14 @@ def _extract_statement_period(full_text: str) -> Tuple[Optional[str], Optional[s
     return None, None
 
 
-_MONEY_TOKEN_RE = r"[+-]?\$?\s*\(?\d{1,3}(?:,\d{3})*\.\d{2}\)?-?"
+_MONEY_TOKEN_RE = r"[+-]?\$?\s*\(?(?:\d{1,3}(?:,\d{3})+|\d+)\.\d{2}\)?-?"
+
+
+def _parse_pdf_money(raw: str) -> Tuple[Optional[Decimal], str]:
+    s = (raw or "").strip()
+    if s.endswith("-") and not s.startswith("-"):
+        s = "-" + s[:-1].strip()
+    return _parse_money_cell(s, allow_blank=False)
 
 _OPENING_BAL_PATTERNS = (
     re.compile(
@@ -149,7 +156,7 @@ def _extract_balances(full_text: str) -> Tuple[Optional[int], Optional[int]]:
     for pat in _OPENING_BAL_PATTERNS:
         m = pat.search(text)
         if m:
-            val, st = _parse_money_cell(m.group("amt"), allow_blank=False)
+            val, st = _parse_pdf_money(m.group("amt"))
             if val is not None and st == "ok":
                 opening_cents = _dec_to_cents(val)
                 break
@@ -157,7 +164,7 @@ def _extract_balances(full_text: str) -> Tuple[Optional[int], Optional[int]]:
     for pat in _CLOSING_BAL_PATTERNS:
         m = pat.search(text)
         if m:
-            val, st = _parse_money_cell(m.group("amt"), allow_blank=False)
+            val, st = _parse_pdf_money(m.group("amt"))
             if val is not None and st == "ok":
                 closing_cents = _dec_to_cents(val)
                 break
@@ -293,11 +300,9 @@ def _normalize_signed_cents(
         return -abs(raw_cents)
 
     if has_explicit_neg or has_explicit_pos:
-        # Credit card PDFs (Chase Card, Amex, BofA Card) normally show purchases as positive
-        # and payments/credits as negative (`-100.00`).
-        if account_kind == "credit_card" and (
-            sign_convention == "positive_outflow" or detected_bank in ("chase", "amex", "bofa")
-        ):
+        # Respect explicit sign_convention; only flip explicit signs on credit cards
+        # when sign_convention is positive_outflow (charges positive, payments negative).
+        if account_kind == "credit_card" and sign_convention == "positive_outflow":
             return -raw_cents
         return raw_cents
 
@@ -399,7 +404,7 @@ def _extract_rows_from_table(
             signed_cents = in_cents - out_cents
         elif col_amt is not None and col_amt < len(raw_row):
             amt_raw = (raw_row[col_amt] or "").strip()
-            amt_val, amt_st = _parse_money_cell(amt_raw, allow_blank=False)
+            amt_val, amt_st = _parse_pdf_money(amt_raw)
             if amt_val is None or amt_st != "ok":
                 continue
             signed_cents = _normalize_signed_cents(
@@ -469,7 +474,7 @@ def _extract_rows_from_text_lines(
             continue
 
         amt_raw = m.group("amt").strip()
-        amt_val, amt_st = _parse_money_cell(amt_raw, allow_blank=False)
+        amt_val, amt_st = _parse_pdf_money(amt_raw)
         if amt_val is None or amt_st != "ok":
             continue
 

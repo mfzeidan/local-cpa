@@ -259,12 +259,18 @@ def _call_ollama_vision(
         ) from exc
 
     latency_ms = max(0, int((time.monotonic() - t0) * 1000))
-    payload = json.loads(raw.decode("utf-8", errors="replace"))
+    try:
+        payload = json.loads(raw.decode("utf-8", errors="replace"))
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"Local vision server returned invalid JSON: {exc}") from exc
     msg = payload.get("message") if isinstance(payload, dict) else None
     content = msg.get("content", "") if isinstance(msg, dict) else ""
     if not content:
         raise RuntimeError("Local vision model returned an empty response.")
-    parsed = _parse_ocr_json(str(content))
+    try:
+        parsed = _parse_ocr_json(str(content))
+    except (json.JSONDecodeError, ValueError) as exc:
+        raise RuntimeError(f"Local vision model returned unparseable OCR JSON: {exc}") from exc
     return parsed, latency_ms
 
 

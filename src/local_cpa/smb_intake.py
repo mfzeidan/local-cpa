@@ -421,6 +421,62 @@ def _parse_csv_rows(
     return parsed, clean_map, format_meta
 
 
+_SCHED_C_TO_TEMPLATE_MAP: Dict[str, Dict[str, str]] = {
+    "s-corp-1120s": {
+        "1099": "1099", "3100": "3300", "3200": "3200", "3300": "3200",
+        "4010": "4010", "5010": "5010", "5020": "5020",
+        "6080": "6160", "6090": "6196", "6100": "6191", "6110": "6191",
+        "6130": "6140", "6140": "6180", "6150": "6193", "6161": "6130",
+        "6162": "6130", "6170": "6192", "6180": "6194", "6201": "6110",
+        "6202": "6110", "6210": "6090", "6220": "6194", "6230": "6120",
+        "6241": "6196", "6242": "6197", "6250": "6195", "6260": "6080",
+        "6271": "6198", "6272": "6199", "6273": "6194", "6274": "6194",
+        "6990": "6990",
+    },
+    "partnership-1065": {
+        "1099": "1099", "3100": "3100", "3200": "3200", "3300": "3300",
+        "4010": "4010", "5010": "5010", "5020": "5020",
+        "6080": "6201", "6090": "6207", "6100": "6202", "6110": "6202",
+        "6130": "6160", "6140": "6190", "6150": "6204", "6161": "6150",
+        "6162": "6150", "6170": "6203", "6180": "6205", "6201": "6130",
+        "6202": "6130", "6210": "6110", "6220": "6205", "6230": "6140",
+        "6241": "6207", "6242": "6208", "6250": "6206", "6260": "6090",
+        "6271": "6209", "6272": "6209", "6273": "6205", "6274": "6205",
+        "6990": "6990",
+    },
+    "schedule-e-rental": {
+        "1099": "1099", "3100": "3100", "3200": "3200", "3300": "3200",
+        "4010": "4010", "6080": "6050", "6090": "6060", "6100": "6080",
+        "6110": "6070", "6130": "6180", "6150": "6090", "6161": "6120",
+        "6162": "6130", "6170": "6100", "6180": "6150", "6210": "6140",
+        "6220": "6150", "6230": "6160", "6241": "6060", "6242": "6193",
+        "6250": "6170", "6271": "6192", "6272": "6192", "6273": "6150",
+        "6274": "6150", "6990": "6990",
+    },
+}
+
+
+def _translate_sched_c_code(code: Optional[str], template: str, valid_accounts: set[str]) -> Optional[str]:
+    """Translate a Schedule C guardrail/merchant-pack code to the workspace's entity template."""
+    if not code:
+        return None
+    tmap = _SCHED_C_TO_TEMPLATE_MAP.get(template)
+    if tmap is None:
+        return code if code in valid_accounts else None
+    mapped = tmap.get(code)
+    return mapped if (mapped and mapped in valid_accounts) else None
+
+
+def _detect_workspace_template(con: sqlite3.Connection) -> str:
+    row = con.execute("SELECT value FROM ext_meta WHERE key = 'template'").fetchone()
+    if row and row[0]:
+        return str(row[0]).strip().lower()
+    row2 = con.execute("SELECT value FROM ledger_meta WHERE key = 'template'").fetchone()
+    if row2 and row2[0]:
+        return str(row2[0]).strip().lower()
+    return "schedule-c-cash"
+
+
 def _rule_matches(rule: Dict[str, Any], norm_payee: str, raw_description: str) -> bool:
     pattern = str(rule.get("pattern") or "")
     if not pattern.strip():
@@ -542,6 +598,7 @@ def apply_waterfall_suggestions(
         ).fetchall()
 
         now = _utc_now_iso()
+        ws_template = _detect_workspace_template(con)
         counts: Dict[str, int] = {
             "processed": 0,
             "auto_approved": 0,
@@ -652,21 +709,23 @@ def apply_waterfall_suggestions(
                     reason = f"Client history: {hist_cnt} consistent prior approvals for {norm_payee}"
                     if guard["explanation"]:
                         reason = f"{reason} | {guard['explanation']}"
-                elif (
-                    guard["suggested_account_code"] is not None
-                    and guard["suggested_account_code"] in valid_accounts
-                ):
-                    # Tier 4a: Guardrail suggested account (1099, 4010, 3300)
-                    target_acct = guard["suggested_account_code"]
+                elif _translate_sched_c_code(guard["suggested_account_code"], ws_template, valid_accounts) is not None:
+                    # Tier 4a: Guardrail suggested account translated to active entity template
+                    target_acct = _translate_sched_c_code(guard["suggested_account_code"], ws_template, valid_accounts)
                     source = "guardrail"
                     confidence = 0.90
                     counts["guardrail"] += 1
                     reason = guard["explanation"]
                 else:
-                    # Tier 4b: Open US Merchant Pack
+                    # Tier 4b: Open US Merchant Pack translated to active entity template
                     mp = lookup_merchant_pack(norm_payee)
-                    if mp is not None and mp["account_code"] in valid_accounts:
-                        target_acct = mp["account_code"]
+                    mp_code = (
+                        _translate_sched_c_code(mp["account_code"], ws_template, valid_accounts)
+                        if mp is not None
+                        else None
+                    )
+                    if mp is not None and mp_code is not None:
+                        target_acct = mp_code
                         source = "merchant_pack"
                         confidence = 0.85
                         counts["merchant_pack"] += 1
@@ -677,6 +736,8 @@ def apply_waterfall_suggestions(
                     else:
                         counts["unmatched"] += 1
 
+            auto_prep_by = "auto_rule" if new_status == "ready" else ""
+            auto_prep_at = now if new_status == "ready" else ""
             con.execute(
                 """
                 UPDATE txn_review
@@ -688,6 +749,10 @@ def apply_waterfall_suggestions(
                     reason = ?,
                     guardrail_flags_json = ?,
                     de_minimis_flag = ?,
+                    prepared_by = CASE WHEN ? != '' THEN ? ELSE prepared_by END,
+                    prepared_at = CASE WHEN ? != '' THEN ? ELSE prepared_at END,
+                    reviewed_by = '',
+                    reviewed_at = '',
                     updated_at = ?
                 WHERE bank_txn_id = ?
                 """,
@@ -700,6 +765,10 @@ def apply_waterfall_suggestions(
                     reason,
                     flags_json,
                     de_minimis_int,
+                    auto_prep_by,
+                    auto_prep_by,
+                    auto_prep_at,
+                    auto_prep_at,
                     now,
                     txn_id,
                 ),

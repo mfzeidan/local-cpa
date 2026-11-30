@@ -593,6 +593,9 @@
       const data = await api(url);
       STATE.queueData = data;
       renderReviewQueue();
+      if (typeof loadReceiptsAndMatches === "function") {
+        await loadReceiptsAndMatches();
+      }
     } catch (err) {
       setInlineError("queue-action-error", "Failed to load review queue: " + err.message);
     }
@@ -723,6 +726,11 @@
     }
   }
 
+  function currentReviewActor() {
+    const el = $("review-actor-name");
+    return (el && el.value.trim()) ? el.value.trim() : "cpa";
+  }
+
   async function approveGroup(group) {
     if (!group || group.status === "posted") return;
     setInlineError("queue-action-error", "");
@@ -737,6 +745,7 @@
         slug: STATE.activeSlug,
         bank_txn_ids: group.bank_txn_ids,
         target_account_code: acct,
+        actor: currentReviewActor(),
       });
       showBanner("Approved " + group.txn_count + " transaction(s) for " + group.norm_payee + " → " + acct, "ok");
       await loadReviewTab();
@@ -763,6 +772,7 @@
       await api("/api/smb/review/owner-draw", {
         slug: STATE.activeSlug,
         bank_txn_ids: group.bank_txn_ids,
+        actor: currentReviewActor(),
       });
       showBanner("Marked " + group.txn_count + " transaction(s) as Owner Draw / Personal (3200/3100).", "ok");
       await loadReviewTab();
@@ -780,6 +790,7 @@
           slug: STATE.activeSlug,
           bank_txn_id: t.bank_txn_id,
           paired_bank_txn_id: t.paired_bank_txn_id || null,
+          actor: currentReviewActor(),
         });
       }
       showBanner("Marked transfer ready (" + txns.length + " line(s)).", "ok");
@@ -1018,6 +1029,8 @@
       '<tr><td>Book Net Income</td><td class="num">' + esc(bridge.book_net_income_formatted) + "</td></tr>" +
       '<tr><td>Add-Back: 50% Meals Disallowed (IRC § 274(n))</td><td class="num">' + esc(bridge.meals_50pct_disallowed_formatted) + "</td></tr>" +
       '<tr><td>Add-Back: Nondeductible Penalties (IRC § 162(f))</td><td class="num">' + esc(bridge.nondeductible_penalties_formatted) + "</td></tr>" +
+      '<tr><td>Add-Back: Other Nondeductible / M-1 Adjustments</td><td class="num">' + esc(bridge.other_disallowed_formatted || "$0.00") + "</td></tr>" +
+      '<tr><td>Total M-1 Adjustments</td><td class="num">' + esc(bridge.total_addbacks_formatted || "$0.00") + "</td></tr>" +
       '<tr class="row-total"><td>Reconciled Tax Net Income</td><td class="num">' + esc(d.tax_net_income_formatted) + "</td></tr>" +
       "</tbody></table>" + eqHtml;
   }
@@ -1821,8 +1834,8 @@
       const box = $("receipt-matches-container");
       if (!box) return;
       try {
-        const matchRes = await apiGet("/api/smb/receipts/match?slug=" + encodeURIComponent(STATE.activeSlug) + "&window_days=7");
-        const listRes = await apiGet("/api/smb/receipts?slug=" + encodeURIComponent(STATE.activeSlug));
+        const matchRes = await api("/api/smb/receipts/match?slug=" + encodeURIComponent(STATE.activeSlug) + "&window_days=7");
+        const listRes = await api("/api/smb/receipts?slug=" + encodeURIComponent(STATE.activeSlug));
         const receipts = listRes.receipts || [];
         const matchesById = {};
         (matchRes.matches || []).forEach((m) => { matchesById[m.receipt_id] = m.candidates || []; });

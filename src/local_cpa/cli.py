@@ -271,15 +271,18 @@ def main(argv: Optional[List[str]] = None) -> None:
         required=True,
         help='JSON array of split lines, e.g. \'[{"account_code":"4010","amount":"2930.50"},{"account_code":"6272","amount":"-85.00"}]\' (accepts "amount" in dollars or exact "signed_cents")',
     )
+    sp.add_argument("--actor", default="cpa")
 
     sp = smb_sub.add_parser("approve-transfer", help="Mark a paired cross-account transfer or 1099 clearing transfer as ready")
     sp.add_argument("--slug", required=True)
     sp.add_argument("--txn-id", type=int, required=True)
     sp.add_argument("--paired-txn-id", type=int, default=None, help="Optional offsetting bank_txn ID on another account")
+    sp.add_argument("--actor", default="cpa")
 
     sp = smb_sub.add_parser("owner-draw", help="Mark personal transactions as Owner Draw (3200) or Contribution (3100)")
     sp.add_argument("--slug", required=True)
     sp.add_argument("--txn-ids", required=True, help="Comma-separated bank_txn IDs")
+    sp.add_argument("--actor", default="cpa")
 
     sp = smb_sub.add_parser("post-ready", help="Atomically post all ready transactions to the hash-chained ledger")
     sp.add_argument("--slug", required=True)
@@ -719,16 +722,17 @@ def main(argv: Optional[List[str]] = None) -> None:
                 if "signed_cents" not in line_copy and "amount" in line_copy:
                     line_copy["signed_cents"] = to_cents(line_copy.pop("amount"))
                 norm_splits.append(line_copy)
-            res = split_transaction(args.slug, args.txn_id, norm_splits, data_dir=ddir)
+            res = split_transaction(args.slug, args.txn_id, norm_splits, actor=args.actor, data_dir=ddir)
         elif sc == "approve-transfer":
             res = mark_transfer(
                 args.slug,
                 args.txn_id,
                 paired_bank_txn_id=args.paired_txn_id,
+                actor=args.actor,
                 data_dir=ddir,
             )
         elif sc == "owner-draw":
-            res = mark_owner_draw(args.slug, _parse_id_csv(args.txn_ids), data_dir=ddir)
+            res = mark_owner_draw(args.slug, _parse_id_csv(args.txn_ids), actor=args.actor, data_dir=ddir)
         elif sc == "post-ready":
             res = post_ready_transactions(
                 args.slug, batch_id=args.batch_id, actor=args.actor, data_dir=ddir

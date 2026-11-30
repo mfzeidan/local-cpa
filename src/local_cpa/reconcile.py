@@ -443,6 +443,12 @@ def signoff_reconciliation(
         raise ValueError("reviewer name is required for reconciliation sign-off.")
     note_clean = str(note or "").strip()
 
+    paths = resolve_workspace_paths(slug, data_dir=data_dir)
+    chain = verify_chain(paths.books_db)
+    if not chain.get("valid"):
+        raise ValueError(f"Cannot sign off reconciliation: ledger hash chain invalid ({chain.get('error')}).")
+    signoff_head_hash = str(chain.get("head_hash") or "")
+
     con = open_workspace_ledger(slug, data_dir=data_dir)
     in_tx = False
     try:
@@ -452,7 +458,8 @@ def signoff_reconciliation(
 
         existing = con.execute(
             """
-            SELECT id, status, prepared_by, prepared_at, note
+            SELECT id, status, batch_id, opening_cents, closing_cents, gl_closing_cents,
+                   variance_cents, prepared_by, prepared_at, note
             FROM recon_statements
             WHERE bank_account_id = ? AND period_start = ? AND period_end = ?
             """,
@@ -467,6 +474,10 @@ def signoff_reconciliation(
             raise ValueError(
                 f"Reconciliation for bank_account #{ba_id} ({p_start}..{p_end}) is already reconciled and immutable."
             )
+        if int(existing["variance_cents"]) != 0:
+            raise ValueError(
+                f"Cannot sign off draft reconciliation with non-zero variance ({int(existing['variance_cents'])} cents)."
+            )
         prep = str(existing["prepared_by"] or "").strip()
         if prep and prep.lower() == reviewer_clean.lower():
             raise ValueError(
@@ -480,10 +491,11 @@ def signoff_reconciliation(
             UPDATE recon_statements
             SET reviewed_by = ?,
                 reviewed_at = ?,
+                head_hash = ?,
                 note = ?
             WHERE id = ?
             """,
-            (reviewer_clean, now, merged_note, int(existing["id"])),
+            (reviewer_clean, now, signoff_head_hash, merged_note, int(existing["id"])),
         )
         con.execute("COMMIT")
         in_tx = False
@@ -575,7 +587,8 @@ def finalize_reconciliation(
 
         existing = con.execute(
             """
-            SELECT id, status, prepared_by, prepared_at, reviewed_by, reviewed_at
+            SELECT id, status, batch_id, opening_cents, closing_cents, gl_closing_cents,
+                   head_hash, prepared_by, prepared_at, reviewed_by, reviewed_at
             FROM recon_statements
             WHERE bank_account_id = ? AND period_start = ? AND period_end = ?
             """,
@@ -607,11 +620,24 @@ def finalize_reconciliation(
                     )
                 final_reviewed_by = actor_clean
                 final_reviewed_at = now
-            elif final_reviewed_by.lower() == final_prepared_by.lower():
-                raise ValueError(
-                    f"Segregation of duties violation: reviewer ({final_reviewed_by!r}) "
-                    f"must be distinct from preparer ({final_prepared_by!r})."
-                )
+            else:
+                if final_reviewed_by.lower() == final_prepared_by.lower():
+                    raise ValueError(
+                        f"Segregation of duties violation: reviewer ({final_reviewed_by!r}) "
+                        f"must be distinct from preparer ({final_prepared_by!r})."
+                    )
+                signed_hash = str(existing["head_hash"] or "").strip()
+                if (
+                    int(existing["opening_cents"]) != o_cents
+                    or int(existing["closing_cents"]) != c_cents
+                    or int(existing["gl_closing_cents"]) != int(metrics["gl_closing_cents"])
+                    or existing["batch_id"] != metrics["batch_id"]
+                    or (signed_hash and signed_hash != head_hash)
+                ):
+                    raise ValueError(
+                        "Reconciliation figures or ledger state changed after reviewer sign-off; "
+                        "save a new draft and obtain fresh reviewer sign-off before finalizing."
+                    )
 
         if existing is not None:
             recon_id = int(existing["id"])
