@@ -375,10 +375,6 @@
     $("tax-no-client").classList.toggle("hidden", hasClient);
     $("tax-workspace-content").classList.toggle("hidden", !hasClient);
 
-    const chips = $("ask-starter-chips");
-    if (chips) chips.classList.toggle("hidden", !hasClient);
-    const instChips = $("ask-institutional-chips");
-    if (instChips) instChips.classList.toggle("hidden", hasClient);
     const scopeBadge = $("ask-scope-badge");
     if (scopeBadge) {
       if (hasClient) {
@@ -386,13 +382,18 @@
         scopeBadge.textContent = "Scope: 7-Tool Read-Only SMB Ask (" + STATE.activeSlug + ")";
       } else {
         scopeBadge.className = "badge-info";
-        scopeBadge.textContent = "Scope: Institutional / Firm View";
+        scopeBadge.textContent = "Scope: Institutional / Firm View (click a demo chip to auto-load Apex Plumbing)";
       }
     }
   }
 
   async function selectWorkspace(slug) {
     STATE.activeSlug = slug || "";
+    try {
+      sessionStorage.setItem("local_cpa_active_slug", STATE.activeSlug);
+    } catch (_e) {
+      // Ignore storage errors in strict browser modes
+    }
     STATE.workspaceDetail = null;
     STATE.queueData = null;
     STATE.expandedGroups.clear();
@@ -1497,11 +1498,15 @@
     });
 
     // Prompt starter chips & Cmd/Ctrl+Enter on Tab 6 (Ask)
-    $("tab-ask").addEventListener("click", (e) => {
+    $("tab-ask").addEventListener("click", async (e) => {
       const chip = e.target.closest("button.chip-btn[data-prompt]");
       if (!chip) return;
+      const promptText = chip.dataset.prompt || "";
       const input = $("chat-input");
-      input.value = chip.dataset.prompt || "";
+      input.value = promptText;
+      if (!STATE.activeSlug) {
+        await loadSampleClient();
+      }
       const autoSend = $("chat-auto-send-chip") ? $("chat-auto-send-chip").checked : false;
       const sendBtn = $("chat-send");
       if (autoSend && sendBtn && !sendBtn.disabled) {
@@ -2340,6 +2345,19 @@
     bindEvents();
     updateClientVisibility();
     await Promise.all([loadFirmOverview(), initCalcTab(), detectLlms()]);
+    let savedSlug = "";
+    try {
+      savedSlug = sessionStorage.getItem("local_cpa_active_slug") || "";
+    } catch (_e) {
+      savedSlug = "";
+    }
+    if (savedSlug && STATE.workspaces.some((w) => w.slug === savedSlug)) {
+      await selectWorkspace(savedSlug);
+    } else if (STATE.workspaces.some((w) => w.slug === "apex-plumbing-demo")) {
+      await selectWorkspace("apex-plumbing-demo");
+    } else if (STATE.workspaces.length === 1) {
+      await selectWorkspace(STATE.workspaces[0].slug);
+    }
   }
 
   document.addEventListener("DOMContentLoaded", boot);
