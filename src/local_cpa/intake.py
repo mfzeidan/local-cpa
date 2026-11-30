@@ -31,15 +31,35 @@ BENFORD_EXPECTED = {d: math.log10(1.0 + 1.0 / d) for d in range(1, 10)}
 _STRICT_MONEY_RE = re.compile(r"^[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?$|^[+-]?\.\d+$")
 
 
+_TIME_SUFFIX_RE = re.compile(
+    r"^(?P<date>\S+?)[T\s]+(?:\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:\s*(?:AM|PM|am|pm|UTC|EST|CST|MST|PST|EDT|CDT|MDT|PDT))?(?:Z|[+-]\d{2}:?\d{2})?)$"
+)
+
+
 def _parse_any_date(raw: str) -> Optional[datetime.date]:
     s = (raw or "").strip()
     if not s:
         return None
-    for fmt in ("%Y-%m-%d", "%m/%d/%Y", "%m/%d/%y", "%Y/%m/%d", "%m-%d-%Y"):
-        try:
-            return datetime.datetime.strptime(s, fmt).date()
-        except ValueError:
-            continue
+    candidates = [s]
+    m_ts = _TIME_SUFFIX_RE.match(s)
+    if m_ts:
+        candidates.append(m_ts.group("date").rstrip(","))
+    for cand in candidates:
+        for fmt in (
+            "%Y-%m-%d",
+            "%m/%d/%Y",
+            "%m/%d/%y",
+            "%Y/%m/%d",
+            "%m-%d-%Y",
+            "%m-%d-%y",
+            "%b %d, %Y",
+            "%B %d, %Y",
+            "%d-%b-%Y",
+        ):
+            try:
+                return datetime.datetime.strptime(cand, fmt).date()
+            except ValueError:
+                continue
     return None
 
 
@@ -132,6 +152,7 @@ def audit_bank_csv(
     large_round_threshold: Any = 1000,
     max_exceptions: int = 200,
     known_fingerprints: Optional[Iterable[str]] = None,
+    csv_preset: str = "auto",
 ) -> Dict[str, Any]:
     """
     Parse a bank or credit-card CSV with zero-trust Decimal math tie-outs and build a human-review exception queue.
@@ -148,12 +169,26 @@ def audit_bank_csv(
     if max_exc < 1:
         raise ValueError("max_exceptions must be >= 1")
 
-    clean_csv = csv_text.lstrip("\ufeff").strip()
-    reader = csv.DictReader(io.StringIO(clean_csv))
-    headers = [h for h in (reader.fieldnames or []) if h is not None]
+    from .csv_formats import enrich_and_filter_row, preprocess_bank_csv, resolve_type_indicator_sign
 
-    date_col = _find_col(headers, ("date", "post date", "posting date", "transaction date", "trans date"))
-    desc_col = _find_col(headers, ("description", "memo", "payee", "merchant", "name", "details"))
+    clean_csv = csv_text.lstrip("\ufeff").strip()
+    prep = preprocess_bank_csv(clean_csv, preset=csv_preset, account_sign_convention="positive_inflow")
+    detected_format = prep["detected_format"]
+    eff_sign = prep["effective_sign_convention"]
+    row_offset = int(prep.get("header_row_offset", 0))
+
+    reader = csv.DictReader(io.StringIO(prep["csv_text"]))
+    headers = [h for h in (reader.fieldnames or []) if h is not None]
+    headers_lower_map = {h.strip().lower(): h for h in headers if h is not None}
+
+    date_col = _find_col(
+        headers,
+        ("date", "post date", "posted date", "posting date", "transaction date", "trans date", "created (utc)", "available on (utc)"),
+    )
+    desc_col = _find_col(
+        headers,
+        ("description", "transaction description", "memo", "payee", "merchant", "name", "bank description", "details"),
+    )
     # Detect separate debit/credit columns FIRST so "Debit Amount" / "Credit Amount" never collide with "Amount"
     dr_col = _find_col(headers, ("debit amount", "debit", "withdrawal amount", "withdrawal", "outflow", "charge"))
     cr_col = _find_col(
@@ -162,11 +197,17 @@ def audit_bank_csv(
         exclude=(dr_col,) if dr_col else (),
     )
     use_split_cols = bool(dr_col and cr_col and dr_col != cr_col)
+    prefer_net = detected_format in ("stripe", "paypal", "stripe_paypal") or ("net" in headers_lower_map and "fee" in headers_lower_map)
+    amt_candidates = (
+        ("net", "net amount", "amount", "transaction amount", "value")
+        if prefer_net
+        else ("amount", "transaction amount", "net amount", "net", "value")
+    )
     amt_col = None
     if not use_split_cols:
         amt_col = _find_col(
             headers,
-            ("amount", "net amount", "value"),
+            amt_candidates,
             exclude_substrings=("debit", "credit", "withdrawal", "deposit", "outflow", "inflow", "charge"),
         )
 
@@ -185,14 +226,24 @@ def audit_bank_csv(
     sig_counts: Dict[Tuple[str, str, str], int] = {}
     transactions: List[Dict[str, Any]] = []
 
-    for row_num, row in enumerate(reader, start=2):
+    for rel_row_num, row in enumerate(reader, start=2):
+        row_num = rel_row_num + row_offset
         # Skip completely empty trailing rows
         if not any((v or "").strip() for k, v in row.items() if k is not None):
             continue
 
+        raw_desc_in = (row.get(desc_col) or "").strip() if desc_col else ""
+        should_skip, desc = enrich_and_filter_row(
+            row,
+            detected_format=detected_format,
+            raw_desc=raw_desc_in,
+            headers_lower_map=headers_lower_map,
+        )
+        if should_skip:
+            continue
+
         raw_date = (row.get(date_col) or "").strip()
         parsed_dt = _parse_any_date(raw_date)
-        desc = (row.get(desc_col) or "").strip() if desc_col else ""
 
         if use_split_cols or not amt_col:
             dr_raw = row.get(dr_col) or "" if dr_col else ""
@@ -238,6 +289,12 @@ def audit_bank_csv(
                     "detail": f"Invalid amount: {raw_amt!r}",
                 })
                 continue
+            raw_cents = int((amt * Decimal("100")).to_integral_exact())
+            type_signed = resolve_type_indicator_sign(raw_cents, row, headers_lower_map)
+            if type_signed is not None:
+                amt = r2(Decimal(type_signed) / Decimal("100"))
+            elif eff_sign == "positive_outflow":
+                amt = -amt
 
         if parsed_dt is None:
             exceptions.append({

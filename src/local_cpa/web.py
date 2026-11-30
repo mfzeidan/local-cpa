@@ -94,7 +94,7 @@ from .smb_chat_tools import (
     dispatch_smb_ask_tool,
     seed_demo_workspace,
 )
-from .smb_intake import import_bank_csv, list_import_batches, pair_transfers
+from .smb_intake import import_bank_csv, list_bank_csv_presets, list_import_batches, pair_transfers
 from .tax_1099 import compute_1099_nec_worksheet, export_ask_client_sheet
 from .workspaces import (
     VALID_FILING_STATUSES,
@@ -1251,6 +1251,8 @@ def create_server(
                     slug = _require_slug_from_qs(qs)
                     min_dec = _parse_int_strict(_qs_first(qs, "min_decisions", "1"), "min_decisions")
                     self._send_json(calibration_report(slug, min_decisions=min_dec, data_dir=ddir))
+                elif p == "/api/smb/csv-presets":
+                    self._send_json({"presets": list_bank_csv_presets()})
                 elif p == "/api/smb/packet/download":
                     slug = _require_slug_from_qs(qs)
                     ty = _parse_int_strict(_qs_first(qs, "tax_year", "2026"), "tax_year")
@@ -1312,6 +1314,7 @@ def create_server(
                     )
                     period_start = _qs_first(qs, "period_start")
                     period_end = _qs_first(qs, "period_end")
+                    csv_preset = _qs_first(qs, "csv_preset", "auto") or "auto"
                     csv_bytes = self.rfile.read(clen)
                     res = import_bank_csv(
                         slug,
@@ -1322,6 +1325,7 @@ def create_server(
                         closing_balance_cents=closing_cents,
                         period_start=period_start,
                         period_end=period_end,
+                        csv_preset=csv_preset,
                         data_dir=ddir,
                     )
                     self._send_json(res)

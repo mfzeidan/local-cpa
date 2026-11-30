@@ -177,9 +177,23 @@
           <h2>Import Bank / Card Statement CSV</h2>
           <p class="hint">Exact integer-cent tie-out (<code>Opening + Σ = Closing</code>), prior-statement continuity check, cross-batch dedupe, and transfer pairing.</p>
           <form id="form-import-csv" class="form-grid">
-            <div class="span-2">
+            <div>
               <label for="csv-bank-account">Statement Account</label>
               <select id="csv-bank-account" required></select>
+            </div>
+            <div>
+              <label for="csv-preset">Bank / Export Format</label>
+              <select id="csv-preset">
+                <option value="auto">Auto-Detect (Top 8 US Banks &amp; Generic)</option>
+                <option value="chase">Chase (Checking &amp; Ink Card)</option>
+                <option value="bofa">Bank of America (stmt.csv &amp; Card)</option>
+                <option value="amex">American Express (Business Card)</option>
+                <option value="wells_fargo">Wells Fargo (Headerless 5-Col)</option>
+                <option value="capital_one">Capital One Spark (Checking &amp; Card)</option>
+                <option value="citi">Citibank (Card &amp; Checking)</option>
+                <option value="mercury_relay">Mercury / Relay (Fintech)</option>
+                <option value="stripe_paypal">Stripe / PayPal (Balance &amp; Activity)</option>
+              </select>
             </div>
             <div>
               <label for="csv-opening">Statement Opening ($)</label>

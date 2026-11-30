@@ -1651,6 +1651,7 @@
         if (cCents != null) params.set("closing_cents", String(cCents));
         if ($("csv-start").value) params.set("period_start", $("csv-start").value);
         if ($("csv-end").value) params.set("period_end", $("csv-end").value);
+        if ($("csv-preset") && $("csv-preset").value) params.set("csv_preset", $("csv-preset").value);
 
         const resp = await fetch("/api/smb/import-csv?" + params.toString(), {
           method: "POST",
@@ -1665,10 +1666,13 @@
 
         const tied = Boolean(res.reconciled_tie_out);
         const pairedCnt = res.transfer_pairing ? Number(res.transfer_pairing.paired_count || 0) : 0;
+        const skippedUnsettled = Number(res.skipped_non_posted_rows || 0);
+        const fmtTag = res.detected_format ? " · Format: " + res.detected_format : "";
         banner.className = "banner " + (tied ? "banner-ok" : "banner-warn") + " mt-10";
         banner.textContent =
-          "Imported " + res.rows_inserted + " rows (skipped " + res.cross_batch_duplicates_skipped + " cross-batch dups, " +
-          res.within_batch_repeats + " repeat charges) · Tie-Out: " +
+          "Imported " + res.rows_inserted + " rows (skipped " + res.cross_batch_duplicates_skipped + " cross-batch dups" +
+          (skippedUnsettled ? ", " + skippedUnsettled + " pending/failed/summary" : "") +
+          ", " + res.within_batch_repeats + " repeat charges)" + fmtTag + " · Tie-Out: " +
           (tied ? "$0.00 TIED" : "Variance " + fmtCents(res.variance_cents)) +
           " · Continuity: " + res.continuity_status +
           (pairedCnt ? " · Paired Transfers: " + pairedCnt : "");

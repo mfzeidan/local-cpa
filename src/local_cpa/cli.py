@@ -143,6 +143,12 @@ def main(argv: Optional[List[str]] = None) -> None:
     sp.add_argument("--closing", default=None, help="Statement closing balance in dollars")
     sp.add_argument("--start-date", default=None)
     sp.add_argument("--end-date", default=None)
+    sp.add_argument(
+        "--preset",
+        default="auto",
+        choices=["auto", "chase", "bofa", "amex", "wells_fargo", "capital_one", "citi", "mercury_relay", "stripe_paypal"],
+        help="Bank CSV format preset (default: auto-detect)",
+    )
 
     sp = smb_sub.add_parser("review-queue", help="Show payee-grouped review queue")
     sp.add_argument("--slug", required=True)
@@ -315,6 +321,12 @@ def main(argv: Optional[List[str]] = None) -> None:
     sp.add_argument("--opening", default=None)
     sp.add_argument("--closing", default=None)
     sp.add_argument("--round-threshold", default="1000")
+    sp.add_argument(
+        "--preset",
+        default="auto",
+        choices=["auto", "chase", "bofa", "amex", "wells_fargo", "capital_one", "citi", "mercury_relay", "stripe_paypal"],
+        help="Bank CSV format preset (default: auto-detect)",
+    )
 
     sp = aud_sub.add_parser("gl", help="Run AU-C 240 Journal Entry Testing on a LocalCPA ledger or GL CSV")
     sp.add_argument("--db", type=Path, default=get_default_ledger_path())
@@ -404,6 +416,7 @@ def main(argv: Optional[List[str]] = None) -> None:
                 closing_balance_cents=to_cents(args.closing) if args.closing is not None else None,
                 period_start=args.start_date,
                 period_end=args.end_date,
+                csv_preset=args.preset,
                 data_dir=ddir,
             )
         elif sc == "review-queue":
@@ -557,7 +570,13 @@ def main(argv: Optional[List[str]] = None) -> None:
     if args.group == "audit":
         if args.aud_cmd == "bank-csv":
             txt = args.csv_file.expanduser().read_text(encoding="utf-8-sig")
-            res = audit_bank_csv(txt, opening_balance=args.opening, closing_balance=args.closing, large_round_threshold=args.round_threshold)
+            res = audit_bank_csv(
+                txt,
+                opening_balance=args.opening,
+                closing_balance=args.closing,
+                large_round_threshold=args.round_threshold,
+                csv_preset=args.preset,
+            )
         else:
             if args.csv_file:
                 txt = args.csv_file.expanduser().read_text(encoding="utf-8-sig")

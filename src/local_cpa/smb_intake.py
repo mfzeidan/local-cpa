@@ -25,6 +25,12 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from .csv_formats import (
+    enrich_and_filter_row,
+    list_bank_csv_presets,
+    preprocess_bank_csv,
+    resolve_type_indicator_sign,
+)
 from .guardrails import detect_guardrails, lookup_merchant_pack, normalize_payee
 from .intake import _find_col, _parse_any_date, _parse_money_cell
 from .ledger import _safe_rollback, _utc_now_iso, validate_iso_date
@@ -133,8 +139,11 @@ def _resolve_columns(
     sign_convention: str,
     explicit_map: Optional[Dict[str, str]],
     saved_map_json: str,
+    *,
+    detected_format: str = "generic",
 ) -> Dict[str, Optional[str]]:
     headers_set = set(headers)
+    h_low = {h.strip().lower() for h in headers if h}
 
     if explicit_map is not None:
         spec = _extract_col_spec(explicit_map, headers_set)
@@ -148,7 +157,7 @@ def _resolve_columns(
             )
         return spec
 
-    if saved_map_json:
+    if saved_map_json and detected_format == "generic":
         try:
             saved_obj = json.loads(saved_map_json)
         except json.JSONDecodeError:
@@ -162,11 +171,29 @@ def _resolve_columns(
     # Auto-detect headers
     date_col = _find_col(
         headers,
-        ("date", "post date", "posting date", "transaction date", "trans date"),
+        (
+            "date",
+            "post date",
+            "posted date",
+            "posting date",
+            "transaction date",
+            "trans date",
+            "created (utc)",
+            "available on (utc)",
+        ),
     )
     desc_col = _find_col(
         headers,
-        ("description", "memo", "payee", "merchant", "name", "details"),
+        (
+            "description",
+            "transaction description",
+            "memo",
+            "payee",
+            "merchant",
+            "name",
+            "bank description",
+            "details",
+        ),
     )
     dr_col = _find_col(
         headers,
@@ -193,11 +220,18 @@ def _resolve_columns(
             "credit": cr_col,
         }
 
+    prefer_net = detected_format in ("stripe", "paypal", "stripe_paypal") or ("net" in h_low and "fee" in h_low)
+    amt_candidates = (
+        ("net", "net amount", "amount", "transaction amount", "value")
+        if prefer_net
+        else ("amount", "transaction amount", "net amount", "net", "value")
+    )
+
     amt_col = None
     if not has_split:
         amt_col = _find_col(
             headers,
-            ("amount", "net amount", "value"),
+            amt_candidates,
             exclude_substrings=(
                 "debit",
                 "credit",
@@ -210,10 +244,10 @@ def _resolve_columns(
             ),
         )
     else:
-        # Check if there is an explicit single 'amount' column alongside unrelated columns
+        # Check if there is an explicit single 'amount'/'net' column alongside unrelated columns
         amt_col = _find_col(
             headers,
-            ("amount", "net amount"),
+            amt_candidates[:4],
             exclude_substrings=("debit", "credit", "withdrawal", "deposit", "outflow", "inflow"),
         )
         if amt_col:
@@ -246,13 +280,33 @@ def _parse_csv_rows(
     sign_convention: str,
     explicit_map: Optional[Dict[str, str]],
     saved_map_json: str,
-) -> Tuple[List[Dict[str, Any]], Dict[str, str]]:
-    reader = csv.DictReader(io.StringIO(csv_text))
+    *,
+    csv_preset: str = "auto",
+) -> Tuple[List[Dict[str, Any]], Dict[str, str], Dict[str, Any]]:
+    prep = preprocess_bank_csv(
+        csv_text,
+        preset=csv_preset,
+        account_sign_convention=sign_convention,
+        has_custom_map=bool(explicit_map),
+    )
+    eff_csv_text = prep["csv_text"]
+    detected_format = prep["detected_format"]
+    eff_sign = prep["effective_sign_convention"]
+    row_offset = int(prep.get("header_row_offset", 0))
+
+    reader = csv.DictReader(io.StringIO(eff_csv_text))
     headers = [h for h in (reader.fieldnames or []) if h is not None]
     if not headers:
         raise ValueError("CSV has no header row.")
+    headers_lower_map = {h.strip().lower(): h for h in headers if h is not None}
 
-    col_spec = _resolve_columns(headers, sign_convention, explicit_map, saved_map_json)
+    col_spec = _resolve_columns(
+        headers,
+        eff_sign,
+        explicit_map,
+        saved_map_json,
+        detected_format=detected_format,
+    )
     date_col = col_spec["date"]
     desc_col = col_spec["description"]
     amt_col = col_spec["amount"]
@@ -263,18 +317,29 @@ def _parse_csv_rows(
     use_split = bool(dr_col and cr_col and not amt_col)
     parsed: List[Dict[str, Any]] = []
     errors: List[str] = []
+    skipped_non_posted = 0
 
-    for row_num, row in enumerate(reader, start=2):
-        # Skip completely empty lines
+    for rel_row_num, row in enumerate(reader, start=2):
+        row_num = rel_row_num + row_offset
+        # Skip completely empty lines (ignoring trailing extra-comma `None` column)
         if not any((v or "").strip() for k, v in row.items() if k is not None):
+            continue
+
+        raw_desc_in = (row.get(desc_col) or "").strip() if desc_col else ""
+        should_skip, raw_desc = enrich_and_filter_row(
+            row,
+            detected_format=detected_format,
+            raw_desc=raw_desc_in,
+            headers_lower_map=headers_lower_map,
+        )
+        if should_skip:
+            skipped_non_posted += 1
             continue
 
         raw_date = (row.get(date_col) or "").strip()
         dt = _parse_any_date(raw_date)
         if dt is None:
             errors.append(f"Row {row_num}: invalid date {raw_date!r}")
-
-        raw_desc = (row.get(desc_col) or "").strip() if desc_col else ""
 
         signed_cents: Optional[int] = None
         if use_split:
@@ -310,7 +375,10 @@ def _parse_csv_rows(
                 errors.append(f"Row {row_num}: invalid amount {raw_amt!r}")
             else:
                 raw_cents = _dec_to_cents(amt_val)
-                if sign_convention == "positive_outflow":
+                type_signed = resolve_type_indicator_sign(raw_cents, row, headers_lower_map)
+                if type_signed is not None:
+                    signed_cents = type_signed
+                elif eff_sign == "positive_outflow":
                     signed_cents = -raw_cents
                 else:
                     signed_cents = raw_cents
@@ -344,7 +412,13 @@ def _parse_csv_rows(
         assert amt_col is not None
         clean_map["amount"] = amt_col
 
-    return parsed, clean_map
+    format_meta = {
+        "detected_format": detected_format,
+        "effective_sign_convention": eff_sign,
+        "preamble_lines_stripped": int(prep.get("preamble_lines_stripped", 0)),
+        "skipped_non_posted_rows": skipped_non_posted,
+    }
+    return parsed, clean_map, format_meta
 
 
 def _rule_matches(rule: Dict[str, Any], norm_payee: str, raw_description: str) -> bool:
@@ -914,6 +988,7 @@ def import_bank_csv(
     period_start: Optional[str] = None,
     period_end: Optional[str] = None,
     column_map: Optional[Dict[str, str]] = None,
+    csv_preset: str = "auto",
     save_column_map: bool = True,
     run_transfer_pairing: bool = True,
     data_dir: Optional[Path] = None,
@@ -968,11 +1043,12 @@ def import_bank_csv(
     sign_conv = bank_acct["sign_convention"]
 
     # Strict parse & validation BEFORE storing source file or mutating DB
-    parsed_rows, effective_col_map = _parse_csv_rows(
+    parsed_rows, effective_col_map, format_meta = _parse_csv_rows(
         csv_text,
         sign_conv,
         column_map,
         bank_acct["column_map_json"] or "",
+        csv_preset=csv_preset,
     )
 
     # Compute duplicate_ordinal within this CSV, fingerprints, and normalized payees
@@ -1057,7 +1133,7 @@ def import_bank_csv(
         in_tx = True
         ensure_smb_schema(con)
 
-        if save_column_map:
+        if save_column_map and format_meta.get("detected_format") != "wells_fargo":
             con.execute(
                 "UPDATE bank_accounts SET column_map_json = ? WHERE id = ?",
                 (json.dumps(effective_col_map, sort_keys=True), acct_id),
@@ -1177,6 +1253,10 @@ def import_bank_csv(
         "account_code": bank_acct["account_code"],
         "bank_kind": kind,
         "sign_convention": sign_conv,
+        "effective_sign_convention": format_meta["effective_sign_convention"],
+        "detected_format": format_meta["detected_format"],
+        "preamble_lines_stripped": format_meta["preamble_lines_stripped"],
+        "skipped_non_posted_rows": format_meta["skipped_non_posted_rows"],
         "source_document": doc,
         "period_start": eff_period_start,
         "period_end": eff_period_end,
