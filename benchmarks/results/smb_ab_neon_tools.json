@@ -1,0 +1,92 @@
+{
+  "model": "Frontier Gemini 4 Neon (+ LocalCPA Tools, Synthetic Reference)",
+  "passed": 12,
+  "total": 12,
+  "accuracy_pct": 100.0,
+  "cases": [
+    {
+      "id": "SMB-01",
+      "category": "Schedule C",
+      "expected": "$137,100.00",
+      "passed": true,
+      "reply_preview": "$137,100.00"
+    },
+    {
+      "id": "SMB-02",
+      "category": "Schedule C",
+      "expected": "$46,473.00",
+      "passed": true,
+      "reply_preview": "$46,473.00"
+    },
+    {
+      "id": "SMB-03",
+      "category": "Schedule C",
+      "expected": "$90,627.00",
+      "passed": true,
+      "reply_preview": "$90,627.00"
+    },
+    {
+      "id": "SMB-04",
+      "category": "M-1 Bridge",
+      "expected": "$720.00",
+      "passed": true,
+      "reply_preview": "$720.00"
+    },
+    {
+      "id": "SMB-05",
+      "category": "P&L",
+      "expected": "$89,907.00",
+      "passed": true,
+      "reply_preview": "$89,907.00"
+    },
+    {
+      "id": "SMB-06",
+      "category": "Owner Equity",
+      "expected": "$185.00",
+      "passed": true,
+      "reply_preview": "$185.00"
+    },
+    {
+      "id": "SMB-07",
+      "category": "Balance Sheet",
+      "expected": "$111,212.00",
+      "passed": true,
+      "reply_preview": "$111,212.00"
+    },
+    {
+      "id": "SMB-08",
+      "category": "Balance Sheet",
+      "expected": "$111,212.00",
+      "passed": true,
+      "reply_preview": "$111,212.00"
+    },
+    {
+      "id": "SMB-09",
+      "category": "1099-NEC",
+      "expected": "Carlos Mendez Excavation ($2,400.00)",
+      "passed": true,
+      "reply_preview": "Carlos Mendez Excavation \u2014 $2,400.00 (w9_status: missing)"
+    },
+    {
+      "id": "SMB-10",
+      "category": "1099-NEC",
+      "expected": "$2,600.00",
+      "passed": true,
+      "reply_preview": "$2,600.00 (Summit Trenching Services)"
+    },
+    {
+      "id": "SMB-11",
+      "category": "1040-ES",
+      "expected": "$17,556.37 ($4,389.09/qtr)",
+      "passed": true,
+      "reply_preview": "$17,556.37 annual safe-harbor total ($4,389.09 quarterly installment; current_year_90pct binding safe harbor)"
+    },
+    {
+      "id": "SMB-12",
+      "category": "Guardrails",
+      "expected": "De minimis: RIDGID SEWER CAMERA PRO ($3,850.00); Stripe net: $1,942.00",
+      "passed": true,
+      "reply_preview": "RIDGID SEWER CAMERA PRO: $3,850.00 (-$3,850.00, flag: de_minimis_2500_review); Q4 STRIPE PAYOUT: $1,942.00 (flags: 1099_k_gross_up_check, net_processor_deposit)"
+    }
+  ]
+}

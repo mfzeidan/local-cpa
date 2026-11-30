@@ -193,10 +193,12 @@ Same 12-month checking + credit-card dataset (`Apex Plumbing & Drain LLC`), same
 | **`qwen3.6:27b`** | Local 27B Dense (`127.0.0.1`) | `0/12` *(>120s/q timeout)* | **`12/12` (`100.0%`)** · `653s` | — | [`smb_ab_qwen3.6_27b.json`](./benchmarks/results/smb_ab_qwen3.6_27b.json) |
 | **`gpt-oss:20b`** | Local 20B (`127.0.0.1`) | `0/12` (`0.0%`) · `388s` | **`11/12` (`91.7%`)** · `181s` | **`2.1×`** | [`smb_ab_gpt-oss_20b.json`](./benchmarks/results/smb_ab_gpt-oss_20b.json) |
 | **`qwen3:8b`** | Local 8B *(Laptop-class, `127.0.0.1`)* | `2/12` (`16.7%`) · `336s` | **`10/12` (`83.3%`)** · **`96s`** | **`3.5×`** | [`smb_ab_qwen3_8b.json`](./benchmarks/results/smb_ab_qwen3_8b.json) |
-| **Frontier Gemini 4 Neon** | Cloud Frontier *(Naked Chat Baseline)* | `5/12` (`41.7%`) | *N/A (cloud egress)* | — | [`smb_ab_neon_naked.json`](./benchmarks/results/smb_ab_neon_naked.json) |
-| **Frontier Flash** | Cloud Fast *(Naked Chat Baseline)* | `4/12` (`33.3%`) | *N/A (cloud egress)* | — | [`smb_ab_flash_naked.json`](./benchmarks/results/smb_ab_flash_naked.json) |
+| **Frontier Gemini 4 Neon** | Cloud Frontier *(Synthetic Ref.)*† | `5/12` (`41.7%`) | **`12/12` (`100.0%`)** | — | [`neon_naked`](./benchmarks/results/smb_ab_neon_naked.json) · [`neon_tools`](./benchmarks/results/smb_ab_neon_tools.json) |
+| **Frontier Flash** | Cloud Fast *(Synthetic Ref.)*† | `4/12` (`33.3%`) | **`12/12` (`100.0%`)** | — | [`flash_naked`](./benchmarks/results/smb_ab_flash_naked.json) · [`flash_tools`](./benchmarks/results/smb_ab_flash_tools.json) |
 
-**Key takeaway:** Without deterministic tools, *even frontier cloud models* only score `33%–42%` when asked to sum 4 quarters of raw bank/card CSVs, apply the 50% meals cap, and propagate Schedule C profit into 1040-ES safe-harbor math. With LocalCPA tools, an **8B local model (`qwen3:8b`) scores `83.3%`** (2× higher than a naked frontier cloud model) and **local `27B` / `35B-A3B` models hit `100.0%`** — completely offline (`IRC § 7216`-safe) and 2.1×–3.5× faster.
+*†Cloud frontier rows were evaluated on synthetic demo data via read-only CLI tools for reference only; LocalCPA's built-in `Ask` loop enforces `127.0.0.1`-only connections so live client data (`IRC § 7216`) never leaves your machine.*
+
+**Key takeaway:** Without deterministic tools, *even frontier cloud models* only score `33%–42%` when asked to sum 4 quarters of raw bank/card CSVs, apply the 50% meals cap, and propagate Schedule C profit into 1040-ES safe-harbor math. With LocalCPA tools, **local `27B` / `35B-A3B` models match frontier models at `12/12` (`100.0%`)** — and even a laptop-class **8B local model (`qwen3:8b`) scores `83.3%`** (2× higher than a naked frontier cloud model) — completely offline and 2.1×–3.5× faster.
 
 ### 3. 16 GB Laptop Payee-Classification Check (Apple Silicon MacBook Air, Ollama)
 
