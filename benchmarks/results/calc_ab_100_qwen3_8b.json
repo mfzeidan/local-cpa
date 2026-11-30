@@ -1,0 +1,1909 @@
+{
+  "benchmark": "local-cpa-calc-ab-100-v1",
+  "model": "qwen3:8b",
+  "base_url": "http://127.0.0.1:11434/v1",
+  "mode": "both",
+  "case_count": 100,
+  "results": {
+    "naked": {
+      "passed": 5,
+      "total": 100,
+      "accuracy_pct": 5.0,
+      "total_latency_s": 2131.5,
+      "by_domain": {
+        "ASC 842 Lease": {
+          "passed": 0,
+          "total": 10
+        },
+        "ASC 835 Bond": {
+          "passed": 0,
+          "total": 10
+        },
+        "IRS MACRS": {
+          "passed": 3,
+          "total": 10
+        },
+        "Form 1040 Tax": {
+          "passed": 0,
+          "total": 10
+        },
+        "Schedule SE": {
+          "passed": 0,
+          "total": 10
+        },
+        "Cap Gains & NIIT": {
+          "passed": 0,
+          "total": 10
+        },
+        "IRC \u00a7 199A QBI": {
+          "passed": 1,
+          "total": 10
+        },
+        "GASB 34 Bridge": {
+          "passed": 0,
+          "total": 10
+        },
+        "OMB Single Audit": {
+          "passed": 0,
+          "total": 10
+        },
+        "ASC 230 Cash Flow": {
+          "passed": 1,
+          "total": 10
+        }
+      },
+      "cases": [
+        {
+          "id": "LEASE-01",
+          "domain": "ASC 842 Lease",
+          "expected": "$87,031.52",
+          "passed": false,
+          "latency_ms": 24380,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "LEASE-02",
+          "domain": "ASC 842 Lease",
+          "expected": "$61,974.55",
+          "passed": false,
+          "latency_ms": 22877,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "LEASE-03",
+          "domain": "ASC 842 Lease",
+          "expected": "$475,604.30",
+          "passed": false,
+          "latency_ms": 21101,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "LEASE-04",
+          "domain": "ASC 842 Lease",
+          "expected": "$483,487.90",
+          "passed": false,
+          "latency_ms": 23596,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "LEASE-05",
+          "domain": "ASC 842 Lease",
+          "expected": "$329,248.26",
+          "passed": false,
+          "latency_ms": 23745,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "LEASE-06",
+          "domain": "ASC 842 Lease",
+          "expected": "$49,183.42",
+          "passed": false,
+          "latency_ms": 23442,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "LEASE-07",
+          "domain": "ASC 842 Lease",
+          "expected": "$108,425.70",
+          "passed": false,
+          "latency_ms": 23929,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "LEASE-08",
+          "domain": "ASC 842 Lease",
+          "expected": "$465,734.54",
+          "passed": false,
+          "latency_ms": 22539,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "LEASE-09",
+          "domain": "ASC 842 Lease",
+          "expected": "$175,845.02",
+          "passed": false,
+          "latency_ms": 17940,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "LEASE-10",
+          "domain": "ASC 842 Lease",
+          "expected": "$228,562.37",
+          "passed": false,
+          "latency_ms": 23771,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "BOND-01",
+          "domain": "ASC 835 Bond",
+          "expected": "$1,789,440.12",
+          "passed": false,
+          "latency_ms": 23148,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "BOND-02",
+          "domain": "ASC 835 Bond",
+          "expected": "$2,055,529.79",
+          "passed": false,
+          "latency_ms": 23517,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "BOND-03",
+          "domain": "ASC 835 Bond",
+          "expected": "$841,553.16",
+          "passed": false,
+          "latency_ms": 23894,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "BOND-04",
+          "domain": "ASC 835 Bond",
+          "expected": "$94,447.02",
+          "passed": false,
+          "latency_ms": 23750,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "BOND-05",
+          "domain": "ASC 835 Bond",
+          "expected": "$756,816.43",
+          "passed": false,
+          "latency_ms": 23885,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "BOND-06",
+          "domain": "ASC 835 Bond",
+          "expected": "$2,178,439.09",
+          "passed": false,
+          "latency_ms": 23511,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "BOND-07",
+          "domain": "ASC 835 Bond",
+          "expected": "$1,946,301.90",
+          "passed": false,
+          "latency_ms": 23513,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "BOND-08",
+          "domain": "ASC 835 Bond",
+          "expected": "$1,722,075.92",
+          "passed": false,
+          "latency_ms": 23916,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "BOND-09",
+          "domain": "ASC 835 Bond",
+          "expected": "$959,445.52",
+          "passed": false,
+          "latency_ms": 23632,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "BOND-10",
+          "domain": "ASC 835 Bond",
+          "expected": "$1,978,260.49",
+          "passed": false,
+          "latency_ms": 23511,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "MACRS-01",
+          "domain": "IRS MACRS",
+          "expected": "$24,192.00",
+          "passed": true,
+          "latency_ms": 20059,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "MACRS-02",
+          "domain": "IRS MACRS",
+          "expected": "$31,682.50",
+          "passed": false,
+          "latency_ms": 20646,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "MACRS-03",
+          "domain": "IRS MACRS",
+          "expected": "$7,142.40",
+          "passed": true,
+          "latency_ms": 19683,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "MACRS-04",
+          "domain": "IRS MACRS",
+          "expected": "$18,585.00",
+          "passed": false,
+          "latency_ms": 18844,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "MACRS-05",
+          "domain": "IRS MACRS",
+          "expected": "$12,666.40",
+          "passed": false,
+          "latency_ms": 20136,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "MACRS-06",
+          "domain": "IRS MACRS",
+          "expected": "$7,376.85",
+          "passed": false,
+          "latency_ms": 22686,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "MACRS-07",
+          "domain": "IRS MACRS",
+          "expected": "$22,080.00",
+          "passed": true,
+          "latency_ms": 17145,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "MACRS-08",
+          "domain": "IRS MACRS",
+          "expected": "$81,250.00",
+          "passed": false,
+          "latency_ms": 23229,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "MACRS-09",
+          "domain": "IRS MACRS",
+          "expected": "$5,536.60",
+          "passed": false,
+          "latency_ms": 20165,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "MACRS-10",
+          "domain": "IRS MACRS",
+          "expected": "$23,799.20",
+          "passed": false,
+          "latency_ms": 21060,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "T1040-01",
+          "domain": "Form 1040 Tax",
+          "expected": "$67,294.00",
+          "passed": false,
+          "latency_ms": 23482,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "T1040-02",
+          "domain": "Form 1040 Tax",
+          "expected": "$32,324.00",
+          "passed": false,
+          "latency_ms": 23681,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "T1040-03",
+          "domain": "Form 1040 Tax",
+          "expected": "$137,559.00",
+          "passed": false,
+          "latency_ms": 23440,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "T1040-04",
+          "domain": "Form 1040 Tax",
+          "expected": "$108,112.00",
+          "passed": false,
+          "latency_ms": 23143,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "T1040-05",
+          "domain": "Form 1040 Tax",
+          "expected": "$49,294.00",
+          "passed": false,
+          "latency_ms": 23660,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "T1040-06",
+          "domain": "Form 1040 Tax",
+          "expected": "$10,171.00",
+          "passed": false,
+          "latency_ms": 23449,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "T1040-07",
+          "domain": "Form 1040 Tax",
+          "expected": "$22,388.00",
+          "passed": false,
+          "latency_ms": 23386,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "T1040-08",
+          "domain": "Form 1040 Tax",
+          "expected": "$108,112.00",
+          "passed": false,
+          "latency_ms": 23836,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "T1040-09",
+          "domain": "Form 1040 Tax",
+          "expected": "$39,647.00",
+          "passed": false,
+          "latency_ms": 23722,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "T1040-10",
+          "domain": "Form 1040 Tax",
+          "expected": "$85,961.00",
+          "passed": false,
+          "latency_ms": 23644,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "SE-01",
+          "domain": "Schedule SE",
+          "expected": "$22,014.42",
+          "passed": false,
+          "latency_ms": 23192,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "SE-02",
+          "domain": "Schedule SE",
+          "expected": "$23,313.76",
+          "passed": false,
+          "latency_ms": 11555,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "SE-03",
+          "domain": "Schedule SE",
+          "expected": "$15,095.35",
+          "passed": false,
+          "latency_ms": 23750,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "SE-04",
+          "domain": "Schedule SE",
+          "expected": "$9,184.21",
+          "passed": false,
+          "latency_ms": 22298,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "SE-05",
+          "domain": "Schedule SE",
+          "expected": "$20,675.35",
+          "passed": false,
+          "latency_ms": 23673,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "SE-06",
+          "domain": "Schedule SE",
+          "expected": "$9,184.21",
+          "passed": false,
+          "latency_ms": 14994,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "SE-07",
+          "domain": "Schedule SE",
+          "expected": "$18,309.13",
+          "passed": false,
+          "latency_ms": 23324,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "SE-08",
+          "domain": "Schedule SE",
+          "expected": "$13,423.07",
+          "passed": false,
+          "latency_ms": 22320,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "SE-09",
+          "domain": "Schedule SE",
+          "expected": "$9,184.21",
+          "passed": false,
+          "latency_ms": 14898,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "SE-10",
+          "domain": "Schedule SE",
+          "expected": "$9,184.21",
+          "passed": false,
+          "latency_ms": 22515,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "CG-01",
+          "domain": "Cap Gains & NIIT",
+          "expected": "$11,280.00",
+          "passed": false,
+          "latency_ms": 23200,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "CG-02",
+          "domain": "Cap Gains & NIIT",
+          "expected": "$35,372.50",
+          "passed": false,
+          "latency_ms": 23678,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "CG-03",
+          "domain": "Cap Gains & NIIT",
+          "expected": "$17,860.00",
+          "passed": false,
+          "latency_ms": 23438,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "CG-04",
+          "domain": "Cap Gains & NIIT",
+          "expected": "$3,165.00",
+          "passed": false,
+          "latency_ms": 23244,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "CG-05",
+          "domain": "Cap Gains & NIIT",
+          "expected": "$41,360.00",
+          "passed": false,
+          "latency_ms": 23620,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "CG-06",
+          "domain": "Cap Gains & NIIT",
+          "expected": "$33,575.00",
+          "passed": false,
+          "latency_ms": 23607,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "CG-07",
+          "domain": "Cap Gains & NIIT",
+          "expected": "$41,360.00",
+          "passed": false,
+          "latency_ms": 23811,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "CG-08",
+          "domain": "Cap Gains & NIIT",
+          "expected": "$41,360.00",
+          "passed": false,
+          "latency_ms": 23504,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "CG-09",
+          "domain": "Cap Gains & NIIT",
+          "expected": "$13,245.00",
+          "passed": false,
+          "latency_ms": 23626,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "CG-10",
+          "domain": "Cap Gains & NIIT",
+          "expected": "$37,560.00",
+          "passed": false,
+          "latency_ms": 23966,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "QBI-01",
+          "domain": "IRC \u00a7 199A QBI",
+          "expected": "$80,384.00",
+          "passed": false,
+          "latency_ms": 23721,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "QBI-02",
+          "domain": "IRC \u00a7 199A QBI",
+          "expected": "$20,000.00",
+          "passed": false,
+          "latency_ms": 23816,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "QBI-03",
+          "domain": "IRC \u00a7 199A QBI",
+          "expected": "$24,000.00",
+          "passed": true,
+          "latency_ms": 23760,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "QBI-04",
+          "domain": "IRC \u00a7 199A QBI",
+          "expected": "$60,000.00",
+          "passed": false,
+          "latency_ms": 23502,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "QBI-05",
+          "domain": "IRC \u00a7 199A QBI",
+          "expected": "$62,000.00",
+          "passed": false,
+          "latency_ms": 23598,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "QBI-06",
+          "domain": "IRC \u00a7 199A QBI",
+          "expected": "$7,676.92",
+          "passed": false,
+          "latency_ms": 23211,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "QBI-07",
+          "domain": "IRC \u00a7 199A QBI",
+          "expected": "$60,000.00",
+          "passed": false,
+          "latency_ms": 23348,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "QBI-08",
+          "domain": "IRC \u00a7 199A QBI",
+          "expected": "$24,000.00",
+          "passed": false,
+          "latency_ms": 23492,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "QBI-09",
+          "domain": "IRC \u00a7 199A QBI",
+          "expected": "$23,824.26",
+          "passed": false,
+          "latency_ms": 23227,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "QBI-10",
+          "domain": "IRC \u00a7 199A QBI",
+          "expected": "$20,000.00",
+          "passed": false,
+          "latency_ms": 23507,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "GASB34-01",
+          "domain": "GASB 34 Bridge",
+          "expected": "$3,240,000.00",
+          "passed": false,
+          "latency_ms": 23490,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "GASB34-02",
+          "domain": "GASB 34 Bridge",
+          "expected": "$5,335,000.00",
+          "passed": false,
+          "latency_ms": 23186,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "GASB34-03",
+          "domain": "GASB 34 Bridge",
+          "expected": "$1,710,000.00",
+          "passed": false,
+          "latency_ms": 24083,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "GASB34-04",
+          "domain": "GASB 34 Bridge",
+          "expected": "$2,790,000.00",
+          "passed": false,
+          "latency_ms": 23582,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "GASB34-05",
+          "domain": "GASB 34 Bridge",
+          "expected": "$2,250,000.00",
+          "passed": false,
+          "latency_ms": 24097,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "GASB34-06",
+          "domain": "GASB 34 Bridge",
+          "expected": "-$3,000,000.00",
+          "passed": false,
+          "latency_ms": 23717,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "GASB34-07",
+          "domain": "GASB 34 Bridge",
+          "expected": "-$1,070,000.00",
+          "passed": false,
+          "latency_ms": 23671,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "GASB34-08",
+          "domain": "GASB 34 Bridge",
+          "expected": "$3,000,000.00",
+          "passed": false,
+          "latency_ms": 23796,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "GASB34-09",
+          "domain": "GASB 34 Bridge",
+          "expected": "-$2,540,000.00",
+          "passed": false,
+          "latency_ms": 23404,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "GASB34-10",
+          "domain": "GASB 34 Bridge",
+          "expected": "$2,635,000.00",
+          "passed": false,
+          "latency_ms": 23797,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "SA-01",
+          "domain": "OMB Single Audit",
+          "expected": "$13,500,000.00",
+          "passed": false,
+          "latency_ms": 8635,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "SA-02",
+          "domain": "OMB Single Audit",
+          "expected": "$1,000,000.00",
+          "passed": false,
+          "latency_ms": 9747,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "SA-03",
+          "domain": "OMB Single Audit",
+          "expected": "$1,860,000.00",
+          "passed": false,
+          "latency_ms": 7843,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "SA-04",
+          "domain": "OMB Single Audit",
+          "expected": "$3,000,000.00",
+          "passed": false,
+          "latency_ms": 8045,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "SA-05",
+          "domain": "OMB Single Audit",
+          "expected": "$1,000,000.00",
+          "passed": false,
+          "latency_ms": 7760,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "SA-06",
+          "domain": "OMB Single Audit",
+          "expected": "$1,860,000.00",
+          "passed": false,
+          "latency_ms": 7787,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "SA-07",
+          "domain": "OMB Single Audit",
+          "expected": "$1,860,000.00",
+          "passed": false,
+          "latency_ms": 7906,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "SA-08",
+          "domain": "OMB Single Audit",
+          "expected": "$1,000,000.00",
+          "passed": false,
+          "latency_ms": 10050,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "SA-09",
+          "domain": "OMB Single Audit",
+          "expected": "$1,000,000.00",
+          "passed": false,
+          "latency_ms": 7474,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "SA-10",
+          "domain": "OMB Single Audit",
+          "expected": "$3,000,000.00",
+          "passed": false,
+          "latency_ms": 10211,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "ASC230-01",
+          "domain": "ASC 230 Cash Flow",
+          "expected": "$763,000.00",
+          "passed": true,
+          "latency_ms": 20539,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "ASC230-02",
+          "domain": "ASC 230 Cash Flow",
+          "expected": "$494,000.00",
+          "passed": false,
+          "latency_ms": 23850,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "ASC230-03",
+          "domain": "ASC 230 Cash Flow",
+          "expected": "$635,000.00",
+          "passed": false,
+          "latency_ms": 23434,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "ASC230-04",
+          "domain": "ASC 230 Cash Flow",
+          "expected": "$387,000.00",
+          "passed": false,
+          "latency_ms": 23456,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "ASC230-05",
+          "domain": "ASC 230 Cash Flow",
+          "expected": "$707,000.00",
+          "passed": false,
+          "latency_ms": 23747,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "ASC230-06",
+          "domain": "ASC 230 Cash Flow",
+          "expected": "$792,000.00",
+          "passed": false,
+          "latency_ms": 23500,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "ASC230-07",
+          "domain": "ASC 230 Cash Flow",
+          "expected": "$181,000.00",
+          "passed": false,
+          "latency_ms": 24027,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "ASC230-08",
+          "domain": "ASC 230 Cash Flow",
+          "expected": "$722,000.00",
+          "passed": false,
+          "latency_ms": 23463,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "ASC230-09",
+          "domain": "ASC 230 Cash Flow",
+          "expected": "$304,000.00",
+          "passed": false,
+          "latency_ms": 23500,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "ASC230-10",
+          "domain": "ASC 230 Cash Flow",
+          "expected": "$221,000.00",
+          "passed": false,
+          "latency_ms": 23614,
+          "tools_used": [],
+          "error": ""
+        }
+      ]
+    },
+    "tools": {
+      "passed": 81,
+      "total": 100,
+      "accuracy_pct": 81.0,
+      "total_latency_s": 2240.0,
+      "by_domain": {
+        "ASC 842 Lease": {
+          "passed": 10,
+          "total": 10
+        },
+        "ASC 835 Bond": {
+          "passed": 10,
+          "total": 10
+        },
+        "IRS MACRS": {
+          "passed": 10,
+          "total": 10
+        },
+        "Form 1040 Tax": {
+          "passed": 0,
+          "total": 10
+        },
+        "Schedule SE": {
+          "passed": 6,
+          "total": 10
+        },
+        "Cap Gains & NIIT": {
+          "passed": 8,
+          "total": 10
+        },
+        "IRC \u00a7 199A QBI": {
+          "passed": 8,
+          "total": 10
+        },
+        "GASB 34 Bridge": {
+          "passed": 9,
+          "total": 10
+        },
+        "OMB Single Audit": {
+          "passed": 10,
+          "total": 10
+        },
+        "ASC 230 Cash Flow": {
+          "passed": 10,
+          "total": 10
+        }
+      },
+      "cases": [
+        {
+          "id": "LEASE-01",
+          "domain": "ASC 842 Lease",
+          "expected": "$87,031.52",
+          "passed": true,
+          "latency_ms": 19448,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "LEASE-02",
+          "domain": "ASC 842 Lease",
+          "expected": "$61,974.55",
+          "passed": true,
+          "latency_ms": 17671,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "LEASE-03",
+          "domain": "ASC 842 Lease",
+          "expected": "$475,604.30",
+          "passed": true,
+          "latency_ms": 17921,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "LEASE-04",
+          "domain": "ASC 842 Lease",
+          "expected": "$483,487.90",
+          "passed": true,
+          "latency_ms": 17644,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "LEASE-05",
+          "domain": "ASC 842 Lease",
+          "expected": "$329,248.26",
+          "passed": true,
+          "latency_ms": 15966,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "LEASE-06",
+          "domain": "ASC 842 Lease",
+          "expected": "$49,183.42",
+          "passed": true,
+          "latency_ms": 17595,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "LEASE-07",
+          "domain": "ASC 842 Lease",
+          "expected": "$108,425.70",
+          "passed": true,
+          "latency_ms": 16539,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "LEASE-08",
+          "domain": "ASC 842 Lease",
+          "expected": "$465,734.54",
+          "passed": true,
+          "latency_ms": 18325,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "LEASE-09",
+          "domain": "ASC 842 Lease",
+          "expected": "$175,845.02",
+          "passed": true,
+          "latency_ms": 18480,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "LEASE-10",
+          "domain": "ASC 842 Lease",
+          "expected": "$228,562.37",
+          "passed": true,
+          "latency_ms": 18815,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "BOND-01",
+          "domain": "ASC 835 Bond",
+          "expected": "$1,789,440.12",
+          "passed": true,
+          "latency_ms": 31828,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "BOND-02",
+          "domain": "ASC 835 Bond",
+          "expected": "$2,055,529.79",
+          "passed": true,
+          "latency_ms": 22606,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "BOND-03",
+          "domain": "ASC 835 Bond",
+          "expected": "$841,553.16",
+          "passed": true,
+          "latency_ms": 24556,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "BOND-04",
+          "domain": "ASC 835 Bond",
+          "expected": "$94,447.02",
+          "passed": true,
+          "latency_ms": 22058,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "BOND-05",
+          "domain": "ASC 835 Bond",
+          "expected": "$756,816.43",
+          "passed": true,
+          "latency_ms": 24069,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "BOND-06",
+          "domain": "ASC 835 Bond",
+          "expected": "$2,178,439.09",
+          "passed": true,
+          "latency_ms": 24394,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "BOND-07",
+          "domain": "ASC 835 Bond",
+          "expected": "$1,946,301.90",
+          "passed": true,
+          "latency_ms": 22261,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "BOND-08",
+          "domain": "ASC 835 Bond",
+          "expected": "$1,722,075.92",
+          "passed": true,
+          "latency_ms": 24288,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "BOND-09",
+          "domain": "ASC 835 Bond",
+          "expected": "$959,445.52",
+          "passed": true,
+          "latency_ms": 22982,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "BOND-10",
+          "domain": "ASC 835 Bond",
+          "expected": "$1,978,260.49",
+          "passed": true,
+          "latency_ms": 23567,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "MACRS-01",
+          "domain": "IRS MACRS",
+          "expected": "$24,192.00",
+          "passed": true,
+          "latency_ms": 9735,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "MACRS-02",
+          "domain": "IRS MACRS",
+          "expected": "$31,682.50",
+          "passed": true,
+          "latency_ms": 11030,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "MACRS-03",
+          "domain": "IRS MACRS",
+          "expected": "$7,142.40",
+          "passed": true,
+          "latency_ms": 9044,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "MACRS-04",
+          "domain": "IRS MACRS",
+          "expected": "$18,585.00",
+          "passed": true,
+          "latency_ms": 11082,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "MACRS-05",
+          "domain": "IRS MACRS",
+          "expected": "$12,666.40",
+          "passed": true,
+          "latency_ms": 9053,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "MACRS-06",
+          "domain": "IRS MACRS",
+          "expected": "$7,376.85",
+          "passed": true,
+          "latency_ms": 10755,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "MACRS-07",
+          "domain": "IRS MACRS",
+          "expected": "$22,080.00",
+          "passed": true,
+          "latency_ms": 8262,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "MACRS-08",
+          "domain": "IRS MACRS",
+          "expected": "$81,250.00",
+          "passed": true,
+          "latency_ms": 10250,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "MACRS-09",
+          "domain": "IRS MACRS",
+          "expected": "$5,536.60",
+          "passed": true,
+          "latency_ms": 9735,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "MACRS-10",
+          "domain": "IRS MACRS",
+          "expected": "$23,799.20",
+          "passed": true,
+          "latency_ms": 11034,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "T1040-01",
+          "domain": "Form 1040 Tax",
+          "expected": "$67,294.00",
+          "passed": false,
+          "latency_ms": 30364,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "T1040-02",
+          "domain": "Form 1040 Tax",
+          "expected": "$32,324.00",
+          "passed": false,
+          "latency_ms": 27906,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "T1040-03",
+          "domain": "Form 1040 Tax",
+          "expected": "$137,559.00",
+          "passed": false,
+          "latency_ms": 34106,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "T1040-04",
+          "domain": "Form 1040 Tax",
+          "expected": "$108,112.00",
+          "passed": false,
+          "latency_ms": 33059,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "T1040-05",
+          "domain": "Form 1040 Tax",
+          "expected": "$49,294.00",
+          "passed": false,
+          "latency_ms": 29325,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "T1040-06",
+          "domain": "Form 1040 Tax",
+          "expected": "$10,171.00",
+          "passed": false,
+          "latency_ms": 21739,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "T1040-07",
+          "domain": "Form 1040 Tax",
+          "expected": "$22,388.00",
+          "passed": false,
+          "latency_ms": 27790,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "T1040-08",
+          "domain": "Form 1040 Tax",
+          "expected": "$108,112.00",
+          "passed": false,
+          "latency_ms": 32898,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "T1040-09",
+          "domain": "Form 1040 Tax",
+          "expected": "$39,647.00",
+          "passed": false,
+          "latency_ms": 29536,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "T1040-10",
+          "domain": "Form 1040 Tax",
+          "expected": "$85,961.00",
+          "passed": false,
+          "latency_ms": 31526,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "SE-01",
+          "domain": "Schedule SE",
+          "expected": "$22,014.42",
+          "passed": false,
+          "latency_ms": 19710,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "SE-02",
+          "domain": "Schedule SE",
+          "expected": "$23,313.76",
+          "passed": true,
+          "latency_ms": 20779,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "SE-03",
+          "domain": "Schedule SE",
+          "expected": "$15,095.35",
+          "passed": false,
+          "latency_ms": 22091,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "SE-04",
+          "domain": "Schedule SE",
+          "expected": "$9,184.21",
+          "passed": true,
+          "latency_ms": 19951,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "SE-05",
+          "domain": "Schedule SE",
+          "expected": "$20,675.35",
+          "passed": false,
+          "latency_ms": 19594,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "SE-06",
+          "domain": "Schedule SE",
+          "expected": "$9,184.21",
+          "passed": true,
+          "latency_ms": 22083,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "SE-07",
+          "domain": "Schedule SE",
+          "expected": "$18,309.13",
+          "passed": false,
+          "latency_ms": 18880,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "SE-08",
+          "domain": "Schedule SE",
+          "expected": "$13,423.07",
+          "passed": true,
+          "latency_ms": 19144,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "SE-09",
+          "domain": "Schedule SE",
+          "expected": "$9,184.21",
+          "passed": true,
+          "latency_ms": 19746,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "SE-10",
+          "domain": "Schedule SE",
+          "expected": "$9,184.21",
+          "passed": true,
+          "latency_ms": 23317,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "CG-01",
+          "domain": "Cap Gains & NIIT",
+          "expected": "$11,280.00",
+          "passed": true,
+          "latency_ms": 18571,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "CG-02",
+          "domain": "Cap Gains & NIIT",
+          "expected": "$35,372.50",
+          "passed": true,
+          "latency_ms": 33072,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "CG-03",
+          "domain": "Cap Gains & NIIT",
+          "expected": "$17,860.00",
+          "passed": true,
+          "latency_ms": 32343,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "CG-04",
+          "domain": "Cap Gains & NIIT",
+          "expected": "$3,165.00",
+          "passed": false,
+          "latency_ms": 36284,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "CG-05",
+          "domain": "Cap Gains & NIIT",
+          "expected": "$41,360.00",
+          "passed": true,
+          "latency_ms": 35155,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "CG-06",
+          "domain": "Cap Gains & NIIT",
+          "expected": "$33,575.00",
+          "passed": true,
+          "latency_ms": 31475,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "CG-07",
+          "domain": "Cap Gains & NIIT",
+          "expected": "$41,360.00",
+          "passed": true,
+          "latency_ms": 18303,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "CG-08",
+          "domain": "Cap Gains & NIIT",
+          "expected": "$41,360.00",
+          "passed": true,
+          "latency_ms": 18168,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "CG-09",
+          "domain": "Cap Gains & NIIT",
+          "expected": "$13,245.00",
+          "passed": false,
+          "latency_ms": 44063,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "CG-10",
+          "domain": "Cap Gains & NIIT",
+          "expected": "$37,560.00",
+          "passed": true,
+          "latency_ms": 22333,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "QBI-01",
+          "domain": "IRC \u00a7 199A QBI",
+          "expected": "$80,384.00",
+          "passed": false,
+          "latency_ms": 30352,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "QBI-02",
+          "domain": "IRC \u00a7 199A QBI",
+          "expected": "$20,000.00",
+          "passed": true,
+          "latency_ms": 30227,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "QBI-03",
+          "domain": "IRC \u00a7 199A QBI",
+          "expected": "$24,000.00",
+          "passed": true,
+          "latency_ms": 33152,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "QBI-04",
+          "domain": "IRC \u00a7 199A QBI",
+          "expected": "$60,000.00",
+          "passed": true,
+          "latency_ms": 29113,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "QBI-05",
+          "domain": "IRC \u00a7 199A QBI",
+          "expected": "$62,000.00",
+          "passed": true,
+          "latency_ms": 29994,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "QBI-06",
+          "domain": "IRC \u00a7 199A QBI",
+          "expected": "$7,676.92",
+          "passed": false,
+          "latency_ms": 29872,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "QBI-07",
+          "domain": "IRC \u00a7 199A QBI",
+          "expected": "$60,000.00",
+          "passed": true,
+          "latency_ms": 31618,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "QBI-08",
+          "domain": "IRC \u00a7 199A QBI",
+          "expected": "$24,000.00",
+          "passed": true,
+          "latency_ms": 27732,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "QBI-09",
+          "domain": "IRC \u00a7 199A QBI",
+          "expected": "$23,824.26",
+          "passed": true,
+          "latency_ms": 30058,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "QBI-10",
+          "domain": "IRC \u00a7 199A QBI",
+          "expected": "$20,000.00",
+          "passed": true,
+          "latency_ms": 30028,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "GASB34-01",
+          "domain": "GASB 34 Bridge",
+          "expected": "$3,240,000.00",
+          "passed": true,
+          "latency_ms": 23017,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "GASB34-02",
+          "domain": "GASB 34 Bridge",
+          "expected": "$5,335,000.00",
+          "passed": true,
+          "latency_ms": 21313,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "GASB34-03",
+          "domain": "GASB 34 Bridge",
+          "expected": "$1,710,000.00",
+          "passed": true,
+          "latency_ms": 22818,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "GASB34-04",
+          "domain": "GASB 34 Bridge",
+          "expected": "$2,790,000.00",
+          "passed": true,
+          "latency_ms": 22783,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "GASB34-05",
+          "domain": "GASB 34 Bridge",
+          "expected": "$2,250,000.00",
+          "passed": true,
+          "latency_ms": 23828,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "GASB34-06",
+          "domain": "GASB 34 Bridge",
+          "expected": "-$3,000,000.00",
+          "passed": true,
+          "latency_ms": 21298,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "GASB34-07",
+          "domain": "GASB 34 Bridge",
+          "expected": "-$1,070,000.00",
+          "passed": false,
+          "latency_ms": 17267,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "GASB34-08",
+          "domain": "GASB 34 Bridge",
+          "expected": "$3,000,000.00",
+          "passed": true,
+          "latency_ms": 21124,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "GASB34-09",
+          "domain": "GASB 34 Bridge",
+          "expected": "-$2,540,000.00",
+          "passed": true,
+          "latency_ms": 22709,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "GASB34-10",
+          "domain": "GASB 34 Bridge",
+          "expected": "$2,635,000.00",
+          "passed": true,
+          "latency_ms": 22858,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "SA-01",
+          "domain": "OMB Single Audit",
+          "expected": "$13,500,000.00",
+          "passed": true,
+          "latency_ms": 18306,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "SA-02",
+          "domain": "OMB Single Audit",
+          "expected": "$1,000,000.00",
+          "passed": true,
+          "latency_ms": 16634,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "SA-03",
+          "domain": "OMB Single Audit",
+          "expected": "$1,860,000.00",
+          "passed": true,
+          "latency_ms": 16956,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "SA-04",
+          "domain": "OMB Single Audit",
+          "expected": "$3,000,000.00",
+          "passed": true,
+          "latency_ms": 18213,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "SA-05",
+          "domain": "OMB Single Audit",
+          "expected": "$1,000,000.00",
+          "passed": true,
+          "latency_ms": 17371,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "SA-06",
+          "domain": "OMB Single Audit",
+          "expected": "$1,860,000.00",
+          "passed": true,
+          "latency_ms": 18738,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "SA-07",
+          "domain": "OMB Single Audit",
+          "expected": "$1,860,000.00",
+          "passed": true,
+          "latency_ms": 16523,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "SA-08",
+          "domain": "OMB Single Audit",
+          "expected": "$1,000,000.00",
+          "passed": true,
+          "latency_ms": 16635,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "SA-09",
+          "domain": "OMB Single Audit",
+          "expected": "$1,000,000.00",
+          "passed": true,
+          "latency_ms": 16090,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "SA-10",
+          "domain": "OMB Single Audit",
+          "expected": "$3,000,000.00",
+          "passed": true,
+          "latency_ms": 19459,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "ASC230-01",
+          "domain": "ASC 230 Cash Flow",
+          "expected": "$763,000.00",
+          "passed": true,
+          "latency_ms": 21207,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "ASC230-02",
+          "domain": "ASC 230 Cash Flow",
+          "expected": "$494,000.00",
+          "passed": true,
+          "latency_ms": 25445,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "ASC230-03",
+          "domain": "ASC 230 Cash Flow",
+          "expected": "$635,000.00",
+          "passed": true,
+          "latency_ms": 19220,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "ASC230-04",
+          "domain": "ASC 230 Cash Flow",
+          "expected": "$387,000.00",
+          "passed": true,
+          "latency_ms": 29216,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "ASC230-05",
+          "domain": "ASC 230 Cash Flow",
+          "expected": "$707,000.00",
+          "passed": true,
+          "latency_ms": 23711,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "ASC230-06",
+          "domain": "ASC 230 Cash Flow",
+          "expected": "$792,000.00",
+          "passed": true,
+          "latency_ms": 27996,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "ASC230-07",
+          "domain": "ASC 230 Cash Flow",
+          "expected": "$181,000.00",
+          "passed": true,
+          "latency_ms": 18595,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "ASC230-08",
+          "domain": "ASC 230 Cash Flow",
+          "expected": "$722,000.00",
+          "passed": true,
+          "latency_ms": 17992,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "ASC230-09",
+          "domain": "ASC 230 Cash Flow",
+          "expected": "$304,000.00",
+          "passed": true,
+          "latency_ms": 17555,
+          "tools_used": [],
+          "error": ""
+        },
+        {
+          "id": "ASC230-10",
+          "domain": "ASC 230 Cash Flow",
+          "expected": "$221,000.00",
+          "passed": true,
+          "latency_ms": 28640,
+          "tools_used": [],
+          "error": ""
+        }
+      ]
+    }
+  }
+}

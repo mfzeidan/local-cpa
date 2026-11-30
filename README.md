@@ -161,11 +161,31 @@ By default, `local-cpa mcp` / `local-cpa-mcp` blocks direct ledger write tools (
 
 ## Reproducible Local Benchmarks
 
-> **Reproduce It Yourself:** Run [`benchmarks/smb_ab_bench.py`](./benchmarks/smb_ab_bench.py) (`--mode both`), [`benchmarks/smb_writeup_bench.py`](./benchmarks/smb_writeup_bench.py), or [`benchmarks/red_team_30.py`](./benchmarks/red_team_30.py) against any local Ollama / `llama.cpp` server. Every number below has an archived JSON receipt in [`benchmarks/results/`](./benchmarks/results/).
+> **Reproduce It Yourself:** Run [`benchmarks/calc_ab_100.py`](./benchmarks/calc_ab_100.py) (`N = 100`), [`benchmarks/smb_ab_bench.py`](./benchmarks/smb_ab_bench.py) (`12` end-to-end SMB workpaper tasks), or [`benchmarks/smb_writeup_bench.py`](./benchmarks/smb_writeup_bench.py) against any local Ollama / `llama.cpp` server. Every number below has an archived JSON receipt in [`benchmarks/results/`](./benchmarks/results/).
 
-### 1. Naked LLM vs. LocalCPA Tools — 12-Month SMB Write-Up A/B (`N = 12` Exact-Cent Tasks)
+### 1. Technical Accounting, Tax & GASB Calculation Benchmark (`N = 100` Exact-Math Problems)
 
-Same 12-month checking + credit-card dataset (`Apex Plumbing & Drain LLC`), same 12 exact-cent CPA questions (Schedule C Line 1 / 28 / 31, `IRC § 274(n)` 50% meals M-1 bridge, Book Net Income, Owner Draws, Balance Sheet cash/assets, TY2026 `$2,000` 1099-NEC W-9 chase list excluding card rails, 1040-ES safe harbor, `$2,500` de minimis & `1099-K` Stripe gross-up flags). Local models evaluated on a single **RTX PRO 4500 Blackwell (32 GB VRAM)** via Ollama:
+Controlled A/B on stock **`qwen3:8b`** (Ollama, `think=false`, `temperature=0`, RTX PRO 4500 Blackwell) across 10 core CPA/Tax/GASB domains (`10` seeded problems each; exact `Decimal` ground truth; archived receipt: [`calc_ab_100_qwen3_8b.json`](./benchmarks/results/calc_ab_100_qwen3_8b.json)):
+
+| Domain (`N = 10` each) | Naked `qwen3:8b` *(Zero Tools)* | `qwen3:8b` + LocalCPA Tools | Delta |
+|---|---:|---:|---:|
+| **ASC 842 Lease Liability** (`calc_lease`) | `0/10` (`0%`) | **`10/10` (`100%`)** | `+100%` |
+| **ASC 835-30 Bond Pricing** (`calc_bond`) | `0/10` (`0%`) | **`10/10` (`100%`)** | `+100%` |
+| **IRS Pub. 946 MACRS** (`calc_macrs`) | `3/10` (`30%`) | **`10/10` (`100%`)** | `+70%` |
+| **OMB Single Audit `2 CFR § 200.518`** (`calc_single_audit`) | `0/10` (`0%`) | **`10/10` (`100%`)** | `+100%` |
+| **ASC 230 Operating Cash Flow** (`calc_asc230`) | `1/10` (`10%`) | **`10/10` (`100%`)** | `+90%` |
+| **GASB 34 Gov-Wide Bridge** (`calc_gasb34`) | `0/10` (`0%`) | **`9/10` (`90%`)** | `+90%` |
+| **IRC § 1(h) LTCG + 3.8% NIIT** (`calc_cap_gains`) | `0/10` (`0%`) | **`8/10` (`80%`)** | `+80%` |
+| **IRC § 199A QBI Deduction** (`calc_qbi_199a`) | `1/10` (`10%`) | **`8/10` (`80%`)** | `+70%` |
+| **IRS Schedule SE** (`calc_schedule_se`) | `0/10` (`0%`) | **`6/10` (`60%`)** | `+60%` |
+| **Form 1040 Ordinary Brackets** (`calc_tax1040`)\* | `0/10` (`0%`) | `0/10` (`0%`) | `+0%` |
+| **Total (`N = 100`)** | **`5/100` (`5.0%`)** | **`81/100` (`81.0%`)** | **`+76.0 pts` (`16.2×`)** |
+
+*\*Honest failure note: on `Form 1040`, `qwen3:8b` attempted mental bracket arithmetic (`tools_used: []`) instead of invoking `calc_tax1040`. Across the 9 domains where it invoked the calculators, it jumped from `5/90` (`5.6%`) to `81/90` (`90.0%`).*
+
+### 2. End-to-End SMB Write-Up Eval (`12` CPA Workpaper Tasks over a 12-Month Ledger)
+
+Same 12-month checking + credit-card dataset (`Apex Plumbing & Drain LLC`), same 12 exact-cent workpaper tasks (Schedule C Line 1 / 28 / 31, `IRC § 274(n)` 50% meals M-1 bridge, Book Net Income, Owner Draws, Balance Sheet cash/assets, TY2026 `$2,000` 1099-NEC W-9 chase list excluding card rails, 1040-ES safe harbor, `$2,500` de minimis & `1099-K` Stripe gross-up flags). Local models evaluated on **RTX PRO 4500 Blackwell (32 GB)** via Ollama:
 
 | Model | Class | Naked *(Raw CSVs in Prompt, Zero Tools)* | + LocalCPA Tools (`SMB_ASK_TOOLS`) | Speedup | Receipt |
 |---|---|---:|---:|---:|---|
@@ -178,7 +198,7 @@ Same 12-month checking + credit-card dataset (`Apex Plumbing & Drain LLC`), same
 
 **Key takeaway:** Without deterministic tools, *even frontier cloud models* only score `33%–42%` when asked to sum 4 quarters of raw bank/card CSVs, apply the 50% meals cap, and propagate Schedule C profit into 1040-ES safe-harbor math. With LocalCPA tools, an **8B local model (`qwen3:8b`) scores `83.3%`** (2× higher than a naked frontier cloud model) and **local `27B` / `35B-A3B` models hit `100.0%`** — completely offline (`IRC § 7216`-safe) and 2.1×–3.5× faster.
 
-### 2. 16 GB Laptop Payee-Classification Check (Apple Silicon MacBook Air, Ollama)
+### 3. 16 GB Laptop Payee-Classification Check (Apple Silicon MacBook Air, Ollama)
 
 On a standard **16 GB MacBook Air** (`benchmarks/smb_writeup_bench.py`, 257-row checking + card dataset where deterministic rules & the Merchant Pack cover routine merchants and the local LLM classifies the remaining 10 uncovered local payee groups; receipt: [`smb_writeup_apple_silicon_16gb.json`](./benchmarks/results/smb_writeup_apple_silicon_16gb.json)):
 
