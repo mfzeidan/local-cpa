@@ -31,6 +31,7 @@ from local_cpa.cli import main as cli_main
 from local_cpa.pdf_intake import (
     MAX_PDF_BYTES,
     PdfIntakeDependencyError,
+    PdfStatementIdentityMismatchError,
     import_bank_pdf,
     parse_bank_statement_pdf,
     validate_pdf_bytes,
@@ -367,10 +368,157 @@ class TestV04M1PdfIntake(unittest.TestCase):
                 self.assertEqual(body_ok["detected_bank"], "chase")
                 self.assertTrue(body_ok["reconciled_tie_out"])
                 self.assertEqual(body_ok["cross_batch_duplicates_skipped"], 2)
+
+            # 4. Wrong account last-4 / wrong entity -> HTTP 409 Conflict
+            wrong_entity_page = _FakePdfPage(
+                text=(
+                    "JPMorgan Chase Bank, N.A.\n"
+                    "Acme HVAC LLC\n"
+                    "Account Number: 0000009999\n"
+                    "Statement Period: 05/01/2026 - 05/31/2026\n"
+                    "Beginning Balance: $500.00\n"
+                    "Ending Balance: $450.00\n"
+                    "Electronic Withdrawals\n"
+                    "05/10 SUPPLY HOUSE 50.00\n"
+                )
+            )
+            with _mock_pdfplumber([wrong_entity_page]):
+                req_409 = urllib.request.Request(
+                    url, data=b"%PDF-1.7\n%wrong-entity", headers=headers, method="POST"
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_409:
+                    urllib.request.urlopen(req_409)
+                self.assertEqual(ctx_409.exception.code, 409)
+                body_409 = json.loads(ctx_409.exception.read().decode("utf-8"))
+                self.assertIn("identity_mismatch", body_409)
+                kinds = {m["kind"] for m in body_409["identity_mismatch"]["mismatches"]}
+                self.assertEqual(kinds, {"account_last4_mismatch", "entity_name_mismatch"})
+
+                # Override via query param -> 200 with identity_check == 'overridden'
+                req_override = urllib.request.Request(
+                    url + "&allow_identity_mismatch=1",
+                    data=b"%PDF-1.7\n%wrong-entity-override",
+                    headers=headers,
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_override) as resp_ov:
+                    self.assertEqual(resp_ov.status, 200)
+                    body_ov = json.loads(resp_ov.read().decode("utf-8"))
+                self.assertEqual(body_ov["identity_check"], "overridden")
+                self.assertEqual(len(body_ov["identity_warnings"]), 2)
         finally:
             srv.shutdown()
             srv.server_close()
             t.join(timeout=2)
+
+    def test_statement_header_identity_guardrail_blocks_cross_entity_and_wrong_last4(self) -> None:
+        create_workspace(
+            "acme-plumbing",
+            display_name="Acme Plumbing LLC",
+            tax_year=2026,
+            filing_status="single",
+            data_dir=self.data_dir,
+        )
+        plumbing_chk = add_bank_account(
+            "acme-plumbing",
+            account_code="1010",
+            institution="Chase",
+            last4="4321",
+            kind="checking",
+            sign_convention="positive_inflow",
+            data_dir=self.data_dir,
+        )
+
+        # 1. Sibling entity ("Acme HVAC LLC") PDF dropped into "Acme Plumbing LLC" workspace -> blocked before any DB write
+        hvac_page = _FakePdfPage(
+            text=(
+                "JPMorgan Chase Bank, N.A.\n"
+                "Acme HVAC LLC\n"
+                "Account Number: XXXX-XXXX-4321\n"
+                "Statement Period: 01/01/2026 - 01/31/2026\n"
+                "Beginning Balance: $1,000.00\n"
+                "Ending Balance: $900.00\n"
+                "Electronic Withdrawals\n"
+                "01/15 HVAC PARTS CO 100.00\n"
+            )
+        )
+        with _mock_pdfplumber([hvac_page]):
+            with self.assertRaises(PdfStatementIdentityMismatchError) as ctx_ent:
+                import_bank_pdf(
+                    "acme-plumbing",
+                    plumbing_chk["id"],
+                    b"%PDF-1.7\n%acme-hvac",
+                    filename="acme_hvac_jan.pdf",
+                    data_dir=self.data_dir,
+                )
+        self.assertEqual(ctx_ent.exception.details["extracted_account_holder"], "Acme HVAC LLC")
+        self.assertEqual(ctx_ent.exception.details["extracted_account_last4"], "4321")
+        self.assertEqual(
+            [m["kind"] for m in ctx_ent.exception.details["mismatches"]],
+            ["entity_name_mismatch"],
+        )
+
+        # Confirm zero DB mutation occurred on rejection
+        con = open_workspace_ledger_ro("acme-plumbing", data_dir=self.data_dir)
+        try:
+            self.assertEqual(con.execute("SELECT COUNT(*) FROM import_batches").fetchone()[0], 0)
+            self.assertEqual(con.execute("SELECT COUNT(*) FROM bank_txns").fetchone()[0], 0)
+        finally:
+            con.close()
+
+        # 2. Wrong account last-4 (8888 instead of 4321) even for the right entity -> blocked
+        wrong_acct_page = _FakePdfPage(
+            text=(
+                "JPMorgan Chase Bank, N.A.\n"
+                "Acme Plumbing LLC\n"
+                "Account ending in 8888\n"
+                "Statement Period: 01/01/2026 - 01/31/2026\n"
+                "Beginning Balance: $1,000.00\n"
+                "Ending Balance: $900.00\n"
+                "Electronic Withdrawals\n"
+                "01/15 PIPE SUPPLY 100.00\n"
+            )
+        )
+        with _mock_pdfplumber([wrong_acct_page]):
+            with self.assertRaises(PdfStatementIdentityMismatchError) as ctx_l4:
+                import_bank_pdf(
+                    "acme-plumbing",
+                    plumbing_chk["id"],
+                    b"%PDF-1.7\n%wrong-l4",
+                    filename="acme_plumbing_wrong_acct.pdf",
+                    data_dir=self.data_dir,
+                )
+        self.assertEqual(
+            [m["kind"] for m in ctx_l4.exception.details["mismatches"]],
+            ["account_last4_mismatch"],
+        )
+
+        # 3. Matching entity + matching last-4 -> verified cleanly
+        ok_page = _FakePdfPage(
+            text=(
+                "JPMorgan Chase Bank, N.A.\n"
+                "Acme Plumbing Services LLC\n"
+                "Account Number: 0000004321\n"
+                "Statement Period: 01/01/2026 - 01/31/2026\n"
+                "Beginning Balance: $1,000.00\n"
+                "Ending Balance: $900.00\n"
+                "Electronic Withdrawals\n"
+                "01/15 FERGUSON PLUMBING 100.00\n"
+            )
+        )
+        with _mock_pdfplumber([ok_page]):
+            res_ok = import_bank_pdf(
+                "acme-plumbing",
+                plumbing_chk["id"],
+                b"%PDF-1.7\n%acme-plumbing-ok",
+                filename="acme_plumbing_jan.pdf",
+                data_dir=self.data_dir,
+            )
+        self.assertEqual(res_ok["identity_check"], "verified")
+        self.assertEqual(res_ok["identity_warnings"], [])
+        self.assertEqual(res_ok["extracted_account_last4"], "4321")
+        self.assertEqual(res_ok["extracted_account_holder"], "Acme Plumbing Services LLC")
+        self.assertTrue(res_ok["reconciled_tie_out"])
 
 
 if __name__ == "__main__":

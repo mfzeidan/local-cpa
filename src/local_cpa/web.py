@@ -105,7 +105,12 @@ from .smb_chat_tools import (
     dispatch_smb_ask_tool,
     seed_demo_workspace,
 )
-from .pdf_intake import PDF_MAGIC, PdfIntakeDependencyError, import_bank_pdf
+from .pdf_intake import (
+    PDF_MAGIC,
+    PdfIntakeDependencyError,
+    PdfStatementIdentityMismatchError,
+    import_bank_pdf,
+)
 from .receipt_ocr import DEFAULT_OLLAMA_URL, ocr_receipt
 from .receipts import (
     ALLOWED_RECEIPT_MIMES,
@@ -1478,6 +1483,8 @@ def create_server(
                     period_start = _qs_first(qs, "period_start")
                     period_end = _qs_first(qs, "period_end")
                     bank_hint = _qs_first(qs, "bank_hint", "auto") or "auto"
+                    allow_mismatch_raw = (_qs_first(qs, "allow_identity_mismatch", "") or "").strip().lower()
+                    allow_identity_mismatch = allow_mismatch_raw in ("1", "true", "yes")
                     pdf_bytes = self.rfile.read(clen)
                     if not pdf_bytes[:5] == PDF_MAGIC:
                         raise _UnsupportedMediaTypeError(
@@ -1493,6 +1500,7 @@ def create_server(
                         period_start=period_start,
                         period_end=period_end,
                         bank_hint=bank_hint,
+                        allow_identity_mismatch=allow_identity_mismatch,
                         data_dir=ddir,
                     )
                     self._send_json(res)
@@ -2035,6 +2043,14 @@ def create_server(
                 self._send_json({"error": str(exc)}, HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
             except (_UnsupportedMediaTypeError, PermissionError) as exc:
                 self._send_json({"error": str(exc)}, HTTPStatus.UNSUPPORTED_MEDIA_TYPE)
+            except PdfStatementIdentityMismatchError as exc:
+                self._send_json(
+                    {
+                        "error": str(exc),
+                        "identity_mismatch": exc.details,
+                    },
+                    HTTPStatus.CONFLICT,
+                )
             except PdfIntakeDependencyError as exc:
                 self._send_json(
                     {

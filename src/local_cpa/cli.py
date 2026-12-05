@@ -192,6 +192,11 @@ def main(argv: Optional[List[str]] = None) -> None:
         choices=["auto", "chase", "bofa", "amex", "wells_fargo", "generic"],
         help="Bank PDF parser hint (default: auto-detect)",
     )
+    sp.add_argument(
+        "--allow-identity-mismatch",
+        action="store_true",
+        help="Override PDF header account last-4 / entity name mismatch guardrail",
+    )
 
     sp = smb_sub.add_parser("review-queue", help="Show payee-grouped review queue")
     sp.add_argument("--slug", required=True)
@@ -626,6 +631,7 @@ def main(argv: Optional[List[str]] = None) -> None:
                 period_start=args.start_date,
                 period_end=args.end_date,
                 bank_hint=args.bank,
+                allow_identity_mismatch=bool(args.allow_identity_mismatch),
                 data_dir=ddir,
             )
         elif sc == "review-queue":

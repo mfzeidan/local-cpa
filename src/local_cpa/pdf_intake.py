@@ -37,6 +37,20 @@ class PdfIntakeDependencyError(RuntimeError):
     """Raised when optional `pdfplumber` extra is not installed."""
 
 
+class PdfStatementIdentityMismatchError(ValueError):
+    """
+    Raised when a PDF statement header's account last-4 or entity/account-holder
+    name contradicts the target client workspace or bank account.
+
+    Subclasses `ValueError` for backward compatibility while exposing structured
+    `.details` for HTTP 409 / CLI diagnostics.
+    """
+
+    def __init__(self, message: str, details: Optional[Dict[str, Any]] = None) -> None:
+        super().__init__(message)
+        self.details: Dict[str, Any] = details or {}
+
+
 def _require_pdfplumber() -> Any:
     try:
         import pdfplumber  # type: ignore[import-not-found]
@@ -170,6 +184,200 @@ def _extract_balances(full_text: str) -> Tuple[Optional[int], Optional[int]]:
                 break
 
     return opening_cents, closing_cents
+
+
+_ACCOUNT_LAST4_PATTERNS = (
+    re.compile(
+        r"(?:account|acct|card)\s*(?:number|num|no\.?|#)\s*[:\-]?\s*"
+        r"(?:[X*\u2022\d\-\s]{0,24}?)(?P<digits>\d{4,})\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:account|acct|card)\s+ending(?:\s+in)?\s*[:#\-]?\s*"
+        r"(?:[X*\u2022\-]{0,8})?(?P<digits>\d{4,5})\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\bending\s+in\s*[:#\-]?\s*(?:[X*\u2022\-]{0,8})?(?P<digits>\d{4,5})\b",
+        re.IGNORECASE,
+    ),
+)
+
+_EXPLICIT_HOLDER_RE = re.compile(
+    r"^(?:account\s+holder|business\s+name|company\s+name|prepared\s+for|customer\s+name|entity\s+name)\s*[:\-]\s*(?P<name>.+?)\s*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+_ENTITY_SUFFIX_LINE_RE = re.compile(
+    r"\b(?:LLC|L\.L\.C\.|INC\.?|INCORPORATED|CORP\.?|CORPORATION|PLLC|P\.L\.L\.C\.|"
+    r"LLP|L\.L\.P\.|LP|L\.P\.|LTD\.?|LIMITED|P\.C\.|PC)\s*$",
+    re.IGNORECASE,
+)
+
+_BANK_HEADER_NOISE_RE = re.compile(
+    r"\b(?:jpmorgan|chase|bank\s+of\s+america|wells\s+fargo|american\s+express|amex|"
+    r"citibank|citigroup|capital\s+one|pnc\s+bank|td\s+bank|u\.?s\.?\s+bank|"
+    r"mercury|relay\s+financial|silicon\s+valley\s+bank|n\.a\.|member\s+fdic)\b",
+    re.IGNORECASE,
+)
+
+_ENTITY_LEGAL_SUFFIX_TOKENS = frozenset(
+    {
+        "llc",
+        "inc",
+        "incorporated",
+        "corp",
+        "corporation",
+        "pllc",
+        "llp",
+        "lp",
+        "ltd",
+        "limited",
+        "pc",
+        "pa",
+        "co",
+        "company",
+        "the",
+        "and",
+        "of",
+        "for",
+        "services",
+        "service",
+        "group",
+        "enterprises",
+        "holdings",
+        "solutions",
+        "partners",
+        "associates",
+    }
+)
+
+
+def _extract_account_last4(header_text: str) -> Optional[str]:
+    """Extract the last 4 digits of the statement account/card number from header text."""
+    text = (header_text or "")[:4000]
+    for pat in _ACCOUNT_LAST4_PATTERNS:
+        m = pat.search(text)
+        if m:
+            digits = m.group("digits")
+            if digits and len(digits) >= 4:
+                return digits[-4:]
+    return None
+
+
+def _extract_account_holder(header_text: str) -> Optional[str]:
+    """
+    Extract the account holder / business entity name from the statement header.
+
+    Checks explicit labels first (e.g., `Account Holder: Acme HVAC LLC`), then
+    scans the top 25 header lines for a standalone business entity name ending
+    in a US legal suffix (LLC, Inc, Corp, PLLC, etc.) while excluding bank names.
+    """
+    text = (header_text or "")[:4000]
+    m_exp = _EXPLICIT_HOLDER_RE.search(text)
+    if m_exp:
+        cand = " ".join(m_exp.group("name").strip().split())
+        if cand and len(cand) <= 100 and not _BANK_HEADER_NOISE_RE.search(cand):
+            return cand
+
+    lines = [" ".join(ln.strip().split()) for ln in text.splitlines() if ln.strip()]
+    for line in lines[:25]:
+        if len(line) > 80:
+            continue
+        if re.search(r"\d+\.\d{2}", line) or re.match(r"^\d{1,2}/\d{1,2}", line):
+            continue
+        if _BANK_HEADER_NOISE_RE.search(line):
+            continue
+        if _ENTITY_SUFFIX_LINE_RE.search(line):
+            # Strip trailing punctuation except periods that are part of suffix
+            cleaned = line.strip(" ,;:-")
+            if cleaned and not _is_summary_or_header_line(cleaned):
+                return cleaned
+    return None
+
+
+def _entity_identity_tokens(name: str) -> set[str]:
+    """Normalize an entity name into distinguishing tokens for cross-entity mismatch detection."""
+    low = (name or "").lower()
+    # Collapse dotted abbreviations like "L.L.C." -> "llc", "P.C." -> "pc"
+    low = re.sub(r"\b([a-z])\.([a-z])\.([a-z])\.?\b", r"\1\2\3", low)
+    low = re.sub(r"\b([a-z])\.([a-z])\.?\b", r"\1\2", low)
+    raw_tokens = re.findall(r"[a-z0-9]+", low)
+    return {
+        tok
+        for tok in raw_tokens
+        if len(tok) >= 2 and tok not in _ENTITY_LEGAL_SUFFIX_TOKENS
+    }
+
+
+def _verify_statement_identity(
+    *,
+    slug: str,
+    expected_entity: Optional[str],
+    expected_last4: Optional[str],
+    institution: Optional[str],
+    extracted_last4: Optional[str],
+    extracted_holder: Optional[str],
+) -> Tuple[str, List[Dict[str, str]]]:
+    """
+    Compare PDF statement header identity signals against the target workspace
+    and bank account. Returns `(status, mismatches)` where status is one of:
+      - "verified"   : at least one header signal matched and zero mismatches
+      - "unverified" : neither account last4 nor entity holder was present in PDF
+      - "mismatch"   : one or more header signals contradicted the target client/account
+    """
+    mismatches: List[Dict[str, str]] = []
+    verified_signals = 0
+
+    exp_l4 = re.sub(r"\D", "", str(expected_last4 or ""))
+    if len(exp_l4) >= 4:
+        exp_l4 = exp_l4[-4:]
+    else:
+        exp_l4 = ""
+
+    if exp_l4 and extracted_last4:
+        if extracted_last4 != exp_l4:
+            inst_label = f" ({institution})" if institution else ""
+            mismatches.append(
+                {
+                    "kind": "account_last4_mismatch",
+                    "expected": exp_l4,
+                    "extracted": extracted_last4,
+                    "message": (
+                        f"PDF header shows account ending in {extracted_last4}, which does not "
+                        f"match target bank account ending in {exp_l4}{inst_label} in workspace '{slug}'."
+                    ),
+                }
+            )
+        else:
+            verified_signals += 1
+
+    if expected_entity and extracted_holder:
+        exp_toks = _entity_identity_tokens(expected_entity)
+        ext_toks = _entity_identity_tokens(extracted_holder)
+        if exp_toks and ext_toks:
+            # Match if one token set is contained in the other (e.g. "Acme Plumbing" vs "Acme Plumbing & Heating").
+            # Catch both disjoint names and sibling entities sharing a prefix ("Acme Plumbing" vs "Acme HVAC").
+            if not (exp_toks <= ext_toks or ext_toks <= exp_toks):
+                mismatches.append(
+                    {
+                        "kind": "entity_name_mismatch",
+                        "expected": expected_entity,
+                        "extracted": extracted_holder,
+                        "message": (
+                            f"PDF header shows entity '{extracted_holder}', which does not match "
+                            f"target workspace '{expected_entity}' (slug '{slug}')."
+                        ),
+                    }
+                )
+            else:
+                verified_signals += 1
+
+    if mismatches:
+        return "mismatch", mismatches
+    if verified_signals > 0:
+        return "verified", []
+    return "unverified", []
 
 
 def _resolve_partial_date(
@@ -532,6 +740,9 @@ def parse_bank_statement_pdf(
     detected_bank = _detect_bank_from_text(full_text) if hint == "auto" else hint
     period_start, period_end = _extract_statement_period(full_text)
     opening_cents, closing_cents = _extract_balances(full_text)
+    first_page_text = page_texts[0][1] if page_texts else full_text
+    extracted_last4 = _extract_account_last4(first_page_text)
+    extracted_holder = _extract_account_holder(first_page_text)
 
     parsed_rows: List[Dict[str, Any]] = []
     cur_section: Optional[str] = None
@@ -581,6 +792,8 @@ def parse_bank_statement_pdf(
         "period_end": period_end,
         "opening_balance_cents": opening_cents,
         "closing_balance_cents": closing_cents,
+        "extracted_account_last4": extracted_last4,
+        "extracted_account_holder": extracted_holder,
         "rows": parsed_rows,
     }
 
@@ -597,6 +810,7 @@ def import_bank_pdf(
     period_end: Optional[str] = None,
     bank_hint: str = "auto",
     run_transfer_pairing: bool = True,
+    allow_identity_mismatch: bool = False,
     data_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """
@@ -636,6 +850,10 @@ def import_bank_pdf(
         if bank_row is None:
             raise ValueError(f"Bank account #{acct_id} not found in workspace '{slug}'.")
         bank_acct = dict(bank_row)
+        meta_row = ro_con.execute(
+            "SELECT value FROM ext_meta WHERE key = 'display_name'"
+        ).fetchone()
+        workspace_display_name = str(meta_row["value"]).strip() if meta_row and meta_row["value"] else None
     finally:
         ro_con.close()
 
@@ -645,6 +863,34 @@ def import_bank_pdf(
         sign_convention=bank_acct["sign_convention"],
         account_kind=bank_acct["kind"],
     )
+
+    identity_status, identity_mismatches = _verify_statement_identity(
+        slug=slug,
+        expected_entity=workspace_display_name,
+        expected_last4=bank_acct.get("last4"),
+        institution=bank_acct.get("institution"),
+        extracted_last4=parsed.get("extracted_account_last4"),
+        extracted_holder=parsed.get("extracted_account_holder"),
+    )
+    if identity_mismatches and not allow_identity_mismatch:
+        summary = " ".join(m["message"] for m in identity_mismatches)
+        raise PdfStatementIdentityMismatchError(
+            f"Blocked PDF import due to statement identity mismatch: {summary} "
+            "Verify you selected the right client workspace and bank account "
+            "(or pass allow_identity_mismatch=True / --allow-identity-mismatch to override).",
+            details={
+                "slug": slug,
+                "bank_account_id": acct_id,
+                "expected_entity": workspace_display_name,
+                "expected_last4": bank_acct.get("last4"),
+                "extracted_account_holder": parsed.get("extracted_account_holder"),
+                "extracted_account_last4": parsed.get("extracted_account_last4"),
+                "mismatches": identity_mismatches,
+                "override_hint": "Pass allow_identity_mismatch=True (or --allow-identity-mismatch) if this mismatch is intentional.",
+            },
+        )
+    if identity_mismatches and allow_identity_mismatch:
+        identity_status = "overridden"
 
     eff_opening = (
         opening_balance_cents
@@ -693,4 +939,8 @@ def import_bank_pdf(
     res["extracted_closing_cents"] = parsed["closing_balance_cents"]
     res["extracted_period_start"] = parsed["period_start"]
     res["extracted_period_end"] = parsed["period_end"]
+    res["extracted_account_last4"] = parsed.get("extracted_account_last4")
+    res["extracted_account_holder"] = parsed.get("extracted_account_holder")
+    res["identity_check"] = identity_status
+    res["identity_warnings"] = [m["message"] for m in identity_mismatches]
     return res
