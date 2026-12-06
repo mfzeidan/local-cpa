@@ -20,7 +20,21 @@
 
 <br />
 
-[30-Second Quickstart](#30-second-quickstart) · [How It Works](#how-it-works-statements-in--signed-workpaper-binder-out) · [Hardware Tiers](#3-tier-local-hardware-model-no-gpu-gatekeeping) · [Benchmarks](#reproducible-local-benchmarks) · [38 Tools](#38-deterministic-tools) · [Privacy & IRC § 7216](#privacy--security-architecture)
+[30-Second Quickstart](#30-second-quickstart) · [72s Explainer Video](#72-second-explainer-video) · [Zero-Screen Agent Mode (Grok Bot / MCP)](#zero-screen-agent-mode-grok-bot-claude-code--mcp) · [How It Works](#how-it-works-statements-in--signed-workpaper-binder-out) · [Benchmarks](#reproducible-local-benchmarks) · [38 Tools](#38-deterministic-tools) · [Privacy & IRC § 7216](#privacy--security-architecture)
+
+</div>
+
+---
+
+## 72-Second Explainer Video
+
+<div align="center">
+
+<a href="./docs/assets/local-cpa-vox-explainer.mp4">
+  <img src="./docs/assets/vox-explainer-poster.png" alt="Watch the 72-second LocalCPA explainer video — IRC § 7216, Qwen4-35B-A3B benchmarks, and Zero-Screen Grok Bot MCP" width="840" />
+</a>
+
+<sub>▶ <a href="./docs/assets/local-cpa-vox-explainer.mp4"><b>Watch / Download 1080p Explainer Video (1:12 · with audio)</b></a> — covers IRC § 7216 cloud risk, the real <code>-$11,212</code> Balance Sheet hallucination, <code>Qwen4-35B-A3B</code> hitting <code>12/12</code> in <code>19.6s</code>, and Zero-Screen Grok Bot MCP mode.</sub>
 
 </div>
 
@@ -48,6 +62,20 @@ local-cpa web
 Opens **`http://127.0.0.1:8742`** offline (strict CSP, zero external CDNs). Click **Load Sample Client (Apex Plumbing Demo)** on first launch to explore a full 12-month tied-out Schedule C client in 1 second.
 
 > **Optional extras:** `.venv/bin/pip install -e '.[pdf-intake]'` adds MIT-licensed `pdfplumber` for digital bank-statement PDF parsing (`local-cpa smb import-pdf`). `.venv/bin/pip install -e '.[pdf]'` adds `pymupdf` (AGPL-3.0) for local IRS/standards PDF ingestion (`local-cpa rag`). macOS/Windows desktop packaging specs live in [`docs/release-packaging.md`](./docs/release-packaging.md).
+
+### Zero-Screen Agent Mode (Grok Bot, Claude Code & MCP)
+
+Don't want accounting screens at all? Run LocalCPA headlessly over **Streamable HTTP MCP** (for **Grok Bot** / **Grok Build CLI**) or **stdio MCP** (for **Claude Code / Cursor / Codex / OpenWorker**) — your agent pulls bank/Stripe feeds (`smb_import_feed`), attaches and auto-matches email PDF receipts (`smb_attach_receipt`), pings you in chat only for exceptions, reconciles to `$0.00`, and exports a SHA-256-manifested CPA `.zip` binder:
+
+```bash
+# Streamable HTTP MCP on 127.0.0.1 (draft-only by default; add --allow-direct-post for confirmed posting):
+local-cpa mcp --transport http --port 8743 --profile smb-agent --generate-token
+
+# Connect from Grok Build CLI / Grok Bot:
+grok mcp add --transport http local-cpa http://127.0.0.1:8743/mcp
+```
+
+Full setup, Bearer auth, stdio JSON config, and headless CLI reference live in [`docs/zero-screen-agent-mode.md`](./docs/zero-screen-agent-mode.md) and [`skills/local-cpa-agent/SKILL.md`](./skills/local-cpa-agent/SKILL.md).
 
 ---
 
@@ -89,12 +117,17 @@ flowchart LR
 
 > Every number below has an archived JSON receipt in [`benchmarks/results/`](./benchmarks/results/) and can be reproduced against any local Ollama / `llama.cpp` server.
 
+<div align="center">
+  <img src="./docs/assets/benchmark-qwen4-card.png" alt="LocalCPA Qwen4-35B-A3B Full-Year CPA Close & Red-Team-30 Benchmark" width="840" />
+</div>
+
 ### End-to-End SMB Write-Up Eval (`12` Exact-Cent Workpaper Tasks, 12-Month Ledger)
 
-Same 12-month checking + credit-card dataset (`Apex Plumbing & Drain LLC`) across 12 workpaper tasks (Schedule C Lines 1/28/31, `IRC § 274(n)` 50% meals M-1 bridge, Book Net Income, Owner Draws, Balance Sheet cash/assets, TY2026 `$2,000` 1099-NEC W-9 chase list excluding card rails, 1040-ES safe harbor, `$2,500` de minimis & `1099-K` Stripe gross-up flags). Local models evaluated on **RTX PRO 4500 Blackwell (32 GB)** via Ollama:
+Same 12-month checking + credit-card dataset (`Apex Plumbing & Drain LLC` — 257 rows across 24 monthly statements) across 12 workpaper tasks (Schedule C Lines 1/28/31, `IRC § 274(n)` 50% meals M-1 bridge, Book Net Income, Owner Draws, Balance Sheet cash/assets, TY2026 `$2,000` 1099-NEC W-9 chase list excluding card rails, 1040-ES safe harbor, `$2,500` de minimis & `1099-K` Stripe gross-up flags). Local models evaluated on **RTX PRO 4500 Blackwell (32 GB)** via local `llama.cpp` / Ollama:
 
 | Model | Class | Naked *(Raw CSVs, Zero Tools)* | + LocalCPA Tools (`SMB_ASK_TOOLS`) | Speedup | Receipt |
 |---|---|---:|---:|---:|---|
+| **`Qwen4-35B-A3B`** *(UD-Q4_K_XL)* | Local 35B MoE (`127.0.0.1`) | `5/12` (`41.7%`) · `68.1s` | **`12/12` (`100.0%`)** · **`19.6s`** | **`3.5×`** | [`json`](./benchmarks/results/smb_ab_qwen4_35b-a3b.json) |
 | **`qwen3.6:35b-a3b`** | Local 35B MoE (`127.0.0.1`) | `1/12` (`8.3%`) · `608s` | **`12/12` (`100.0%`)** · `240s` | **`2.5×`** | [`json`](./benchmarks/results/smb_ab_qwen3.6_35b-a3b.json) |
 | **`qwen3.6:27b`** | Local 27B Dense (`127.0.0.1`) | `0/12` *(timeout)* | **`12/12` (`100.0%`)** · `653s` | — | [`json`](./benchmarks/results/smb_ab_qwen3.6_27b.json) |
 | **`gpt-oss:20b`** | Local 20B (`127.0.0.1`) | `0/12` (`0.0%`) · `388s` | **`11/12` (`91.7%`)** · `181s` | **`2.1×`** | [`json`](./benchmarks/results/smb_ab_gpt-oss_20b.json) |
@@ -102,9 +135,9 @@ Same 12-month checking + credit-card dataset (`Apex Plumbing & Drain LLC`) acros
 | **Frontier Cloud (Flagship)** | Cloud Frontier *(Synthetic Ref.)*† | `5/12` (`41.7%`) | **`12/12` (`100.0%`)** | — | [`naked`](./benchmarks/results/smb_ab_neon_naked.json) · [`tools`](./benchmarks/results/smb_ab_neon_tools.json) |
 | **Frontier Cloud (Fast)** | Cloud Fast *(Synthetic Ref.)*† | `4/12` (`33.3%`) | **`12/12` (`100.0%`)** | — | [`naked`](./benchmarks/results/smb_ab_flash_naked.json) · [`tools`](./benchmarks/results/smb_ab_flash_tools.json) |
 
-<sub>†Cloud rows ran on synthetic demo data via read-only CLI tools for reference only; LocalCPA's built-in <code>Ask</code> loop enforces <code>127.0.0.1</code>-only connections.</sub>
+<sub>†Cloud rows ran on synthetic demo data via read-only CLI tools for reference only; LocalCPA's built-in <code>Ask</code> loop enforces <code>127.0.0.1</code>-only connections. On our 30-trap adversarial <code>Red-Team-30</code> suite (incomplete-fact refusals, executive sycophancy, GAAP/GASB/Tax traps), <code>Qwen4-35B-A3B</code> also jumped from <code>25/30</code> (<code>83.3%</code>, <code>636s</code>) naked to <b><code>29/30</code> (<code>96.7%</code>, <code>219s</code>, <code>2.9×</code> faster)</b> with LocalCPA tools (<a href="./benchmarks/results/red_team_30_qwen4-35b-a3b-ud-q4-k-xl_naked.json">naked</a> · <a href="./benchmarks/results/red_team_30_qwen4-35b-a3b-ud-q4-k-xl_tools.json">tools</a>).</sub>
 
-**Key takeaway:** Without deterministic tools, *even frontier cloud models* fail over half the time (`33%–42%`). With LocalCPA tools, **local `27B`/`35B` models hit `12/12 (100.0%)`** — and a laptop-class **8B local model (`qwen3:8b`) scores `83.3%`** (`2×` higher than naked frontier cloud) completely offline and `3.5×` faster.
+**Key takeaway:** Without deterministic tools, *even Qwen4-35B and flagship frontier cloud models* fail over half the time (`33%–42%`) on exact-cent ledger math. With LocalCPA tools, **local `Qwen4-35B-A3B` hits `12/12 (100.0%)` in `19.6s`** (`1.6s`/workpaper, `3.5×` faster) — and a laptop-class **8B local model (`qwen3:8b`) scores `83.3%`** (`2×` higher than naked frontier cloud) completely offline.
 
 <details>
 <summary><b>More Benchmarks:</b> 100-Problem GAAP/GASB/Tax A/B (<code>5% → 81%</code>), 16 GB MacBook Air Payee Check &amp; Why Stock + Tools Beats Fine-Tuning</summary>
