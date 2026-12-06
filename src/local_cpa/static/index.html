@@ -104,6 +104,7 @@
                 <input id="ag-file-input" type="file" accept=".csv,.pdf,text/csv,application/pdf" class="sr-only" />
                 <span id="ag-file-label">Click or drop a Chase, BofA, Amex, Wells Fargo CSV or PDF</span>
               </div>
+              <div class="privacy-trust-badge" role="note">100% Local (127.0.0.1) · Zero bytes uploaded · IRC § 7216-safe</div>
             </div>
             <div class="span-2 btn-row">
               <button type="submit" class="btn-pop" id="ag-btn-import">Import &amp; Verify Tie-Out</button>
@@ -381,6 +382,7 @@
                 <input id="csv-file-input" type="file" accept=".csv,.pdf,text/csv,application/pdf" class="sr-only" />
                 <span id="csv-file-label">Drop statement CSV or digital PDF here or click to browse (max 25 MiB)</span>
               </div>
+              <div class="privacy-trust-badge" role="note">100% Local (127.0.0.1) · Zero bytes uploaded · IRC § 7216-safe</div>
             </div>
             <div class="span-2">
               <button type="submit" class="btn btn-primary">Import &amp; Tie Out Statement</button>
@@ -458,7 +460,10 @@
 
         <div id="queue-status-counts" class="status-bar mb-10"></div>
         <div id="queue-action-error" class="banner banner-err hidden mb-10"></div>
-        <div id="review-queue-container"></div>
+        <div class="review-split-layout">
+          <div id="review-queue-container" class="review-queue-pane"></div>
+          <aside id="review-evidence-pane" class="evidence-pane" aria-label="Side-by-Side Evidence"></aside>
+        </div>
       </div>
 
       <div class="card">
@@ -493,6 +498,7 @@
               <input id="receipt-file-input" type="file" accept=".pdf,.png,.jpg,.jpeg,application/pdf,image/png,image/jpeg" class="sr-only" />
               <span id="receipt-file-label">Drop receipt (PDF / PNG / JPG) here or click to browse (max 25 MiB)</span>
             </div>
+            <div class="privacy-trust-badge" role="note">100% Local (127.0.0.1) · Zero bytes uploaded · IRC § 7216-safe</div>
           </div>
           <div class="span-2">
             <button type="submit" class="btn btn-primary">Upload Receipt &amp; Find Matches</button>

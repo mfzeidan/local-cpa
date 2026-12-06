@@ -162,6 +162,7 @@ SMB_DDL_STATEMENTS: Tuple[str, ...] = (
         within_batch_repeat INTEGER NOT NULL DEFAULT 0 CHECK (within_batch_repeat IN (0, 1)),
         fingerprint TEXT NOT NULL UNIQUE,
         source_page INTEGER,
+        source_row_index INTEGER,
         created_at TEXT NOT NULL
     )
     """,
@@ -238,6 +239,7 @@ SMB_DDL_STATEMENTS: Tuple[str, ...] = (
         de_minimis_flag INTEGER NOT NULL DEFAULT 0 CHECK (de_minimis_flag IN (0, 1)),
         client_question TEXT NOT NULL DEFAULT '',
         client_answer TEXT NOT NULL DEFAULT '',
+        review_note TEXT NOT NULL DEFAULT '',
         posted_entry_id INTEGER REFERENCES journal_entries(id),
         prepared_by TEXT NOT NULL DEFAULT '',
         prepared_at TEXT NOT NULL DEFAULT '',
@@ -372,6 +374,9 @@ SMB_DDL_STATEMENTS: Tuple[str, ...] = (
         period_end TEXT NOT NULL,
         opening_cents INTEGER NOT NULL,
         closing_cents INTEGER NOT NULL,
+        deposits_in_transit_cents INTEGER NOT NULL DEFAULT 0,
+        outstanding_checks_cents INTEGER NOT NULL DEFAULT 0,
+        timing_items_json TEXT NOT NULL DEFAULT '[]',
         gl_closing_cents INTEGER NOT NULL,
         variance_cents INTEGER NOT NULL DEFAULT 0,
         status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft', 'reconciled')),
@@ -567,6 +572,30 @@ SMB_DDL_STATEMENTS: Tuple[str, ...] = (
         SELECT RAISE(ABORT, 'NoCRUD violation: posted receipt_attachments cannot be modified unless the linked journal entry has been reversed.');
     END
     """,
+    # 17. client_qa (durable cross-period client Q&A history)
+    """
+    CREATE TABLE IF NOT EXISTS client_qa (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        bank_txn_id INTEGER REFERENCES bank_txns(id),
+        payee_key TEXT NOT NULL,
+        question TEXT,
+        client_answer TEXT NOT NULL,
+        suggested_account_code TEXT,
+        promoted_rule_id INTEGER REFERENCES rules(id),
+        source_filename TEXT,
+        tax_year INTEGER,
+        imported_by TEXT NOT NULL DEFAULT 'cpa',
+        created_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_client_qa_payee_key
+    ON client_qa(payee_key)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_client_qa_bank_txn
+    ON client_qa(bank_txn_id)
+    """,
 )
 
 
@@ -581,6 +610,16 @@ def has_signoff_columns(con: sqlite3.Connection, table: str = "txn_review") -> b
     """Read-only check whether v0.5.0 two-step sign-off columns exist on `table`."""
     cols = {r[1] for r in con.execute(f"PRAGMA table_info({table})").fetchall()}
     return {"prepared_by", "prepared_at", "reviewed_by", "reviewed_at"}.issubset(cols)
+
+
+def has_recon_timing_columns(con: sqlite3.Connection) -> bool:
+    """Read-only check whether accrual bank-rec DIT/outstanding-check columns exist on `recon_statements`."""
+    cols = {r[1] for r in con.execute("PRAGMA table_info(recon_statements)").fetchall()}
+    return {
+        "deposits_in_transit_cents",
+        "outstanding_checks_cents",
+        "timing_items_json",
+    }.issubset(cols)
 
 
 def get_workspace_policy(con: sqlite3.Connection) -> Dict[str, Any]:
@@ -697,6 +736,18 @@ def ensure_smb_schema(
     _ensure_column(con, "recon_statements", "reviewed_by", "TEXT NOT NULL DEFAULT ''")
     _ensure_column(con, "recon_statements", "reviewed_at", "TEXT NOT NULL DEFAULT ''")
 
+    # Additive source-lineage provenance columns for bank_txns (safe inside BEGIN IMMEDIATE)
+    _ensure_column(con, "bank_txns", "source_page", "INTEGER")
+    _ensure_column(con, "bank_txns", "source_row_index", "INTEGER")
+
+    # Additive review_note column for txn_review (safe inside BEGIN IMMEDIATE)
+    _ensure_column(con, "txn_review", "review_note", "TEXT NOT NULL DEFAULT ''")
+
+    # Additive accrual bank-rec timing columns for recon_statements (safe inside BEGIN IMMEDIATE)
+    _ensure_column(con, "recon_statements", "deposits_in_transit_cents", "INTEGER NOT NULL DEFAULT 0")
+    _ensure_column(con, "recon_statements", "outstanding_checks_cents", "INTEGER NOT NULL DEFAULT 0")
+    _ensure_column(con, "recon_statements", "timing_items_json", "TEXT NOT NULL DEFAULT '[]'")
+
     con.execute(
         "INSERT OR IGNORE INTO ext_meta(key, value) VALUES ('smb_schema_version', ?)",
         (SMB_SCHEMA_VERSION,),
@@ -755,6 +806,50 @@ def has_receipt_attachments_table(con: sqlite3.Connection) -> bool:
         ).fetchone()
         is not None
     )
+
+
+def has_client_qa_table(con: sqlite3.Connection) -> bool:
+    """Return True if `client_qa` sidecar table exists (strictly read-only)."""
+    return (
+        con.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='client_qa'"
+        ).fetchone()
+        is not None
+    )
+
+
+def get_fiscal_year_meta(con: sqlite3.Connection) -> Dict[str, Any]:
+    """
+    Read `fiscal_year_start`, `fiscal_year_end`, and `tax_year` from `ext_meta`
+    (with `tax_profile` fallback for `tax_year`). Strictly read-only (safe on mode=ro).
+    """
+    if not has_smb_schema(con):
+        return {
+            "tax_year": None,
+            "fiscal_year_start": None,
+            "fiscal_year_end": None,
+        }
+    rows = {
+        r["key"]: str(r["value"]).strip()
+        for r in con.execute(
+            "SELECT key, value FROM ext_meta WHERE key IN ('fiscal_year_start', 'fiscal_year_end', 'tax_year')"
+        ).fetchall()
+    }
+    raw_ty = rows.get("tax_year", "")
+    tax_year: Optional[int] = int(raw_ty) if raw_ty.isdigit() else None
+    if tax_year is None:
+        tp = con.execute(
+            "SELECT tax_year FROM tax_profile ORDER BY tax_year DESC LIMIT 1"
+        ).fetchone()
+        if tp is not None:
+            tax_year = int(tp["tax_year"])
+    fy_start = rows.get("fiscal_year_start") or None
+    fy_end = rows.get("fiscal_year_end") or None
+    return {
+        "tax_year": tax_year,
+        "fiscal_year_start": fy_start,
+        "fiscal_year_end": fy_end,
+    }
 
 
 def get_active_period_lock(con: sqlite3.Connection) -> Optional[Dict[str, Any]]:

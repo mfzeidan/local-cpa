@@ -274,8 +274,29 @@ def compute_1099_nec_worksheet(
             if not raw_splits_json and lk.get("splits_json"):
                 raw_splits_json = str(lk["splits_json"])
 
-        if vendor_id is None and norm_payee:
-            vendor_id = alias_to_vendor.get(norm_payee.upper())
+        def _resolve_canonical_vendor(vid: Optional[int], fallback_payee: str = "") -> Optional[int]:
+            """Roll up aliased payees and merged vendor records to their canonical vendor_id via `payee_aliases`."""
+            if vid is not None and vid in vendors_by_id:
+                vname_u = str(vendors_by_id[vid]["name"] or "").strip().upper()
+                if vname_u in alias_to_vendor:
+                    mapped_vid = alias_to_vendor[vname_u]
+                    if mapped_vid in vendors_by_id:
+                        return mapped_vid
+                return vid
+            if fallback_payee:
+                fp_u = fallback_payee.strip().upper()
+                if fp_u in alias_to_vendor and alias_to_vendor[fp_u] in vendors_by_id:
+                    return alias_to_vendor[fp_u]
+            return vid
+
+        if vendor_id is None:
+            for candidate in (norm_payee, raw_desc, str(e["description"] or "").strip()):
+                resolved_vid = _resolve_canonical_vendor(None, candidate)
+                if resolved_vid is not None:
+                    vendor_id = resolved_vid
+                    break
+        else:
+            vendor_id = _resolve_canonical_vendor(vendor_id, norm_payee)
 
         # Determine payment rail once per entry: credit card / TPSO vs. reportable checking/savings/cash
         card_credit_cents = 0
@@ -362,6 +383,7 @@ def compute_1099_nec_worksheet(
                     if not ameta or ameta["acct_type"] not in _EXPENSE_TYPES:
                         continue
                     sp_vid = int(sp["vendor_id"]) if sp.get("vendor_id") is not None else (None if any_line_vendor else vendor_id)
+                    sp_vid = _resolve_canonical_vendor(sp_vid)
                     is_tracked = sp_acct in track_1099_accounts
                     if not is_tracked and sp_vid is None:
                         continue
@@ -598,6 +620,7 @@ def export_ask_client_sheet(
                        bt.raw_description,
                        bt.norm_payee,
                        bt.signed_cents,
+                       tr.target_account_code,
                        tr.client_question,
                        tr.client_answer
                 FROM txn_review tr
@@ -633,26 +656,35 @@ def export_ask_client_sheet(
         writer.writerow(
             [
                 "bank_txn_id",
+                "staged_id",
                 "date",
                 "account",
+                "payee_key",
                 "payee_or_description",
                 "raw_description",
                 "amount",
                 "cpa_question",
+                "suggested_account_hint",
+                "client_answer",
                 "your_answer",
             ]
         )
         for r in rows:
+            ans_cell = _csv_safe_cell(r["client_answer"])
             writer.writerow(
                 [
                     int(r["bank_txn_id"]),
+                    int(r["bank_txn_id"]),
                     r["txn_date"],
                     _csv_safe_cell(_acct_label(r)),
+                    _csv_safe_cell(r["norm_payee"]),
                     _csv_safe_cell(_payee_label(r)),
                     _csv_safe_cell(r["raw_description"]),
                     f"{from_cents(int(r['signed_cents'])):.2f}",
                     _csv_safe_cell(r["client_question"]),
-                    _csv_safe_cell(r["client_answer"]),
+                    _csv_safe_cell(r["target_account_code"] or ""),
+                    ans_cell,
+                    ans_cell,
                 ]
             )
         return buf.getvalue()

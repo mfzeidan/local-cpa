@@ -34,6 +34,11 @@ https://github.com/user-attachments/assets/85a6a239-8728-4427-8a63-b810dc8a09a6
 2. **Keep the Math Out of the AI's Head:** Even frontier cloud LLMs score just **`33%–42%`** when asked to reconcile raw bank/card CSVs and propagate Schedule C profit into 1040-ES math. With LocalCPA's **38 exact-`Decimal` / integer-cent tools**, local open-weight models hit **`12/12 (100.0%)`** — completely offline and `2.1×–3.5×` faster.
 3. **Small Business Write-Up + Institutional GASB & Single Audit in One Workbench:** Pairs a full catch-up & monthly CAS workbench (**Schedule C, S-Corp `1120-S`, Partnership `1065`, and `Schedule E`**) with the **only open-source deterministic toolset for GASB governmental fund accounting and OMB `2 CFR Part 200` Single Audits**.
 
+### Who It's For / What It's Not
+
+- **Who it's for:** CPAs, EAs, bookkeepers, auditors, and small-business owners who want **cash-basis catch-up & monthly write-up**, exact **`$0.00` statement tie-outs**, CPA review guardrails, immutable **year-end workpaper binders (`.zip`)**, GASB/Single Audit tooling, and **zero-screen MCP agent mode** — all 100% local on `127.0.0.1`.
+- **What it's not:** LocalCPA is **not** a QuickBooks Online clone — it intentionally does **not** include live Plaid/OAuth bank feeds, customer invoicing/AR, bill-pay/AP, payroll filing, or direct IRS e-filing. It prepares clean, tied-out books and tax-line lead sheets ready to key into Drake, Lacerte, ProConnect, UltraTax, or open tax-filing engines.
+
 ---
 
 ## 30-Second Quickstart
@@ -47,7 +52,9 @@ python3 -m venv .venv && .venv/bin/pip install -e .
 localcpa web
 ```
 
-Opens **`http://127.0.0.1:8742`** offline (strict CSP, zero external CDNs). Click **Load Sample Client (Apex Plumbing Demo)** on first launch to explore a full 12-month tied-out Schedule C client in 1 second.
+> **Repo vs. CLI naming & offline execution:** The canonical GitHub repository and Python package are [`https://github.com/mfzeidan/localcpa`](https://github.com/mfzeidan/localcpa) (`localcpa`), and both `localcpa` and `local-cpa` are installed as CLI entrypoints. For **strictly offline / no-`setuptools` execution** directly from a checkout, run `PYTHONPATH=src python3 -m local_cpa web` — and run the full zero-install test suite with `PYTHONPATH=src python3 -m unittest discover -s tests -v`.
+
+Opens **`http://127.0.0.1:8742`** offline (strict CSP, zero external CDNs). Click **Load Sample Client (Apex Plumbing Demo)** (or run `localcpa smb seed-demo`) to load 12 months of `$0.00`-tied-out Schedule C statements **plus a small set of intentional open exceptions (`needs_review`, `ask_client`, and a missing W-9)** so you can test the review queue, CPA guardrails, and 1099-NEC chase list immediately.
 
 > **Optional extras:** `.venv/bin/pip install -e '.[pdf-intake]'` adds MIT-licensed `pdfplumber` for digital bank-statement PDF parsing (`localcpa smb import-pdf`). `.venv/bin/pip install -e '.[pdf]'` adds `pymupdf` (AGPL-3.0) for local IRS/standards PDF ingestion (`localcpa rag`). macOS/Windows desktop packaging specs live in [`docs/release-packaging.md`](./docs/release-packaging.md).
 

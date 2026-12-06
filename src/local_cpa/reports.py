@@ -27,7 +27,7 @@ from .ledger import (
     verify_chain,
 )
 from .primitives import D, fmt_money
-from .schema_smb import get_active_period_lock, has_smb_schema
+from .schema_smb import get_active_period_lock, get_fiscal_year_meta, has_smb_schema
 from .tax_tables import (
     DEFAULT_1065_TAX_MAP,
     DEFAULT_1120S_TAX_MAP,
@@ -44,6 +44,9 @@ from .tax_tables import (
     get_safe_harbor_prior_tax_bps,
 )
 from .workspaces import (
+    _shift_iso_date_years,
+    get_workspace,
+    get_workspace_fiscal_period,
     list_workspaces,
     open_workspace_ledger_ro,
     resolve_workspace_paths,
@@ -132,28 +135,93 @@ def _is_cogs_account(code: str, acct_type: str, tax_map_row: Optional[Dict[str, 
     return acct_type == "EXPENSE" and code.isdigit() and 5000 <= int(code) <= 5099
 
 
+def _resolve_report_fiscal_period(
+    con: sqlite3.Connection,
+    resolved_slug: Optional[str],
+    *,
+    tax_year: Optional[int] = None,
+    data_dir: Optional[Path] = None,
+) -> Tuple[int, str, str]:
+    """
+    Resolve `(effective_tax_year, fiscal_year_start, fiscal_year_end)` for a report
+    from workspace metadata (`ext_meta` + `workspaces_registry`), defaulting cleanly
+    to calendar year when no custom fiscal year is configured.
+    """
+    meta = get_fiscal_year_meta(con)
+    ws_dict: Dict[str, Any] = dict(meta)
+    if resolved_slug is not None and (
+        not ws_dict.get("fiscal_year_start")
+        or not ws_dict.get("fiscal_year_end")
+        or ws_dict.get("tax_year") is None
+    ):
+        try:
+            ws = get_workspace(resolved_slug, data_dir=data_dir)
+            if ws_dict.get("tax_year") is None:
+                ws_dict["tax_year"] = ws.get("tax_year")
+            if not ws_dict.get("fiscal_year_start"):
+                ws_dict["fiscal_year_start"] = ws.get("fiscal_year_start")
+            if not ws_dict.get("fiscal_year_end"):
+                ws_dict["fiscal_year_end"] = ws.get("fiscal_year_end")
+        except Exception:
+            pass
+
+    eff_ty = (
+        _validate_tax_year(tax_year, require_supported=False)
+        if tax_year is not None
+        else int(ws_dict["tax_year"]) if ws_dict.get("tax_year") is not None else 2026
+    )
+    fy_start, fy_end = get_workspace_fiscal_period(ws_dict, tax_year=eff_ty)
+    return eff_ty, fy_start, fy_end
+
+
+def _resolve_fy_start_for_as_of(as_of_date: str, ws_fy_start: str, ws_fy_end: str) -> str:
+    """Determine the fiscal-year start date corresponding to `as_of_date`."""
+    if ws_fy_start <= as_of_date <= ws_fy_end:
+        return ws_fy_start
+    if ws_fy_start.endswith("-01-01") and ws_fy_end.endswith("-12-31"):
+        return f"{as_of_date[:4]}-01-01"
+    as_of_year = int(as_of_date[:4])
+    fy_month_day = ws_fy_start[5:]
+    try:
+        cand = validate_iso_date(f"{as_of_year}-{fy_month_day}", "fiscal_year_start")
+    except ValueError:
+        cand = f"{as_of_year}-02-28"
+    if cand <= as_of_date:
+        return cand
+    return _shift_iso_date_years(cand, -1)
+
+
 # ---------------- 1. Date-Range Profit & Loss (Book vs. Tax) ----------------
 
 
 def profit_and_loss(
     slug_or_db: Union[str, Path],
     *,
-    start_date: str,
-    end_date: str,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
     fund_code: Optional[str] = None,
     data_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """
     Date-range Profit & Loss statement (`start_date <= entry_date <= end_date`)
     excluding budgetary accounts, with side-by-side Book and Tax-Deductible columns.
+    When `start_date` or `end_date` are omitted, defaults to the workspace's configured
+    fiscal year bounds.
     """
-    sdate = validate_iso_date(start_date, "start_date")
-    edate = validate_iso_date(end_date, "end_date")
-    if sdate > edate:
-        raise ValueError(f"start_date ({sdate}) must be <= end_date ({edate}).")
-
     con, db_path, resolved_slug = _open_ro(slug_or_db, data_dir=data_dir)
     try:
+        if start_date is None or end_date is None:
+            _, fy_start, fy_end = _resolve_report_fiscal_period(
+                con, resolved_slug, data_dir=data_dir
+            )
+            sdate = validate_iso_date(start_date, "start_date") if start_date is not None else fy_start
+            edate = validate_iso_date(end_date, "end_date") if end_date is not None else fy_end
+        else:
+            sdate = validate_iso_date(start_date, "start_date")
+            edate = validate_iso_date(end_date, "end_date")
+        if sdate > edate:
+            raise ValueError(f"start_date ({sdate}) must be <= end_date ({edate}).")
+
         smb = has_smb_schema(con)
         tax_map = _load_tax_map(con, smb)
 
@@ -337,7 +405,7 @@ def profit_and_loss(
 def balance_sheet(
     slug_or_db: Union[str, Path],
     *,
-    as_of: str,
+    as_of: Optional[str] = None,
     fiscal_year_start: Optional[str] = None,
     fund_code: Optional[str] = None,
     data_dir: Optional[Path] = None,
@@ -347,18 +415,27 @@ def balance_sheet(
       - `prior_years_retained_earnings_cents`: net P&L strictly `< fiscal_year_start`
       - `current_year_net_income_cents`: net P&L in `[fiscal_year_start, as_of]`
       - Verifies `total_assets_cents == total_liabilities_and_equity_cents`.
+    When `as_of` or `fiscal_year_start` are omitted, respects the workspace's
+    configured fiscal year bounds.
     """
-    as_of_date = validate_iso_date(as_of, "as_of")
-    fy_start = (
-        validate_iso_date(fiscal_year_start, "fiscal_year_start")
-        if fiscal_year_start is not None
-        else f"{as_of_date[:4]}-01-01"
-    )
-    if fy_start > as_of_date:
-        raise ValueError(f"fiscal_year_start ({fy_start}) must be <= as_of ({as_of_date}).")
-
     con, db_path, resolved_slug = _open_ro(slug_or_db, data_dir=data_dir)
     try:
+        if as_of is None or fiscal_year_start is None:
+            _, ws_fy_start, ws_fy_end = _resolve_report_fiscal_period(
+                con, resolved_slug, data_dir=data_dir
+            )
+            as_of_date = validate_iso_date(as_of, "as_of") if as_of is not None else ws_fy_end
+            fy_start = (
+                validate_iso_date(fiscal_year_start, "fiscal_year_start")
+                if fiscal_year_start is not None
+                else _resolve_fy_start_for_as_of(as_of_date, ws_fy_start, ws_fy_end)
+            )
+        else:
+            as_of_date = validate_iso_date(as_of, "as_of")
+            fy_start = validate_iso_date(fiscal_year_start, "fiscal_year_start")
+        if fy_start > as_of_date:
+            raise ValueError(f"fiscal_year_start ({fy_start}) must be <= as_of ({as_of_date}).")
+
         smb = has_smb_schema(con)
 
         # Balance-sheet accounts cumulative through as_of
@@ -530,12 +607,15 @@ def balance_sheet(
 def schedule_c_lead_sheet(
     slug: str,
     *,
-    tax_year: int = 2026,
+    tax_year: Optional[int] = None,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
     fund_code: Optional[str] = None,
     data_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """
-    IRS Form 1040 Schedule C CPA Lead Sheet for `tax_year` (`YYYY-01-01` .. `YYYY-12-31`).
+    IRS Form 1040 Schedule C CPA Lead Sheet for `tax_year` (respecting workspace
+    fiscal year bounds when `start_date`/`end_date` are omitted).
 
     Groups mapped accounts by `SCHEDULE_C_LINES` (Part I Income, Part III COGS,
     Part II Expenses Lines 8-26, Part V Line 27a itemized per account), computes exact
@@ -543,12 +623,18 @@ def schedule_c_lead_sheet(
     to Line 31 tentative profit, and reports Owner Equity activity in a separate memo
     section so equity never pollutes Schedule C.
     """
-    year = _validate_tax_year(tax_year, require_supported=False)
-    start_date = f"{year}-01-01"
-    end_date = f"{year}-12-31"
-
     con, db_path, resolved_slug = _open_ro(slug, data_dir=data_dir)
     try:
+        year, fy_start, fy_end = _resolve_report_fiscal_period(
+            con, resolved_slug, tax_year=tax_year, data_dir=data_dir
+        )
+        sdate = validate_iso_date(start_date, "start_date") if start_date is not None else fy_start
+        edate = validate_iso_date(end_date, "end_date") if end_date is not None else fy_end
+        if sdate > edate:
+            raise ValueError(f"start_date ({sdate}) must be <= end_date ({edate}).")
+        start_date = sdate
+        end_date = edate
+
         smb = has_smb_schema(con)
         tax_map = _load_tax_map(con, smb)
 
@@ -1140,20 +1226,32 @@ def _aggregate_entity_rows(
 def form_1120s_lead_sheet(
     slug: str,
     *,
-    tax_year: int = 2026,
+    tax_year: Optional[int] = None,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
     fund_code: Optional[str] = None,
     data_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """
-    IRS Form 1120-S (S-Corporation) CPA Lead Sheet for `tax_year` (`YYYY-01-01` .. `YYYY-12-31`).
+    IRS Form 1120-S (S-Corporation) CPA Lead Sheet for `tax_year` (respecting
+    workspace fiscal year bounds when `start_date`/`end_date` are omitted).
 
     Includes Page 1 Income (Lines 1a-6), Deductions (Lines 7-20, highlighting Officer Compensation
     on Line 7), Line 21 Ordinary Business Income (Loss), Schedule M-1 Book-to-Tax Bridge
     (50% meals IRC § 274(n), 0% penalties IRC § 162(f)), and Shareholder Distributions / AAA Memo.
     """
-    year = _validate_tax_year(tax_year, require_supported=False)
-    start_date = f"{year}-01-01"
-    end_date = f"{year}-12-31"
+    con_tmp, _, slug_tmp = _open_ro(slug, data_dir=data_dir)
+    try:
+        year, fy_start, fy_end = _resolve_report_fiscal_period(
+            con_tmp, slug_tmp, tax_year=tax_year, data_dir=data_dir
+        )
+    finally:
+        con_tmp.close()
+    sdate = validate_iso_date(start_date, "start_date") if start_date is not None else fy_start
+    edate = validate_iso_date(end_date, "end_date") if end_date is not None else fy_end
+    if sdate > edate:
+        raise ValueError(f"start_date ({sdate}) must be <= end_date ({edate}).")
+    start_date, end_date = sdate, edate
     db_path, resolved_slug, smb, tax_map, ext_meta, rows, _ = _query_lead_sheet_rows(
         slug, start_date=start_date, end_date=end_date, fund_code=fund_code, data_dir=data_dir
     )
@@ -1327,20 +1425,32 @@ def form_1120s_lead_sheet(
 def form_1065_lead_sheet(
     slug: str,
     *,
-    tax_year: int = 2026,
+    tax_year: Optional[int] = None,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
     fund_code: Optional[str] = None,
     data_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """
-    IRS Form 1065 (Partnership) CPA Lead Sheet for `tax_year` (`YYYY-01-01` .. `YYYY-12-31`).
+    IRS Form 1065 (Partnership) CPA Lead Sheet for `tax_year` (respecting
+    workspace fiscal year bounds when `start_date`/`end_date` are omitted).
 
     Includes Page 1 Income (Lines 1a-8), Deductions (Lines 9-21, highlighting Guaranteed Payments
     to Partners on Line 10), Line 22 Ordinary Business Income (Loss), Schedule M-1 Book-to-Tax Bridge,
     and Partner Capital / Schedule M-2 Memo.
     """
-    year = _validate_tax_year(tax_year, require_supported=False)
-    start_date = f"{year}-01-01"
-    end_date = f"{year}-12-31"
+    con_tmp, _, slug_tmp = _open_ro(slug, data_dir=data_dir)
+    try:
+        year, fy_start, fy_end = _resolve_report_fiscal_period(
+            con_tmp, slug_tmp, tax_year=tax_year, data_dir=data_dir
+        )
+    finally:
+        con_tmp.close()
+    sdate = validate_iso_date(start_date, "start_date") if start_date is not None else fy_start
+    edate = validate_iso_date(end_date, "end_date") if end_date is not None else fy_end
+    if sdate > edate:
+        raise ValueError(f"start_date ({sdate}) must be <= end_date ({edate}).")
+    start_date, end_date = sdate, edate
     db_path, resolved_slug, smb, tax_map, ext_meta, rows, _ = _query_lead_sheet_rows(
         slug, start_date=start_date, end_date=end_date, fund_code=fund_code, data_dir=data_dir
     )
@@ -1607,7 +1717,9 @@ def _summarize_schedule_e_agg(agg: Dict[str, Any]) -> Dict[str, Any]:
 def schedule_e_lead_sheet(
     slug: str,
     *,
-    tax_year: int = 2026,
+    tax_year: Optional[int] = None,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
     fund_code: Optional[str] = None,
     data_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
@@ -1618,9 +1730,18 @@ def schedule_e_lead_sheet(
     and a combined Schedule E summary with Book-to-Tax M-1 bridge, depreciation line (Line 18),
     and Owner Equity memo.
     """
-    year = _validate_tax_year(tax_year, require_supported=False)
-    start_date = f"{year}-01-01"
-    end_date = f"{year}-12-31"
+    con_tmp, _, slug_tmp = _open_ro(slug, data_dir=data_dir)
+    try:
+        year, fy_start, fy_end = _resolve_report_fiscal_period(
+            con_tmp, slug_tmp, tax_year=tax_year, data_dir=data_dir
+        )
+    finally:
+        con_tmp.close()
+    sdate = validate_iso_date(start_date, "start_date") if start_date is not None else fy_start
+    edate = validate_iso_date(end_date, "end_date") if end_date is not None else fy_end
+    if sdate > edate:
+        raise ValueError(f"start_date ({sdate}) must be <= end_date ({edate}).")
+    start_date, end_date = sdate, edate
     db_path, resolved_slug, smb, tax_map, ext_meta, rows_by_fund, fund_names = _query_lead_sheet_rows(
         slug,
         start_date=start_date,
@@ -1754,7 +1875,9 @@ def schedule_e_lead_sheet(
 def entity_lead_sheet(
     slug: str,
     *,
-    tax_year: int = 2026,
+    tax_year: Optional[int] = None,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
     fund_code: Optional[str] = None,
     template: Optional[str] = None,
     data_dir: Optional[Path] = None,
@@ -1776,15 +1899,45 @@ def entity_lead_sheet(
 
     canon = canonical_template_name(resolved_template or "schedule-c-cash")
     if canon == "s-corp-1120s":
-        return form_1120s_lead_sheet(slug, tax_year=tax_year, fund_code=fund_code, data_dir=data_dir)
+        return form_1120s_lead_sheet(
+            slug, tax_year=tax_year, start_date=start_date, end_date=end_date, fund_code=fund_code, data_dir=data_dir
+        )
     if canon == "partnership-1065":
-        return form_1065_lead_sheet(slug, tax_year=tax_year, fund_code=fund_code, data_dir=data_dir)
+        return form_1065_lead_sheet(
+            slug, tax_year=tax_year, start_date=start_date, end_date=end_date, fund_code=fund_code, data_dir=data_dir
+        )
     if canon == "schedule-e-rental":
-        return schedule_e_lead_sheet(slug, tax_year=tax_year, fund_code=fund_code, data_dir=data_dir)
-    return schedule_c_lead_sheet(slug, tax_year=tax_year, fund_code=fund_code, data_dir=data_dir)
+        return schedule_e_lead_sheet(
+            slug, tax_year=tax_year, start_date=start_date, end_date=end_date, fund_code=fund_code, data_dir=data_dir
+        )
+    return schedule_c_lead_sheet(
+        slug, tax_year=tax_year, start_date=start_date, end_date=end_date, fund_code=fund_code, data_dir=data_dir
+    )
 
 
 # ---------------- 4. General Ledger Drill-Down Detail ----------------
+
+
+def format_source_citation(
+    filename: Optional[str],
+    page: Optional[int] = None,
+    row_index: Optional[int] = None,
+) -> Optional[str]:
+    """
+    Format a deterministic source-lineage citation for a GL row or bank transaction:
+      - `filename#p{page}` when `page` is present (e.g. `stmt.pdf#p3`)
+      - `filename#r{row_index}` when `page` is absent and `row_index` is present (e.g. `file.csv#r2`)
+      - `filename` when neither `page` nor `row_index` is present
+      - `None` when `filename` is blank/None
+    """
+    clean_name = str(filename or "").strip()
+    if not clean_name:
+        return None
+    if page is not None and not isinstance(page, bool):
+        return f"{clean_name}#p{int(page)}"
+    if row_index is not None and not isinstance(row_index, bool):
+        return f"{clean_name}#r{int(row_index)}"
+    return clean_name
 
 
 def general_ledger_detail(
@@ -1861,6 +2014,7 @@ def general_ledger_detail(
                     "net_cents": 0,
                     "net_amount": 0.0,
                     "net_formatted": "$0.00",
+                    "source_citations": [],
                     "lines": [],
                 }
             placeholders = ",".join("?" for _ in matching_codes)
@@ -1872,6 +2026,13 @@ def general_ledger_detail(
 
         links_by_entry: Dict[int, List[Dict[str, Any]]] = {}
         if smb and rows:
+            bt_cols = {r[1] for r in con.execute("PRAGMA table_info(bank_txns)").fetchall()}
+            page_col_sql = "bt.source_page" if "source_page" in bt_cols else "NULL"
+            row_col_sql = (
+                "COALESCE(bt.source_row_index, bt.row_num)"
+                if "source_row_index" in bt_cols
+                else "bt.row_num"
+            )
             entry_ids = sorted({int(r["entry_id"]) for r in rows})
             # Fetch in chunks of 500 to stay well within SQLite variable limits
             for i in range(0, len(entry_ids), 500):
@@ -1879,21 +2040,34 @@ def general_ledger_detail(
                 ph = ",".join("?" for _ in chunk)
                 link_rows = con.execute(
                     f"""
-                    SELECT el.entry_id, el.bank_txn_id, el.source_document_id, el.vendor_id, el.link_type,
+                    SELECT el.entry_id, el.bank_txn_id,
+                           COALESCE(el.source_document_id, ib.source_document_id) AS source_document_id,
+                           el.vendor_id, el.link_type,
                            bt.raw_description, bt.norm_payee, bt.signed_cents, bt.txn_date AS bank_txn_date,
+                           {page_col_sql} AS source_page,
+                           {row_col_sql} AS source_row_index,
                            v.name AS vendor_name,
-                           sd.filename AS source_filename
+                           COALESCE(sd.filename, bsd.filename) AS source_filename
                     FROM entry_links el
                     LEFT JOIN bank_txns bt ON bt.id = el.bank_txn_id
+                    LEFT JOIN import_batches ib ON ib.id = bt.batch_id
                     LEFT JOIN vendors v ON v.id = el.vendor_id
                     LEFT JOIN source_documents sd ON sd.id = el.source_document_id
+                    LEFT JOIN source_documents bsd ON bsd.id = ib.source_document_id
                     WHERE el.entry_id IN ({ph})
                     ORDER BY el.id ASC
                     """,
                     chunk,
                 ).fetchall()
                 for lr in link_rows:
-                    links_by_entry.setdefault(int(lr["entry_id"]), []).append(dict(lr))
+                    ld = dict(lr)
+                    ld["source_file"] = ld.get("source_filename")
+                    ld["source_citation"] = format_source_citation(
+                        ld.get("source_filename"),
+                        ld.get("source_page"),
+                        ld.get("source_row_index"),
+                    )
+                    links_by_entry.setdefault(int(lr["entry_id"]), []).append(ld)
     finally:
         con.close()
 
@@ -1923,6 +2097,28 @@ def general_ledger_detail(
             None,
         )
         source_filename = next((lk["source_filename"] for lk in elinks if lk.get("source_filename")), None)
+        lineage_link = next(
+            (
+                lk
+                for lk in elinks
+                if lk.get("bank_txn_id") is not None
+                and (
+                    lk.get("source_filename")
+                    or lk.get("source_page") is not None
+                    or lk.get("source_row_index") is not None
+                )
+            ),
+            None,
+        )
+        if lineage_link is None:
+            lineage_link = next(
+                (lk for lk in elinks if lk.get("source_filename")),
+                {},
+            )
+        source_file = lineage_link.get("source_filename") or source_filename
+        source_page = lineage_link.get("source_page")
+        source_row_index = lineage_link.get("source_row_index")
+        source_citation = format_source_citation(source_file, source_page, source_row_index)
 
         acct_tmap = tax_map.get(r["account_code"])
         line_tax_line = str(acct_tmap["tax_line"]) if acct_tmap else None
@@ -1955,12 +2151,19 @@ def general_ledger_detail(
                 "vendor_name": vendor_name,
                 "source_document_id": source_document_id,
                 "source_filename": source_filename,
+                "source_file": source_file,
+                "source_page": source_page,
+                "source_row_index": source_row_index,
+                "source_citation": source_citation,
                 "link_type": primary.get("link_type"),
                 "links": elinks,
             }
         )
 
     net_cents = tot_dr - tot_cr
+    source_citations = sorted(
+        {str(ln["source_citation"]) for ln in out_lines if ln.get("source_citation")}
+    )
     return {
         "slug": resolved_slug,
         "db_path": str(db_path),
@@ -1980,6 +2183,7 @@ def general_ledger_detail(
         "net_cents": net_cents,
         "net_amount": from_cents(net_cents),
         "net_formatted": _fmt_cents(net_cents),
+        "source_citations": source_citations,
         "lines": out_lines,
     }
 
@@ -2015,7 +2219,7 @@ def estimate_1040_es_safe_harbor(
         return int((Decimal(int(raw_cents)) * ann_factor).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
 
     all_lines_by_key = {
-        str(ln.get("key") or ""): int(ln.get("tax_cents") or 0)
+        str(ln.get("tax_line") or ln.get("key") or ""): int(ln.get("tax_cents") or 0)
         for ln in (lead.get("all_lines") or lead.get("lines") or [])
     }
 
@@ -2044,7 +2248,7 @@ def estimate_1040_es_safe_harbor(
             sum(
                 int(ln.get("tax_cents") or 0)
                 for ln in (lead.get("lines") or [])
-                if str(ln.get("key") or "") == "L26_wages"
+                if str(ln.get("tax_line") or ln.get("key") or "") == "L26_wages"
             ),
         )
 
@@ -2118,7 +2322,7 @@ def estimate_1040_es_safe_harbor(
         deductible_half_se_cents = 0
         projected_agi_cents = w2_wages_cents + projected_profit_cents
         qbi_base_cents = max(0, projected_profit_cents)
-        if lead.get("equity_aaa_memo", {}).get("reasonable_compensation_review_flag"):
+        if lead.get("shareholder_equity_memo", {}).get("reasonable_compensation_review_flag"):
             advisories.append(
                 "S-Corp Reasonable Compensation Warning (Rev. Rul. 74-44): Shareholder distributions (3200) were paid "
                 "with $0.00 Officer Compensation (Line 7 / 6070). Confirm reasonable W-2 officer salary before relying on SE-exempt K-1 flow-through."
@@ -2524,8 +2728,8 @@ def firm_overview_dashboard(data_dir: Optional[Path] = None) -> Dict[str, Any]:
 
 def cash_flow_direct(
     slug_or_db: Union[str, Path],
-    start_date: str,
-    end_date: str,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
     *,
     fund_code: Optional[str] = None,
     data_dir: Optional[Path] = None,
@@ -2541,13 +2745,20 @@ def cash_flow_direct(
       Pure cash-to-cash transfers (e.g., Checking <-> Savings) have `cash_delta == 0` and are
       excluded from section totals while reported in `internal_cash_transfers_excluded_count`.
     """
-    s_date = validate_iso_date(start_date, "start_date")
-    e_date = validate_iso_date(end_date, "end_date")
-    if s_date > e_date:
-        raise ValueError(f"start_date ({s_date}) cannot be after end_date ({e_date}).")
-
-    con, _, _ = _open_ro(slug_or_db, data_dir=data_dir)
+    con, _, resolved_slug = _open_ro(slug_or_db, data_dir=data_dir)
     try:
+        if start_date is None or end_date is None:
+            _, fy_start, fy_end = _resolve_report_fiscal_period(
+                con, resolved_slug, data_dir=data_dir
+            )
+            s_date = validate_iso_date(start_date, "start_date") if start_date is not None else fy_start
+            e_date = validate_iso_date(end_date, "end_date") if end_date is not None else fy_end
+        else:
+            s_date = validate_iso_date(start_date, "start_date")
+            e_date = validate_iso_date(end_date, "end_date")
+        if s_date > e_date:
+            raise ValueError(f"start_date ({s_date}) cannot be after end_date ({e_date}).")
+
         smb = has_smb_schema(con)
         acct_rows = con.execute(
             "SELECT code, name, acct_type FROM accounts ORDER BY code ASC"

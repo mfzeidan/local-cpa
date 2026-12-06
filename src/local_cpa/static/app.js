@@ -15,6 +15,8 @@
     visibleGroups: [],
     selectedGroupIdx: 0,
     expandedGroups: new Set(),
+    routineCollapsed: true,
+    receiptPreviewCache: {},
     calcMeta: {},
     chatHistory: [],
     pendingRuleGroup: null,
@@ -606,51 +608,170 @@
     }
   }
 
-  function renderReviewQueue() {
-    const data = STATE.queueData;
-    if (!data) return;
+  function exceptionBucketBadge(bucket) {
+    if (bucket === "guardrail_block") return '<span class="badge-err">Guardrail</span>';
+    if (bucket === "category_drift") return '<span class="badge-warn">Category Drift</span>';
+    if (bucket === "low_confidence") return '<span class="badge-purple">Low Confidence</span>';
+    if (bucket === "uncategorized") return '<span class="badge-muted">Uncategorized</span>';
+    return '<span class="badge-ok">Routine Match</span>';
+  }
 
-    const c = data.counts_by_status || {};
-    $("ready-count-badge").textContent = String(c.ready || 0);
-    $("queue-status-counts").innerHTML =
-      '<span class="badge-warn">Needs Review: ' + esc(c.needs_review || 0) + "</span>" +
-      '<span class="badge-info">Ready: ' + esc(c.ready || 0) + "</span>" +
-      '<span class="badge-err">Ask Client: ' + esc(c.ask_client || 0) + "</span>" +
-      '<span class="badge-ok">Posted: ' + esc(c.posted || 0) + "</span>" +
-      '<span class="badge-muted">Excluded: ' + esc(c.excluded_dup || 0) + "</span>";
-
-    const search = ($("queue-search").value || "").trim().toLowerCase();
-    const groups = (data.groups || []).filter((g) => {
-      if (!search) return true;
-      if ((g.norm_payee || "").toLowerCase().includes(search)) return true;
-      return (g.transactions || []).some((t) => (t.raw_description || "").toLowerCase().includes(search));
-    });
-    STATE.visibleGroups = groups;
-    if (STATE.selectedGroupIdx >= groups.length) {
-      STATE.selectedGroupIdx = Math.max(0, groups.length - 1);
+  async function loadReceiptDataUrl(receiptId) {
+    if (!STATE.activeSlug || !receiptId) return null;
+    const cacheKey = STATE.activeSlug + "|" + receiptId;
+    if (STATE.receiptPreviewCache[cacheKey]) {
+      return STATE.receiptPreviewCache[cacheKey];
     }
+    const url = "/api/smb/receipts/file?slug=" + encodeURIComponent(STATE.activeSlug) + "&receipt_id=" + encodeURIComponent(receiptId);
+    const resp = await fetch(url, {
+      headers: { "X-LocalCPA-Token": SESSION_TOKEN },
+    });
+    if (!resp.ok) return null;
+    const blob = await resp.blob();
+    const dataUrl = await new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ""));
+      reader.onerror = () => reject(new Error("Failed to read receipt preview"));
+      reader.readAsDataURL(blob);
+    });
+    STATE.receiptPreviewCache[cacheKey] = dataUrl;
+    return dataUrl;
+  }
 
-    const box = $("review-queue-container");
-    if (!groups.length) {
-      box.innerHTML = '<p class="hint">No transaction groups match the current filter.</p>';
+  async function openReceiptFile(receiptId, filename) {
+    if (!STATE.activeSlug || !receiptId) return;
+    try {
+      const url = "/api/smb/receipts/file?slug=" + encodeURIComponent(STATE.activeSlug) + "&receipt_id=" + encodeURIComponent(receiptId);
+      const resp = await fetch(url, {
+        headers: { "X-LocalCPA-Token": SESSION_TOKEN },
+      });
+      if (!resp.ok) {
+        throw new Error("Could not load receipt file (" + resp.status + ")");
+      }
+      const blob = await resp.blob();
+      const objUrl = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = objUrl;
+      a.target = "_blank";
+      a.rel = "noopener noreferrer";
+      a.download = filename || ("receipt_" + receiptId);
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(objUrl), 5000);
+    } catch (err) {
+      setInlineError("queue-action-error", err.message);
+    }
+  }
+
+  function renderEvidencePane() {
+    const pane = $("review-evidence-pane");
+    if (!pane) return;
+    const g = getSelectedGroup();
+    if (!g) {
+      pane.innerHTML =
+        '<div class="evidence-pane-head"><div><div class="evidence-pane-title">Side-by-Side Evidence</div>' +
+        '<div class="hint">Select any payee group to inspect raw bank memos, source citations, drift history, and attached receipts.</div></div></div>';
       return;
     }
 
-    syncAccountPickerToSelected();
+    const acctLabel = g.suggested_account_code
+      ? (g.suggested_account_code + (g.suggested_account_name ? " " + g.suggested_account_name : ""))
+      : "Uncategorized";
+    const ev = g.evidence || {};
+    const receipts = ev.receipts || [];
+    const txns = g.transactions || [];
 
-    let html = "<table><thead><tr><th>Payee Group</th><th class=\"num\">Txns</th><th class=\"num\">Net Amount</th><th>Suggested GL</th><th>Provenance &amp; Guardrails</th><th>Status</th><th>Actions</th></tr></thead><tbody>";
+    let html =
+      '<div class="evidence-pane-head">' +
+      '<div><div class="evidence-pane-title">' + esc(g.norm_payee) + "</div>" +
+      '<div class="hint">' + esc(g.txn_count) + " txn(s) · Net <strong>" + esc(fmtCents(g.net_cents)) + "</strong> · Suggested: <code>" + esc(acctLabel) + "</code></div></div>" +
+      "<div>" + exceptionBucketBadge(g.exception_bucket) + "</div>" +
+      "</div>";
 
-    groups.forEach((g, idx) => {
+    if (g.category_drift && g.drift_summary) {
+      html += '<div class="drift-banner">⚠ Category Drift: ' + esc(g.drift_summary) + "</div>";
+    }
+
+    if ((g.guardrail_flags && g.guardrail_flags.length) || g.has_de_minimis_flag || g.status === "ask_client") {
+      html += '<div class="evidence-section"><div class="evidence-section-label">Guardrails &amp; Flags</div><div class="btn-row">';
+      if (g.status === "ask_client") html += '<span class="badge-err">Awaiting Client Answer</span>';
+      if (g.has_de_minimis_flag) html += '<span class="badge-warn">&ge;$2,500 De Minimis Review</span>';
+      (g.guardrail_flags || []).forEach((fl) => {
+        html += '<span class="badge-warn">' + esc(fl) + "</span>";
+      });
+      html += "</div></div>";
+    }
+
+    html += '<div class="evidence-section"><div class="evidence-section-label">Raw Bank Memo &amp; Source Lineage</div>';
+    const shownTxns = txns.slice(0, 5);
+    shownTxns.forEach((t) => {
+      const tev = t.evidence || {};
+      const cit = tev.source_citation || "";
+      html +=
+        '<div class="evidence-txn-card">' +
+        '<div class="evidence-txn-meta"><span>#' + esc(t.bank_txn_id) + " · " + esc(t.txn_date) + " · <code>" + esc(t.bank_account_code) + "</code></span><strong>" + esc(fmtCents(t.signed_cents)) + "</strong></div>" +
+        '<div class="evidence-memo">' + esc(tev.raw_memo || t.raw_description || "") + "</div>" +
+        (cit ? '<div class="evidence-citation" title="Source lineage citation">' + esc(cit) + "</div>" : "") +
+        (t.client_question ? '<div class="reason-sub">Client Q: ' + esc(t.client_question) + "</div>" : "") +
+        (t.client_answer ? '<div class="reason-sub">Client A: ' + esc(t.client_answer) + "</div>" : "") +
+        "</div>";
+    });
+    if (txns.length > shownTxns.length) {
+      html += '<div class="hint">+ ' + esc(txns.length - shownTxns.length) + " more transaction(s) in this group (expand row to view all).</div>";
+    }
+    html += "</div>";
+
+    html += '<div class="evidence-section"><div class="evidence-section-label">Attached Receipts (' + esc(receipts.length) + ")</div>";
+    if (!receipts.length) {
+      html += '<div class="hint">No receipts attached to this group yet.</div>';
+    } else {
+      receipts.forEach((rc) => {
+        const isImg = rc.mime_type === "image/png" || rc.mime_type === "image/jpeg";
+        const amtTxt = rc.amount_cents != null ? fmtCents(rc.amount_cents) : "—";
+        html +=
+          '<div class="receipt-evidence-card">' +
+          '<div class="evidence-txn-meta"><strong>' + esc(rc.filename) + "</strong><span>" + esc(amtTxt) + "</span></div>" +
+          '<div class="hint">' + esc(rc.mime_type || "file") +
+          (rc.receipt_date ? " · " + esc(rc.receipt_date) : "") +
+          (rc.vendor_hint ? " · " + esc(rc.vendor_hint) : "") + "</div>" +
+          (rc.note ? '<div class="reason-sub">' + esc(rc.note) + "</div>" : "") +
+          (isImg ? '<img class="receipt-thumb hidden" data-receipt-preview-id="' + esc(rc.receipt_id) + '" alt="' + esc(rc.filename) + '" />' : "") +
+          '<div class="mt-10"><button type="button" class="btn btn-sec btn-xs" data-action="open-receipt-file" data-receipt-id="' + esc(rc.receipt_id) + '" data-receipt-filename="' + esc(rc.filename) + '">Open / Download</button></div>' +
+          "</div>";
+      });
+    }
+    html += "</div>";
+
+    pane.innerHTML = html;
+
+    // Hydrate inline image previews via authenticated fetch -> data: URL (CSP-safe)
+    pane.querySelectorAll("img[data-receipt-preview-id]").forEach((img) => {
+      const rid = img.getAttribute("data-receipt-preview-id");
+      loadReceiptDataUrl(rid).then((dataUrl) => {
+        if (dataUrl && img.isConnected) {
+          img.src = dataUrl;
+          img.classList.remove("hidden");
+        }
+      }).catch(() => {});
+    });
+  }
+
+  function renderGroupTableHtml(entries) {
+    let html = "<table><thead><tr><th>Payee Group</th><th>Priority</th><th class=\"num\">Txns</th><th class=\"num\">Net Amount</th><th>Suggested GL</th><th>Provenance &amp; Guardrails</th><th>Status</th><th>Actions</th></tr></thead><tbody>";
+
+    entries.forEach(({ group: g, idx }) => {
       const key = g.norm_payee + "|" + g.status;
       const isSel = idx === STATE.selectedGroupIdx;
       const isExp = STATE.expandedGroups.has(key);
       const arrow = isExp ? "▾" : "▸";
       const hasRepeat = (g.transactions || []).some((t) => t.within_batch_repeat);
       const confTxt = g.confidence != null ? " · " + Math.round(Number(g.confidence) * 100) + "%" : "";
+      const rcCount = ((g.evidence && g.evidence.receipts) || []).length;
 
       let flagsHtml = "";
       if (g.has_prior_month_drift) {
-        flagsHtml += ' <span class="badge-warn">Drift vs Prior (' + esc(g.prior_posted_account_code || "?") + ")</span>";
+        flagsHtml += ' <span class="badge-warn">Drift vs Prior (' + esc(g.drift_prior_account || g.prior_posted_account_code || "?") + ")</span>";
       }
       if (g.has_de_minimis_flag) {
         flagsHtml += ' <span class="badge-warn">$2,500 De Minimis</span>';
@@ -661,6 +782,9 @@
       if (g.paired_count > 0) {
         flagsHtml += ' <span class="badge-ok">Paired XFER (' + esc(g.paired_count) + ")</span>";
       }
+      if (rcCount > 0) {
+        flagsHtml += ' <span class="badge-info">Receipt (' + esc(rcCount) + ")</span>";
+      }
       (g.guardrail_flags || []).forEach((fl) => {
         flagsHtml += ' <span class="badge-warn">' + esc(fl) + "</span>";
       });
@@ -668,10 +792,12 @@
       const canAct = g.status !== "posted";
       html += '<tr class="group-row' + (isSel ? " selected" : "") + '" data-group-idx="' + idx + '">' +
         '<td><button type="button" class="btn btn-sec btn-xs" data-action="toggle-expand" data-group-idx="' + idx + '">' + arrow + "</button> <strong>" + esc(g.norm_payee) + "</strong></td>" +
+        "<td>" + exceptionBucketBadge(g.exception_bucket) + "</td>" +
         '<td class="num">' + esc(g.txn_count) + "</td>" +
         '<td class="num">' + esc(fmtCents(g.net_cents)) + "</td>" +
         "<td><code>" + esc(g.suggested_account_code || "—") + "</code></td>" +
         "<td>" + sourceBadge(g.suggestion_source) + '<span class="hint">' + esc(confTxt) + "</span>" + flagsHtml +
+        (g.category_drift && g.drift_summary ? '<div class="reason-sub">' + esc(g.drift_summary) + "</div>" : "") +
         (g.reason ? '<div class="reason-sub">' + esc(g.reason) + "</div>" : "") + "</td>" +
         "<td>" + statusBadge(g.status) + "</td>" +
         '<td><div class="btn-row">' +
@@ -686,14 +812,15 @@
         "</div></td></tr>";
 
       if (isExp) {
-        html += '<tr class="detail-row"><td colspan="7"><table class="detail-table"><thead><tr><th>ID</th><th>Date</th><th>Acct</th><th>Raw Statement Description</th><th class="num">Amount</th><th>Flags / Notes</th><th>Row Actions</th></tr></thead><tbody>';
+        html += '<tr class="detail-row"><td colspan="8"><table class="detail-table"><thead><tr><th>ID</th><th>Date</th><th>Acct</th><th>Raw Statement Description</th><th class="num">Amount</th><th>Flags / Notes</th><th>Row Actions</th></tr></thead><tbody>';
         (g.transactions || []).forEach((t) => {
           let rowFlags = "";
-          if (t.prior_month_drift) rowFlags += ' <span class="badge-warn">Drift vs ' + esc(t.prior_posted_account_code || "?") + "</span>";
+          if (t.category_drift || t.prior_month_drift) rowFlags += ' <span class="badge-warn">Drift vs ' + esc(t.drift_prior_account || t.prior_posted_account_code || "?") + "</span>";
           if (t.de_minimis_flag) rowFlags += ' <span class="badge-warn">&ge;$2,500</span>';
           if (t.within_batch_repeat) rowFlags += ' <span class="badge-info">Repeat #' + esc(t.duplicate_ordinal) + "</span>";
           if (t.paired_bank_txn_id) rowFlags += ' <span class="badge-ok">Paired #' + esc(t.paired_bank_txn_id) + "</span>";
           if (t.splits && t.splits.length) rowFlags += ' <span class="badge-info">Split (' + esc(t.splits.length) + ")</span>";
+          if (t.evidence && t.evidence.source_citation) rowFlags += ' <span class="evidence-citation">' + esc(t.evidence.source_citation) + "</span>";
           if (t.client_question) rowFlags += '<div class="reason-sub">Q: ' + esc(t.client_question) + "</div>";
           html += "<tr><td>#" + esc(t.bank_txn_id) + "</td><td>" + esc(t.txn_date) + "</td><td><code>" + esc(t.bank_account_code) + "</code></td><td>" + esc(t.raw_description) + "</td>" +
             '<td class="num">' + esc(fmtCents(t.signed_cents)) + "</td><td>" + rowFlags + "</td><td><div class=\"btn-row\">" +
@@ -709,7 +836,82 @@
     });
 
     html += "</tbody></table>";
+    return html;
+  }
+
+  function renderReviewQueue() {
+    const data = STATE.queueData;
+    if (!data) return;
+
+    const c = data.counts_by_status || {};
+    const ec = data.exception_counts || {};
+    $("ready-count-badge").textContent = String(c.ready || 0);
+    let countsHtml =
+      '<span class="badge-warn">Needs Review: ' + esc(c.needs_review || 0) + "</span>" +
+      '<span class="badge-info">Ready: ' + esc(c.ready || 0) + "</span>" +
+      '<span class="badge-err">Ask Client: ' + esc(c.ask_client || 0) + "</span>" +
+      '<span class="badge-ok">Posted: ' + esc(c.posted || 0) + "</span>" +
+      '<span class="badge-muted">Excluded: ' + esc(c.excluded_dup || 0) + "</span>";
+    if (ec.guardrail_block) countsHtml += ' <span class="badge-err">Guardrail: ' + esc(ec.guardrail_block) + "</span>";
+    if (ec.category_drift) countsHtml += ' <span class="badge-warn">Drift: ' + esc(ec.category_drift) + "</span>";
+    if (ec.low_confidence) countsHtml += ' <span class="badge-purple">Low Conf: ' + esc(ec.low_confidence) + "</span>";
+    if (ec.uncategorized) countsHtml += ' <span class="badge-muted">Uncategorized: ' + esc(ec.uncategorized) + "</span>";
+    if (data.routine_count) countsHtml += ' <span class="badge-ok">Routine: ' + esc(data.routine_count) + "</span>";
+    $("queue-status-counts").innerHTML = countsHtml;
+
+    const search = ($("queue-search").value || "").trim().toLowerCase();
+    const groups = (data.groups || []).filter((g) => {
+      if (!search) return true;
+      if ((g.norm_payee || "").toLowerCase().includes(search)) return true;
+      return (g.transactions || []).some((t) => (t.raw_description || "").toLowerCase().includes(search));
+    });
+    STATE.visibleGroups = groups;
+    if (STATE.selectedGroupIdx >= groups.length) {
+      STATE.selectedGroupIdx = Math.max(0, groups.length - 1);
+    }
+
+    const box = $("review-queue-container");
+    if (!groups.length) {
+      box.innerHTML = '<p class="hint">No transaction groups match the current filter.</p>';
+      renderEvidencePane();
+      return;
+    }
+
+    syncAccountPickerToSelected();
+
+    const exceptionEntries = [];
+    const routineEntries = [];
+    groups.forEach((g, idx) => {
+      if (g.exception_bucket === "routine_rule_match") {
+        routineEntries.push({ group: g, idx });
+      } else {
+        exceptionEntries.push({ group: g, idx });
+      }
+    });
+
+    let html = "";
+    if (exceptionEntries.length) {
+      html += '<div class="queue-section-head"><span>Exceptions Requiring Review (' + esc(exceptionEntries.length) + ")</span>" +
+        '<span class="hint">Sorted: Guardrail → Category Drift → Low Confidence → Uncategorized</span></div>';
+      html += renderGroupTableHtml(exceptionEntries);
+    }
+
+    if (routineEntries.length) {
+      const showRoutine = !STATE.routineCollapsed || exceptionEntries.length === 0;
+      const chev = showRoutine ? "▾" : "▸";
+      html += '<div class="routine-section">' +
+        '<div class="routine-header">' +
+        '<button type="button" class="routine-toggle-btn" data-action="toggle-routine">' + chev + " Routine Rule Matches (" + esc(routineEntries.length) + ")</button>" +
+        '<button type="button" class="btn btn-primary btn-xs" data-action="bulk-approve-routine">Bulk-Approve Routine Matches</button>' +
+        "</div>";
+      if (showRoutine) {
+        html += renderGroupTableHtml(routineEntries);
+      }
+      html += "</div>";
+    }
+
     box.innerHTML = html;
+    renderEvidencePane();
   }
 
   function getSelectedGroup() {
@@ -2002,6 +2204,16 @@
       const btn = e.target.closest("button[data-action]");
       if (btn) {
         const act = btn.dataset.action;
+        if (act === "toggle-routine") {
+          STATE.routineCollapsed = !STATE.routineCollapsed;
+          renderReviewQueue();
+          return;
+        }
+        if (act === "bulk-approve-routine") {
+          const bulkBtn = $("btn-bulk-accept");
+          if (bulkBtn) bulkBtn.click();
+          return;
+        }
         if (btn.dataset.groupIdx != null) {
           const idx = parseInt(btn.dataset.groupIdx, 10);
           STATE.selectedGroupIdx = idx;
@@ -2041,6 +2253,15 @@
         renderReviewQueue();
       }
     });
+
+    const evPane = $("review-evidence-pane");
+    if (evPane) {
+      evPane.addEventListener("click", (e) => {
+        const btn = e.target.closest("button[data-action='open-receipt-file']");
+        if (!btn) return;
+        openReceiptFile(btn.dataset.receiptId, btn.dataset.receiptFilename);
+      });
+    }
 
     $("btn-pair-transfers").addEventListener("click", async () => {
       if (!STATE.activeSlug) return;

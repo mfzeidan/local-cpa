@@ -106,6 +106,11 @@ from .smb_chat_tools import (
     dispatch_smb_ask_tool,
     seed_demo_workspace,
 )
+from .client_qa import (
+    import_client_answers,
+    list_client_qa_history,
+    promote_client_answer_to_rule,
+)
 from .pdf_intake import (
     PDF_MAGIC,
     PdfIntakeDependencyError,
@@ -113,6 +118,7 @@ from .pdf_intake import (
     import_bank_pdf,
 )
 from .receipt_ocr import DEFAULT_OLLAMA_URL, ocr_receipt
+from .roll_forward import roll_forward_workspace
 from .receipts import (
     ALLOWED_RECEIPT_MIMES,
     attach_receipt,
@@ -1014,7 +1020,13 @@ def _bulk_approve_safe(
     for grp in queue["groups"]:
         src = grp.get("suggestion_source")
         acct = grp.get("suggested_account_code")
-        if src not in SAFE_BULK_SOURCES or not acct:
+        if (
+            src not in SAFE_BULK_SOURCES
+            or not acct
+            or grp.get("category_drift")
+            or grp.get("guardrail_flags")
+            or grp.get("has_de_minimis_flag")
+        ):
             skipped_groups += 1
             continue
         blocked, _reason = is_auto_approve_blocked(grp.get("norm_payee", ""))
@@ -1291,25 +1303,37 @@ def create_server(
                     )
                 elif p == "/api/smb/reports/pnl":
                     slug = _require_slug_from_qs(qs)
-                    ty = _qs_first(qs, "tax_year", "2026")
-                    sdate = _qs_first(qs, "start_date", f"{ty}-01-01")
-                    edate = _qs_first(qs, "end_date", f"{ty}-12-31")
-                    assert sdate and edate
+                    sdate = _qs_first(qs, "start_date") or None
+                    edate = _qs_first(qs, "end_date") or None
+                    if sdate is None and edate is None and _qs_first(qs, "tax_year") is not None:
+                        ty = _parse_int_strict(_qs_first(qs, "tax_year"), "tax_year")
+                        ws = get_workspace(slug, data_dir=ddir)
+                        from .workspaces import get_workspace_fiscal_period
+                        sdate, edate = get_workspace_fiscal_period(ws, tax_year=ty)
                     self._send_json(profit_and_loss(slug, start_date=sdate, end_date=edate, data_dir=ddir))
                 elif p == "/api/smb/reports/balance-sheet":
                     slug = _require_slug_from_qs(qs)
-                    ty = _qs_first(qs, "tax_year", "2026")
-                    as_of = _qs_first(qs, "as_of", f"{ty}-12-31")
-                    fy_start = _qs_first(qs, "fiscal_year_start")
-                    assert as_of
+                    as_of = _qs_first(qs, "as_of") or None
+                    fy_start = _qs_first(qs, "fiscal_year_start") or None
+                    if as_of is None and _qs_first(qs, "tax_year") is not None:
+                        ty = _parse_int_strict(_qs_first(qs, "tax_year"), "tax_year")
+                        ws = get_workspace(slug, data_dir=ddir)
+                        from .workspaces import get_workspace_fiscal_period
+                        ws_start, ws_end = get_workspace_fiscal_period(ws, tax_year=ty)
+                        as_of = ws_end
+                        if fy_start is None:
+                            fy_start = ws_start
                     self._send_json(balance_sheet(slug, as_of=as_of, fiscal_year_start=fy_start, data_dir=ddir))
                 elif p in ("/api/smb/reports/cash-flow", "/api/smb/cash-flow"):
                     slug = _require_slug_from_qs(qs)
-                    ty = _qs_first(qs, "tax_year", "2026")
-                    sdate = _qs_first(qs, "start_date", f"{ty}-01-01")
-                    edate = _qs_first(qs, "end_date", f"{ty}-12-31")
+                    sdate = _qs_first(qs, "start_date") or None
+                    edate = _qs_first(qs, "end_date") or None
+                    if sdate is None and edate is None and _qs_first(qs, "tax_year") is not None:
+                        ty = _parse_int_strict(_qs_first(qs, "tax_year"), "tax_year")
+                        ws = get_workspace(slug, data_dir=ddir)
+                        from .workspaces import get_workspace_fiscal_period
+                        sdate, edate = get_workspace_fiscal_period(ws, tax_year=ty)
                     fund = _qs_first(qs, "fund_code")
-                    assert sdate and edate
                     self._send_json(
                         cash_flow_direct(
                             slug,
@@ -1326,11 +1350,12 @@ def create_server(
                     self._send_json(trial_balance(paths.books_db, as_of=as_of))
                 elif p == "/api/smb/reports/gl":
                     slug = _require_slug_from_qs(qs)
+                    end_d = _qs_first(qs, "end_date") or _qs_first(qs, "as_of")
                     self._send_json(
                         general_ledger_detail(
                             slug,
                             start_date=_qs_first(qs, "start_date"),
-                            end_date=_qs_first(qs, "end_date"),
+                            end_date=end_d,
                             account_code=_qs_first(qs, "account_code"),
                             tax_line=_qs_first(qs, "tax_line"),
                             data_dir=ddir,
@@ -1352,6 +1377,11 @@ def create_server(
                     fmt = (_qs_first(qs, "format", "markdown") or "markdown").lower()
                     content = export_ask_client_sheet(slug, fmt=fmt, data_dir=ddir)
                     self._send_json({"slug": slug, "format": fmt, "content": content})
+                elif p == "/api/smb/qa/history":
+                    slug = _require_slug_from_qs(qs)
+                    payee_key = _qs_first(qs, "payee_key") or None
+                    rows = list_client_qa_history(slug, payee_key=payee_key, data_dir=ddir)
+                    self._send_json({"slug": slug, "history": rows, "count": len(rows)})
                 elif p == "/api/smb/reports/workpapers.xlsx":
                     from .xlsx_export import export_workpapers_xlsx
 
@@ -1387,6 +1417,53 @@ def create_server(
                                 data_dir=ddir,
                             ),
                         }
+                    )
+                elif p == "/api/smb/receipts/file":
+                    slug = _require_slug_from_qs(qs)
+                    rid = _parse_int_strict(_qs_first(qs, "receipt_id"), "receipt_id")
+                    paths = resolve_workspace_paths(slug, data_dir=ddir)
+                    con = open_workspace_ledger_ro(paths.slug, data_dir=ddir)
+                    try:
+                        if not has_smb_schema(con):
+                            raise _NotFoundError("Receipt not found.")
+                        row = con.execute(
+                            """
+                            SELECT sd.filename, sd.mime_type, sd.rel_path
+                            FROM receipt_attachments ra
+                            JOIN source_documents sd ON sd.id = ra.source_document_id
+                            WHERE ra.id = ?
+                            """,
+                            (rid,),
+                        ).fetchone()
+                    finally:
+                        con.close()
+                    if row is None:
+                        raise _NotFoundError(f"Receipt #{rid} not found.")
+                    mime_type = str(row["mime_type"] or "application/octet-stream").strip().lower()
+                    if mime_type not in ("application/pdf", "image/png", "image/jpeg"):
+                        mime_type = "application/octet-stream"
+                    docs_root = paths.documents_dir.resolve()
+                    file_path = (docs_root / str(row["rel_path"])).resolve()
+                    try:
+                        file_path.relative_to(docs_root)
+                    except ValueError as exc:
+                        raise ValueError("Receipt path escaped workspace documents directory") from exc
+                    if not file_path.is_file():
+                        raise _NotFoundError(f"Receipt file missing on disk for receipt #{rid}.")
+                    safe_fname = re.sub(r'[^A-Za-z0-9._-]', "_", str(row["filename"] or f"receipt_{rid}"))
+                    disposition = (
+                        "attachment"
+                        if mime_type in ("application/pdf", "application/octet-stream")
+                        else "inline"
+                    )
+                    self._send_bytes(
+                        file_path.read_bytes(),
+                        mime_type,
+                        extra_headers={
+                            "Content-Disposition": f'{disposition}; filename="{safe_fname}"',
+                            "Content-Security-Policy": "default-src 'none'; sandbox",
+                            "X-Frame-Options": "DENY",
+                        },
                     )
                 elif p == "/api/smb/receipts/match":
                     slug = _require_slug_from_qs(qs)
@@ -1702,9 +1779,60 @@ def create_server(
                         filing_status=str(body.get("filing_status", "single")),
                         industry=str(body.get("industry", "")),
                         ein_last4=str(body.get("ein_last4", "")),
+                        fiscal_year_start=body.get("fiscal_year_start") or None,
+                        fiscal_year_end=body.get("fiscal_year_end") or None,
                         data_dir=ddir,
                     )
                     self._send_json(res)
+                elif p == "/api/smb/roll-forward":
+                    src_slug = str(body.get("source_slug") or body.get("slug") or "").strip()
+                    if not src_slug:
+                        raise ValueError("source_slug (or slug) is required.")
+                    raw_ty = body.get("target_tax_year")
+                    tgt_ty = _parse_int_strict(raw_ty, "target_tax_year") if raw_ty is not None else None
+                    self._send_json(
+                        roll_forward_workspace(
+                            src_slug,
+                            target_slug=body.get("target_slug") or None,
+                            target_tax_year=tgt_ty,
+                            fiscal_year_start=body.get("fiscal_year_start") or None,
+                            fiscal_year_end=body.get("fiscal_year_end") or None,
+                            actor=str(body.get("actor", "cpa")),
+                            require_closed=to_bool(body.get("require_closed", False)),
+                            data_dir=ddir,
+                        )
+                    )
+                elif p == "/api/smb/qa/import":
+                    slug = _require_slug_from_body(body)
+                    csv_content = body.get("csv_content")
+                    if csv_content is None:
+                        csv_content = body.get("csv_text")
+                    if csv_content is None:
+                        raise ValueError("csv_content (or csv_text) is required.")
+                    self._send_json(
+                        import_client_answers(
+                            slug,
+                            str(csv_content),
+                            actor=str(body.get("actor", "cpa")),
+                            source_filename=str(body.get("source_filename") or "client_answers.csv"),
+                            data_dir=ddir,
+                        )
+                    )
+                elif p == "/api/smb/qa/promote":
+                    slug = _require_slug_from_body(body)
+                    qa_id = _parse_int_strict(body.get("qa_id"), "qa_id")
+                    account_code = str(body.get("account_code") or "").strip()
+                    if not account_code:
+                        raise ValueError("account_code is required.")
+                    self._send_json(
+                        promote_client_answer_to_rule(
+                            slug,
+                            qa_id,
+                            account_code,
+                            actor=str(body.get("actor", "cpa")),
+                            data_dir=ddir,
+                        )
+                    )
                 elif p == "/api/smb/bank-accounts":
                     slug = _require_slug_from_body(body)
                     opening_cents = _parse_cents_field(body, "opening_balance_cents", "opening_balance", default=0)

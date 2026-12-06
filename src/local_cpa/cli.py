@@ -3,13 +3,16 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
+import tempfile
 from pathlib import Path
 from typing import List, Optional
 
 from . import __version__, get_default_ledger_path, get_default_rag_db_path
 from .calc import TOOL_DEFINITIONS, dispatch_calc
 from .classifier import classify_uncovered_payees
+from .client_qa import import_client_answers, list_client_qa_history, promote_client_answer_to_rule
 from .corpus import fetch_public_corpus
 from .intake import audit_bank_csv, audit_gl_anomalies
 from .ledger import (
@@ -30,6 +33,7 @@ from .ledger import (
 )
 from .mcp_server import load_system_prompt, main as mcp_main
 from .packet import build_year_end_packet, get_close_readiness
+from .qb_export import export_qbd_iif, export_qbo_journal_csv
 from .rag import ingest_path, rag_stats, search_index
 from .reconcile import (
     compute_reconciliation,
@@ -67,6 +71,7 @@ from .setup_wizard import configure_mcp_client, run_doctor
 from .pdf_intake import PdfIntakeDependencyError, import_bank_pdf
 from .receipt_ocr import DEFAULT_OLLAMA_URL, ocr_receipt
 from .receipts import attach_receipt, list_receipts, match_receipts
+from .roll_forward import roll_forward_workspace
 from .smb_chat_tools import seed_demo_workspace
 from .smb_intake import import_bank_csv, import_bank_feed_json, list_import_batches
 from .tax_1099 import compute_1099_nec_worksheet, export_ask_client_sheet
@@ -94,26 +99,57 @@ def _parse_id_csv(raw: str) -> List[int]:
     return [int(p) for p in parts]
 
 
+def _resolve_slug_arg(parser: argparse.ArgumentParser, args: argparse.Namespace) -> str:
+    opt_slug = getattr(args, "slug", None)
+    pos_slug = getattr(args, "slug_pos", None)
+    if opt_slug and pos_slug and opt_slug != pos_slug:
+        parser.error(f"Conflicting slug values: --slug {opt_slug!r} and positional {pos_slug!r}")
+    slug = opt_slug or pos_slug
+    if not slug:
+        parser.error("the following arguments are required: --slug (or positional slug)")
+    return slug
+
+
 def main(argv: Optional[List[str]] = None) -> None:
     p = argparse.ArgumentParser(
         prog="localcpa",
         description="LocalCPA: 100% local deterministic Small Business CPA write-up, US GAAP, GASB, Single Audit & Tax workbench.",
     )
     p.add_argument("--version", action="version", version=f"localcpa {__version__}")
+    p.add_argument(
+        "--data-dir",
+        type=Path,
+        default=None,
+        help="Override LOCAL_CPA_HOME directory for SMB workspaces",
+    )
+    _data_dir_parent = argparse.ArgumentParser(add_help=False)
+    _data_dir_parent.add_argument(
+        "--data-dir",
+        type=Path,
+        default=argparse.SUPPRESS,
+        help="Override LOCAL_CPA_HOME directory for SMB workspaces",
+    )
     sub = p.add_subparsers(dest="group", required=True)
 
     # --- web ---
-    sp_web = sub.add_parser("web", help="Launch the zero-dependency offline browser workbench (http://127.0.0.1:8742)")
+    sp_web = sub.add_parser(
+        "web",
+        parents=[_data_dir_parent],
+        help="Launch the zero-dependency offline browser workbench (http://127.0.0.1:8742)",
+    )
     sp_web.add_argument("--host", default="127.0.0.1")
     sp_web.add_argument("--port", type=int, default=8742)
     sp_web.add_argument("--no-browser", action="store_true")
     sp_web.add_argument("--allow-remote-unsafe", action="store_true", help="Explicitly opt into binding a non-loopback host")
     sp_web.add_argument("--ledger", type=Path, default=None)
     sp_web.add_argument("--rag-db", type=Path, default=None)
-    sp_web.add_argument("--data-dir", type=Path, default=None, help="Override LOCAL_CPA_HOME directory for SMB workspaces")
 
     # --- doctor ---
-    sp_doc = sub.add_parser("doctor", help="Check LocalCPA health, ledger hash chain, RAG index, and local LLM servers")
+    sp_doc = sub.add_parser(
+        "doctor",
+        parents=[_data_dir_parent],
+        help="Check LocalCPA health, ledger hash chain, RAG index, and local LLM servers",
+    )
     sp_doc.add_argument("--no-probe", action="store_true", help="Skip localhost LLM port probing")
 
     # --- setup ---
@@ -129,6 +165,7 @@ def main(argv: Optional[List[str]] = None) -> None:
     # --- mcp ---
     sp_mcp = sub.add_parser(
         "mcp",
+        parents=[_data_dir_parent],
         help="Run the JSON-RPC MCP server (stdio or Streamable HTTP; opt-in --profile smb-agent for zero-screen close)",
     )
     sp_mcp.add_argument(
@@ -164,25 +201,34 @@ def main(argv: Optional[List[str]] = None) -> None:
         help="Disable automatic Bearer token generation on 127.0.0.1 for --transport http",
     )
     sp_mcp.add_argument("--inbox-dir", type=Path, default=None, help="Confined folder for SMB agent file-path imports")
-    sp_mcp.add_argument("--data-dir", type=Path, default=None, help="Override LOCAL_CPA_HOME directory for SMB workspaces")
 
     # --- prompt ---
     sub.add_parser("prompt", help="Print the battle-tested LocalCPA system prompt")
 
     # --- smb ---
-    p_smb = sub.add_parser("smb", help="Small Business CPA multi-client write-up, reconciliation, Schedule C, 1099-NEC & workpaper packets")
-    p_smb.add_argument("--data-dir", type=Path, default=None, help="Override LOCAL_CPA_HOME workspace directory")
+    p_smb = sub.add_parser(
+        "smb",
+        parents=[_data_dir_parent],
+        help="Small Business CPA multi-client write-up, reconciliation, Schedule C, 1099-NEC & workpaper packets",
+    )
     smb_sub = p_smb.add_subparsers(dest="smb_cmd", required=True)
 
-    smb_sub.add_parser("firm-overview", help="Show Firm Overview dashboard across all client workspaces")
+    def _add_smb_parser(name: str, **kwargs) -> argparse.ArgumentParser:
+        parents = list(kwargs.pop("parents", ()))
+        parents.append(_data_dir_parent)
+        return smb_sub.add_parser(name, parents=parents, **kwargs)
 
-    sp = smb_sub.add_parser("init-client", help="Create a new isolated client workspace")
+    _add_smb_parser("firm-overview", help="Show Firm Overview dashboard across all client workspaces")
+
+    sp = _add_smb_parser("init-client", help="Create a new isolated client workspace")
     sp.add_argument("--slug", required=True)
-    sp.add_argument("--name", required=True)
+    sp.add_argument("--name", "--display-name", dest="name", required=True)
     sp.add_argument("--tax-year", type=int, default=2026)
     sp.add_argument("--status", default="single", choices=["single", "mfj", "mfs", "hoh"])
     sp.add_argument("--industry", default="")
     sp.add_argument("--ein-last4", default="")
+    sp.add_argument("--fiscal-year-start", default=None, help="Optional fiscal year start date YYYY-MM-DD (defaults to <tax-year>-01-01)")
+    sp.add_argument("--fiscal-year-end", default=None, help="Optional fiscal year end date YYYY-MM-DD (defaults to <tax-year>-12-31)")
     sp.add_argument(
         "--template",
         default="schedule-c-cash",
@@ -196,9 +242,9 @@ def main(argv: Optional[List[str]] = None) -> None:
         ],
     )
 
-    smb_sub.add_parser("list-clients", help="List all registered client workspaces")
+    _add_smb_parser("list-clients", help="List all registered client workspaces")
 
-    sp = smb_sub.add_parser("add-account", help="Add a bank or credit-card account to a client workspace")
+    sp = _add_smb_parser("add-account", help="Add a bank or credit-card account to a client workspace")
     sp.add_argument("--slug", required=True)
     sp.add_argument("--code", required=True, help="GL account code (e.g. 1010, 2110)")
     sp.add_argument("--name", default=None)
@@ -209,7 +255,7 @@ def main(argv: Optional[List[str]] = None) -> None:
     sp.add_argument("--opening", default="0", help="Opening balance in dollars (exact Decimal -> cents)")
     sp.add_argument("--opening-date", default=None)
 
-    sp = smb_sub.add_parser("import-csv", help="Import a bank or credit-card CSV statement with exact cent tie-out")
+    sp = _add_smb_parser("import-csv", help="Import a bank or credit-card CSV statement with exact cent tie-out")
     sp.add_argument("--slug", required=True)
     sp.add_argument("--account-id", type=int, required=True)
     sp.add_argument("csv_file", type=Path)
@@ -224,7 +270,7 @@ def main(argv: Optional[List[str]] = None) -> None:
         help="Bank CSV format preset (default: auto-detect)",
     )
 
-    sp = smb_sub.add_parser("import-pdf", help="Import a digital bank or credit-card PDF statement (requires optional pdfplumber extra)")
+    sp = _add_smb_parser("import-pdf", help="Import a digital bank or credit-card PDF statement (requires optional pdfplumber extra)")
     sp.add_argument("--slug", required=True)
     sp.add_argument("--account-id", type=int, required=True)
     sp.add_argument("pdf_file", type=Path)
@@ -244,8 +290,9 @@ def main(argv: Optional[List[str]] = None) -> None:
         help="Override PDF header account last-4 / entity name mismatch guardrail",
     )
 
-    sp = smb_sub.add_parser("review-queue", help="Show payee-grouped review queue")
-    sp.add_argument("--slug", required=True)
+    sp = _add_smb_parser("review-queue", help="Show payee-grouped review queue")
+    sp.add_argument("slug_pos", nargs="?", default=None, metavar="slug", help="Client workspace slug (optional if --slug is provided)")
+    sp.add_argument("--slug", dest="slug", default=None, help="Client workspace slug")
     sp.add_argument("--status", default=None, choices=["needs_review", "ready", "ask_client", "posted", "excluded_dup"])
     sp.add_argument("--account-id", type=int, default=None)
     sp.add_argument(
@@ -256,15 +303,15 @@ def main(argv: Optional[List[str]] = None) -> None:
         help="Omit verbose per-transaction payloads and show compact payee-group summaries",
     )
 
-    sp = smb_sub.add_parser("accounts", help="List the client's Chart of Accounts and tax-line mappings")
+    sp = _add_smb_parser("accounts", help="List the client's Chart of Accounts and tax-line mappings")
     sp.add_argument("--slug", required=True)
     sp.add_argument("--type", dest="acct_type", default=None, help="Optional filter (e.g. ASSET, EXPENSE, REVENUE, EQUITY)")
     sp.add_argument("--compact", action="store_true", help="Compact output (code, type, name only)")
 
-    sp = smb_sub.add_parser("vendors", help="List client vendors and W-9 / 1099-NEC status")
+    sp = _add_smb_parser("vendors", help="List client vendors and W-9 / 1099-NEC status")
     sp.add_argument("--slug", required=True)
 
-    sp = smb_sub.add_parser("add-vendor", help="Create or update a client vendor (for 1099-NEC / W-9 tracking)")
+    sp = _add_smb_parser("add-vendor", help="Create or update a client vendor (for 1099-NEC / W-9 tracking)")
     sp.add_argument("--slug", required=True)
     sp.add_argument("--name", required=True)
     sp.add_argument(
@@ -288,7 +335,7 @@ def main(argv: Optional[List[str]] = None) -> None:
     sp.add_argument("--aliases", default=None, help="Comma-separated normalized payee aliases")
     sp.add_argument("--notes", default="")
 
-    sp = smb_sub.add_parser("approve", help="Approve bank transactions to a target GL account")
+    sp = _add_smb_parser("approve", help="Approve bank transactions to a target GL account")
     sp.add_argument("--slug", required=True)
     sp.add_argument("--txn-ids", required=True, help="Comma-separated bank_txn IDs (e.g. 1,2,3)")
     sp.add_argument("--account", required=True, help="Target GL account code")
@@ -298,13 +345,13 @@ def main(argv: Optional[List[str]] = None) -> None:
     sp.add_argument("--auto-approve", action="store_true")
     sp.add_argument("--actor", default="cpa", help="Preparer name recorded for two-step sign-off")
 
-    sp = smb_sub.add_parser("review-signoff", help="Record independent Reviewer sign-off on ready transactions")
+    sp = _add_smb_parser("review-signoff", help="Record independent Reviewer sign-off on ready transactions")
     sp.add_argument("--slug", required=True)
     sp.add_argument("--txn-ids", required=True, help="Comma-separated bank_txn IDs (e.g. 1,2,3)")
     sp.add_argument("--reviewer", required=True, help="Reviewer name (must differ from preparer)")
     sp.add_argument("--note", default="")
 
-    sp = smb_sub.add_parser("set-policy", help="Configure workspace workflow policies (e.g. two-step sign-off)")
+    sp = _add_smb_parser("set-policy", help="Configure workspace workflow policies (e.g. two-step sign-off)")
     sp.add_argument("--slug", required=True)
     sp.add_argument(
         "--require-two-step-signoff",
@@ -314,7 +361,7 @@ def main(argv: Optional[List[str]] = None) -> None:
     )
     sp.add_argument("--actor", default="cpa")
 
-    sp = smb_sub.add_parser("split", help="Split or gross up a bank transaction across multiple GL accounts")
+    sp = _add_smb_parser("split", help="Split or gross up a bank transaction across multiple GL accounts")
     sp.add_argument("--slug", required=True)
     sp.add_argument("--txn-id", type=int, required=True)
     sp.add_argument(
@@ -324,23 +371,23 @@ def main(argv: Optional[List[str]] = None) -> None:
     )
     sp.add_argument("--actor", default="cpa")
 
-    sp = smb_sub.add_parser("approve-transfer", help="Mark a paired cross-account transfer or 1099 clearing transfer as ready")
+    sp = _add_smb_parser("approve-transfer", help="Mark a paired cross-account transfer or 1099 clearing transfer as ready")
     sp.add_argument("--slug", required=True)
     sp.add_argument("--txn-id", type=int, required=True)
     sp.add_argument("--paired-txn-id", type=int, default=None, help="Optional offsetting bank_txn ID on another account")
     sp.add_argument("--actor", default="cpa")
 
-    sp = smb_sub.add_parser("owner-draw", help="Mark personal transactions as Owner Draw (3200) or Contribution (3100)")
+    sp = _add_smb_parser("owner-draw", help="Mark personal transactions as Owner Draw (3200) or Contribution (3100)")
     sp.add_argument("--slug", required=True)
     sp.add_argument("--txn-ids", required=True, help="Comma-separated bank_txn IDs")
     sp.add_argument("--actor", default="cpa")
 
-    sp = smb_sub.add_parser("post-ready", help="Atomically post all ready transactions to the hash-chained ledger")
+    sp = _add_smb_parser("post-ready", help="Atomically post all ready transactions to the hash-chained ledger")
     sp.add_argument("--slug", required=True)
     sp.add_argument("--batch-id", type=int, default=None)
     sp.add_argument("--actor", default="cpa")
 
-    sp = smb_sub.add_parser("reconcile", help="Compute or finalize a statement reconciliation (zero plugs)")
+    sp = _add_smb_parser("reconcile", help="Compute or finalize a statement reconciliation (zero plugs)")
     sp.add_argument("--slug", required=True)
     sp.add_argument("--account-id", type=int, required=True)
     sp.add_argument("--start-date", required=True)
@@ -353,11 +400,11 @@ def main(argv: Optional[List[str]] = None) -> None:
     sp.add_argument("--signoff-reviewer", default=None, help="Record independent reviewer sign-off on draft reconciliation")
     sp.add_argument("--finalize", action="store_true", help="Finalize and freeze reconciliation record if variance == $0.00")
 
-    sp = smb_sub.add_parser("schedule-c", help="Generate Schedule C Tax-Line Lead Sheet & M-1 Bridge")
+    sp = _add_smb_parser("schedule-c", help="Generate Schedule C Tax-Line Lead Sheet & M-1 Bridge")
     sp.add_argument("--slug", required=True)
     sp.add_argument("--tax-year", type=int, default=2026)
 
-    sp = smb_sub.add_parser(
+    sp = _add_smb_parser(
         "lead-sheet",
         help="Generate Entity Tax-Line Lead Sheet & M-1 Bridge (Schedule C, 1120-S, 1065, or Schedule E)",
     )
@@ -371,32 +418,32 @@ def main(argv: Optional[List[str]] = None) -> None:
         help="Optional template override (defaults to workspace template)",
     )
 
-    sp = smb_sub.add_parser("cash-flow", help="Generate ASC 230 Direct-Method Statement of Cash Flows")
+    sp = _add_smb_parser("cash-flow", help="Generate ASC 230 Direct-Method Statement of Cash Flows")
     sp.add_argument("--slug", required=True)
     sp.add_argument("--tax-year", type=int, default=2026)
     sp.add_argument("--start-date", default=None, help="Period start YYYY-MM-DD (default: <tax-year>-01-01)")
     sp.add_argument("--end-date", default=None, help="Period end YYYY-MM-DD (default: <tax-year>-12-31)")
     sp.add_argument("--fund", default=None, help="Optional fund code filter (default: all funds)")
 
-    sp = smb_sub.add_parser("1099-nec", help="Generate Form 1099-NEC Prep Worksheet & W-9 Chase List")
+    sp = _add_smb_parser("1099-nec", help="Generate Form 1099-NEC Prep Worksheet & W-9 Chase List")
     sp.add_argument("--slug", required=True)
     sp.add_argument("--tax-year", type=int, default=2026)
 
-    sp = smb_sub.add_parser("1040-es", help="Generate Form 1040-ES Safe-Harbor Planning Worksheet")
+    sp = _add_smb_parser("1040-es", help="Generate Form 1040-ES Safe-Harbor Planning Worksheet")
     sp.add_argument("--slug", required=True)
     sp.add_argument("--tax-year", type=int, default=2026)
     sp.add_argument("--annualization", default="1")
 
-    sp = smb_sub.add_parser("ask-client", help="Export open Ask-Client questions as Markdown or CSV")
+    sp = _add_smb_parser("ask-client", help="Export open Ask-Client questions as Markdown or CSV")
     sp.add_argument("--slug", required=True)
     sp.add_argument("--format", default="markdown", choices=["markdown", "csv"])
 
-    sp = smb_sub.add_parser("flag-question", help="Flag bank transactions as ask_client with a question for the business owner")
+    sp = _add_smb_parser("flag-question", help="Flag bank transactions as ask_client with a question for the business owner")
     sp.add_argument("--slug", required=True)
     sp.add_argument("--txn-ids", required=True, help="Comma-separated bank_txn IDs (e.g. 1,2)")
     sp.add_argument("--question", required=True, help="Question to record for the client")
 
-    sp = smb_sub.add_parser("classify", help="Run stateless loopback Local LLM classifier on uncovered payee groups")
+    sp = _add_smb_parser("classify", help="Run stateless loopback Local LLM classifier on uncovered payee groups")
     sp.add_argument("--slug", required=True)
     sp.add_argument(
         "--base-url",
@@ -411,13 +458,13 @@ def main(argv: Optional[List[str]] = None) -> None:
     sp.add_argument("--max-groups", type=int, default=100)
     sp.add_argument("--allow-private-lan", action="store_true")
 
-    sp = smb_sub.add_parser("lock-period", help="Record an immutable soft_lock, hard_lock, or reopen event")
+    sp = _add_smb_parser("lock-period", help="Record an immutable soft_lock, hard_lock, or reopen event")
     sp.add_argument("--slug", required=True)
     sp.add_argument("--type", required=True, dest="lock_type", choices=["soft_lock", "hard_lock", "reopen"])
     sp.add_argument("--through", required=True, help="ISO YYYY-MM-DD lock-through date")
     sp.add_argument("--reason", required=True)
 
-    sp = smb_sub.add_parser("packet", help="Build deterministic Year-End CPA Workpaper Packet (.zip)")
+    sp = _add_smb_parser("packet", help="Build deterministic Year-End CPA Workpaper Packet (.zip)")
     sp.add_argument("--slug", required=True)
     sp.add_argument("--tax-year", type=int, default=2026)
     sp.add_argument("--out", type=Path, default=None)
@@ -426,8 +473,13 @@ def main(argv: Optional[List[str]] = None) -> None:
         action="store_true",
         help="Refuse to emit packet if readiness_verdict is EXCEPTIONS_OPEN",
     )
+    sp.add_argument(
+        "--include-qb-export",
+        action="store_true",
+        help="Include 11_QUICKBOOKS_DESKTOP.iif and 12_QBO_JOURNAL_BATCH.csv in the packet",
+    )
 
-    sp = smb_sub.add_parser("attach-receipt", help="Upload and/or attach a receipt (PDF/PNG/JPG) to a bank transaction or journal entry")
+    sp = _add_smb_parser("attach-receipt", help="Upload and/or attach a receipt (PDF/PNG/JPG) to a bank transaction or journal entry")
     sp.add_argument("--slug", required=True)
     sp.add_argument("receipt_file", type=Path, nargs="?", default=None, help="Receipt file path (PDF/PNG/JPG)")
     sp.add_argument("--receipt-id", type=int, default=None, help="Existing uploaded receipt ID to attach")
@@ -438,7 +490,7 @@ def main(argv: Optional[List[str]] = None) -> None:
     sp.add_argument("--vendor", default="", help="Optional vendor name hint")
     sp.add_argument("--note", default="", help="Optional preparer note")
 
-    sp = smb_sub.add_parser("match-receipts", help="Find deterministic exact-cent (±7 day) bank transaction match suggestions for receipts")
+    sp = _add_smb_parser("match-receipts", help="Find deterministic exact-cent (±7 day) bank transaction match suggestions for receipts")
     sp.add_argument("--slug", required=True)
     sp.add_argument("--receipt-id", type=int, default=None, help="Specific receipt attachment ID")
     sp.add_argument("--amount", default=None, help="Ad-hoc dollar amount to match")
@@ -446,7 +498,7 @@ def main(argv: Optional[List[str]] = None) -> None:
     sp.add_argument("--vendor", default="", help="Optional vendor name hint")
     sp.add_argument("--window-days", type=int, default=7, help="Date window in calendar days (default: 7)")
 
-    sp = smb_sub.add_parser(
+    sp = _add_smb_parser(
         "ocr-receipt",
         help="Extract date/total/vendor/line-items from a scanned PNG/JPG receipt via loopback-only Ollama Vision",
     )
@@ -456,20 +508,41 @@ def main(argv: Optional[List[str]] = None) -> None:
     sp.add_argument("--url", default=DEFAULT_OLLAMA_URL, help="Loopback Ollama base URL (default: http://127.0.0.1:11434)")
     sp.add_argument("--window-days", type=int, default=7, help="Date window for immediate exact-cent matching (default: 7)")
 
-    smb_sub.add_parser("list-workspaces", help="Alias for list-clients: list all client workspaces")
+    _add_smb_parser("list-workspaces", help="Alias for list-clients: list all client workspaces")
 
-    sp = smb_sub.add_parser("seed-demo", help="Load built-in 12-month Apex Plumbing & Drain LLC sample workspace")
+    sp = _add_smb_parser("seed-demo", help="Load built-in 12-month Apex Plumbing & Drain LLC sample workspace")
     sp.add_argument("--overwrite", action="store_true", help="Overwrite existing demo workspace if present")
 
+    sp = _add_smb_parser(
+        "roll-forward",
+        help="Deterministically roll forward a client workspace into the next tax/fiscal year",
+    )
+    sp.add_argument("--slug", required=True, help="Source client workspace slug")
+    sp.add_argument("--target-slug", default=None, help="Target workspace slug (defaults to <source>-ty<target_year>)")
+    sp.add_argument("--target-tax-year", type=int, default=None, help="Target tax year (defaults to source tax_year + 1)")
+    sp.add_argument("--fiscal-year-start", default=None, help="Optional target fiscal year start date YYYY-MM-DD")
+    sp.add_argument("--fiscal-year-end", default=None, help="Optional target fiscal year end date YYYY-MM-DD")
+    sp.add_argument("--actor", default="cpa", help="CPA actor name recorded in roll-forward provenance")
+    sp.add_argument(
+        "--require-closed",
+        action="store_true",
+        help="Require an active soft_lock or hard_lock through source fiscal_year_end before rolling forward",
+    )
+
     for status_alias in ("status", "workspace"):
-        sp = smb_sub.add_parser(
+        sp = _add_smb_parser(
             status_alias,
             help="Show JSON workspace status, bank accounts, import batches, close readiness, and hash-chain integrity",
         )
-        sp.add_argument("--slug", required=True)
-        sp.add_argument("--tax-year", type=int, default=2026)
+        sp.add_argument("slug_pos", nargs="?", default=None, metavar="slug", help="Client workspace slug (optional if --slug is provided)")
+        sp.add_argument("--slug", dest="slug", default=None, help="Client workspace slug")
+        sp.add_argument("--tax-year", type=int, default=None, help="Tax year for close readiness (defaults to workspace tax_year)")
 
-    sp = smb_sub.add_parser(
+    sp = _add_smb_parser("verify-chain", help="Verify SHA-256 hash chain and balances for a client workspace ledger")
+    sp.add_argument("slug_pos", nargs="?", default=None, metavar="slug", help="Client workspace slug (optional if --slug is provided)")
+    sp.add_argument("--slug", dest="slug", default=None, help="Client workspace slug")
+
+    sp = _add_smb_parser(
         "import-json",
         help="Import structured JSON bank/payment feed transactions (file path or '-' for stdin) with exact $0.00 tie-out",
     )
@@ -483,18 +556,18 @@ def main(argv: Optional[List[str]] = None) -> None:
     sp.add_argument("--source-name", default=None, help="Logical feed source name (e.g. plaid-chase.json)")
     sp.add_argument("--no-pair", action="store_true", help="Skip automatic cross-account transfer pairing")
 
-    sp = smb_sub.add_parser("pnl", help="Generate Book vs. Tax Profit & Loss statement")
+    sp = _add_smb_parser("pnl", help="Generate Book vs. Tax Profit & Loss statement")
     sp.add_argument("--slug", required=True)
     sp.add_argument("--start-date", "--start", dest="start_date", required=True, help="Start date YYYY-MM-DD")
     sp.add_argument("--end-date", "--end", dest="end_date", required=True, help="End date YYYY-MM-DD")
     sp.add_argument("--fund", default=None)
 
-    sp = smb_sub.add_parser("balance-sheet", help="Generate virtual-close Balance Sheet as of a date")
+    sp = _add_smb_parser("balance-sheet", help="Generate virtual-close Balance Sheet as of a date")
     sp.add_argument("--slug", required=True)
     sp.add_argument("--as-of", required=True, help="As-of date YYYY-MM-DD")
     sp.add_argument("--fund", default=None)
 
-    sp = smb_sub.add_parser("report", help="Unified read-only report command (lead-sheet, pnl, balance-sheet, cash-flow, trial-balance)")
+    sp = _add_smb_parser("report", help="Unified read-only report command (lead-sheet, pnl, balance-sheet, cash-flow, trial-balance)")
     sp.add_argument("--slug", required=True)
     sp.add_argument("--type", required=True, dest="report_type", choices=["lead-sheet", "pnl", "balance-sheet", "cash-flow", "trial-balance"])
     sp.add_argument("--tax-year", type=int, default=2026)
@@ -503,23 +576,23 @@ def main(argv: Optional[List[str]] = None) -> None:
     sp.add_argument("--as-of", default=None)
     sp.add_argument("--fund", default=None)
 
-    sp = smb_sub.add_parser("list-bank-accounts", help="List configured bank & credit card accounts for a workspace")
+    sp = _add_smb_parser("list-bank-accounts", help="List configured bank & credit card accounts for a workspace")
     sp.add_argument("--slug", required=True)
 
-    sp = smb_sub.add_parser("list-batches", help="List imported statement/feed batches for a workspace")
+    sp = _add_smb_parser("list-batches", help="List imported statement/feed batches for a workspace")
     sp.add_argument("--slug", required=True)
     sp.add_argument("--account-id", type=int, default=None)
 
-    sp = smb_sub.add_parser("list-receipts", help="List uploaded receipt attachments for a workspace")
+    sp = _add_smb_parser("list-receipts", help="List uploaded receipt attachments for a workspace")
     sp.add_argument("--slug", required=True)
     sp.add_argument("--txn-id", type=int, default=None)
     sp.add_argument("--unmatched-only", action="store_true")
 
-    sp = smb_sub.add_parser("list-reconciliations", help="List draft & finalized reconciliations for a workspace")
+    sp = _add_smb_parser("list-reconciliations", help="List draft & finalized reconciliations for a workspace")
     sp.add_argument("--slug", required=True)
     sp.add_argument("--account-id", type=int, default=None)
 
-    sp = smb_sub.add_parser("resolve-answer", help="Record a client's answer on an ask_client transaction")
+    sp = _add_smb_parser("resolve-answer", help="Record a client's answer on an ask_client transaction")
     sp.add_argument("--slug", required=True)
     sp.add_argument("--txn-id", type=int, required=True)
     sp.add_argument("--answer", required=True)
@@ -527,23 +600,36 @@ def main(argv: Optional[List[str]] = None) -> None:
     sp.add_argument("--vendor-id", type=int, default=None)
     sp.add_argument("--actor", default="cpa")
 
-    sp = smb_sub.add_parser("exclude-dup", help="Exclude duplicate bank transactions with an audit reason")
+    sp = _add_smb_parser("exclude-dup", help="Exclude duplicate bank transactions with an audit reason")
     sp.add_argument("--slug", required=True)
     sp.add_argument("--txn-ids", required=True, help="Comma-separated bank_txn IDs")
     sp.add_argument("--reason", required=True)
     sp.add_argument("--actor", default="cpa")
 
-    sp = smb_sub.add_parser("import-client-answers", help="Import answered client Q&A CSV sheet (or '-' for stdin)")
+    sp = _add_smb_parser("import-client-answers", help="Import answered client Q&A CSV sheet (or '-' for stdin)")
     sp.add_argument("--slug", required=True)
-    sp.add_argument("csv_file", help="Path to answered client CSV sheet (or '-' for stdin)")
+    sp.add_argument("csv_file", nargs="?", default=None, help="Path to answered client CSV sheet (or '-' for stdin)")
+    sp.add_argument("--file", dest="file_path", default=None, help="Path to answered client CSV sheet (or '-' for stdin)")
     sp.add_argument("--actor", default="cpa")
 
-    sp = smb_sub.add_parser("export-xlsx", help="Export live-formula multi-tab CPA Workpapers .xlsx workbook")
+    sp = _add_smb_parser("qa-history", help="List persisted client Q&A history for a workspace")
+    sp.add_argument("--slug", required=True)
+    sp.add_argument("--payee", default=None, help="Optional normalized payee_key filter")
+
+    sp = _add_smb_parser("export-xlsx", help="Export live-formula multi-tab CPA Workpapers .xlsx workbook")
     sp.add_argument("--slug", required=True)
     sp.add_argument("--tax-year", type=int, default=2026)
     sp.add_argument("--out", type=Path, default=None)
 
-    sp = smb_sub.add_parser("tax-profile", help="Inspect or update workspace Form 1040-ES / § 199A tax_profile")
+    sp = _add_smb_parser("export-qb", help="Export posted journal entries for QuickBooks Desktop (.iif) or QBO CSV")
+    sp.add_argument("--slug", required=True)
+    sp.add_argument("--format", dest="qb_format", required=True, choices=["iif", "qbo"])
+    sp.add_argument("--tax-year", type=int, default=None)
+    sp.add_argument("--start-date", default=None, help="Optional ISO YYYY-MM-DD start date")
+    sp.add_argument("--end-date", default=None, help="Optional ISO YYYY-MM-DD end date")
+    sp.add_argument("--out", type=Path, default=None, help="Optional output file path")
+
+    sp = _add_smb_parser("tax-profile", help="Inspect or update workspace Form 1040-ES / § 199A tax_profile")
     sp.add_argument("--slug", required=True)
     sp.add_argument("--tax-year", type=int, default=2026)
     sp.add_argument("--status", default=None, choices=["single", "mfj", "mfs", "hoh"])
@@ -552,7 +638,7 @@ def main(argv: Optional[List[str]] = None) -> None:
     sp.add_argument("--w2-wages", default=None, help="External/officer Form W-2 wages in dollars")
     sp.add_argument("--is-sstb", default=None, choices=["true", "false", "unknown"], help="IRC § 199A SSTB status")
 
-    sp = smb_sub.add_parser("add-est-payment", help="Record a quarterly Form 1040-ES / state estimated tax payment")
+    sp = _add_smb_parser("add-est-payment", help="Record a quarterly Form 1040-ES / state estimated tax payment")
     sp.add_argument("--slug", required=True)
     sp.add_argument("--tax-year", type=int, default=2026)
     sp.add_argument("--quarter", type=int, required=True, choices=[1, 2, 3, 4])
@@ -703,20 +789,31 @@ def main(argv: Optional[List[str]] = None) -> None:
         return
 
     if args.group == "doctor":
-        print(json.dumps(run_doctor(probe_llms=not args.no_probe), indent=2))
+        if args.data_dir is not None:
+            prev_home = os.environ.get("LOCAL_CPA_HOME")
+            os.environ["LOCAL_CPA_HOME"] = str(args.data_dir.expanduser())
+            try:
+                doc_res = run_doctor(probe_llms=not args.no_probe)
+            finally:
+                if prev_home is None:
+                    os.environ.pop("LOCAL_CPA_HOME", None)
+                else:
+                    os.environ["LOCAL_CPA_HOME"] = prev_home
+        else:
+            doc_res = run_doctor(probe_llms=not args.no_probe)
+        print(json.dumps(doc_res, indent=2))
         return
 
     if args.group == "setup":
-        print(
-            json.dumps(
-                configure_mcp_client(
-                    args.client,
-                    dry_run=args.dry_run,
-                    acknowledge_cloud_egress=args.acknowledge_cloud_egress,
-                ),
-                indent=2,
-            )
+        setup_res = configure_mcp_client(
+            args.client,
+            dry_run=args.dry_run,
+            acknowledge_cloud_egress=args.acknowledge_cloud_egress,
         )
+        if isinstance(setup_res, str):
+            print(setup_res)
+        else:
+            print(json.dumps(setup_res, indent=2))
         return
 
     if args.group == "mcp":
@@ -766,6 +863,19 @@ def main(argv: Optional[List[str]] = None) -> None:
                 filing_status=args.status,
                 industry=args.industry,
                 ein_last4=args.ein_last4,
+                fiscal_year_start=args.fiscal_year_start,
+                fiscal_year_end=args.fiscal_year_end,
+                data_dir=ddir,
+            )
+        elif sc == "roll-forward":
+            res = roll_forward_workspace(
+                args.slug,
+                target_slug=args.target_slug,
+                target_tax_year=args.target_tax_year,
+                fiscal_year_start=args.fiscal_year_start,
+                fiscal_year_end=args.fiscal_year_end,
+                actor=args.actor,
+                require_closed=bool(args.require_closed),
                 data_dir=ddir,
             )
         elif sc in ("list-clients", "list-workspaces"):
@@ -773,17 +883,23 @@ def main(argv: Optional[List[str]] = None) -> None:
         elif sc == "seed-demo":
             res = seed_demo_workspace(overwrite=bool(args.overwrite), data_dir=ddir)
         elif sc in ("status", "workspace"):
-            ws = get_workspace(args.slug, data_dir=ddir)
-            paths = resolve_workspace_paths(args.slug, data_dir=ddir)
-            ty = int(args.tax_year or ws.get("tax_year") or 2026)
-            readiness = get_close_readiness(args.slug, tax_year=ty, data_dir=ddir)
+            slug = _resolve_slug_arg(p, args)
+            ws = get_workspace(slug, data_dir=ddir)
+            paths = resolve_workspace_paths(slug, data_dir=ddir)
+            readiness = get_close_readiness(slug, tax_year=args.tax_year, data_dir=ddir)
             res = {
                 "workspace": ws,
-                "bank_accounts": list_bank_accounts(args.slug, data_dir=ddir),
-                "import_batches": list_import_batches(args.slug, data_dir=ddir),
+                "bank_accounts": list_bank_accounts(slug, data_dir=ddir),
+                "import_batches": list_import_batches(slug, data_dir=ddir),
                 "close_readiness": readiness,
                 "chain": verify_chain(paths.books_db),
             }
+        elif sc == "verify-chain":
+            slug = _resolve_slug_arg(p, args)
+            paths = resolve_workspace_paths(slug, data_dir=ddir)
+            if not paths.books_db.is_file():
+                raise FileNotFoundError(f"Workspace '{paths.slug}' ledger not found: {paths.books_db}")
+            res = verify_chain(paths.books_db)
         elif sc == "import-json":
             if args.json_file == "-":
                 raw_json = sys.stdin.read()
@@ -915,8 +1031,9 @@ def main(argv: Optional[List[str]] = None) -> None:
                 data_dir=ddir,
             )
         elif sc == "review-queue":
+            slug = _resolve_slug_arg(p, args)
             res = get_review_queue(
-                args.slug,
+                slug,
                 status_filter=args.status,
                 bank_account_id=args.account_id,
                 data_dir=ddir,
@@ -1125,6 +1242,7 @@ def main(argv: Optional[List[str]] = None) -> None:
                 tax_year=args.tax_year,
                 output_path=args.out,
                 require_ready=bool(getattr(args, "require_ready", False)),
+                include_qb_export=bool(getattr(args, "include_qb_export", False)),
                 data_dir=ddir,
             )
         elif sc == "attach-receipt":
@@ -1163,17 +1281,28 @@ def main(argv: Optional[List[str]] = None) -> None:
                 data_dir=ddir,
             )
         elif sc == "import-client-answers":
-            csv_txt = (
-                sys.stdin.read()
-                if args.csv_file == "-"
-                else Path(args.csv_file).expanduser().read_text(encoding="utf-8-sig")
-            )
-            res = import_ask_client_answers(
+            src_arg = args.file_path or args.csv_file
+            if not src_arg:
+                raise ValueError("Provide a CSV file path via --file or positional argument.")
+            if src_arg == "-":
+                csv_data = sys.stdin.read()
+                src_name = "stdin.csv"
+            else:
+                src_p = Path(src_arg).expanduser()
+                csv_data = src_p.read_bytes()
+                src_name = src_p.name
+            res = import_client_answers(
                 args.slug,
-                csv_text=csv_txt,
+                csv_data,
                 actor=args.actor,
+                source_filename=src_name,
                 data_dir=ddir,
             )
+        elif sc == "qa-history":
+            res = {
+                "slug": args.slug,
+                "items": list_client_qa_history(args.slug, payee_key=args.payee, data_dir=ddir),
+            }
         elif sc == "export-xlsx":
             res = export_workpapers_xlsx(
                 args.slug,
@@ -1181,6 +1310,60 @@ def main(argv: Optional[List[str]] = None) -> None:
                 output_path=args.out,
                 data_dir=ddir,
             )
+        elif sc == "export-qb":
+            if args.qb_format == "iif":
+                qb_text = export_qbd_iif(
+                    args.slug,
+                    start_date=args.start_date,
+                    end_date=args.end_date,
+                    tax_year=args.tax_year,
+                    data_dir=ddir,
+                )
+            else:
+                qb_text = export_qbo_journal_csv(
+                    args.slug,
+                    start_date=args.start_date,
+                    end_date=args.end_date,
+                    tax_year=args.tax_year,
+                    data_dir=ddir,
+                )
+            if args.out is not None:
+                dest = args.out.expanduser().resolve()
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                raw_bytes = qb_text.encode("utf-8")
+                tmp_path: Optional[Path] = None
+                try:
+                    with tempfile.NamedTemporaryFile(
+                        dir=dest.parent,
+                        prefix=f".{dest.name}.",
+                        suffix=".tmp",
+                        delete=False,
+                    ) as tf:
+                        tmp_path = Path(tf.name)
+                        try:
+                            os.chmod(tmp_path, 0o600)
+                        except OSError:
+                            pass
+                        tf.write(raw_bytes)
+                        tf.flush()
+                        os.fsync(tf.fileno())
+                    os.replace(tmp_path, dest)
+                    tmp_path = None
+                finally:
+                    if tmp_path is not None:
+                        try:
+                            tmp_path.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                res = {
+                    "slug": args.slug,
+                    "format": args.qb_format,
+                    "output_path": str(dest),
+                    "byte_size": len(raw_bytes),
+                }
+            else:
+                sys.stdout.write(qb_text)
+                return
         elif sc == "tax-profile":
             has_upd = any(
                 v is not None

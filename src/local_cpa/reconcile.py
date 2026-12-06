@@ -14,9 +14,10 @@ Non-negotiable accounting invariants:
 from __future__ import annotations
 
 import datetime
+import json
 import sqlite3
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from .ledger import (
     _safe_rollback,
@@ -27,6 +28,7 @@ from .ledger import (
 from .schema_smb import (
     ensure_smb_schema,
     get_workspace_policy,
+    has_recon_timing_columns,
     has_signoff_columns,
     has_smb_schema,
 )
@@ -37,10 +39,78 @@ from .workspaces import (
 )
 
 
+def adjusted_statement_closing_cents(
+    kind: str,
+    closing_cents: int,
+    dit_cents: int = 0,
+    oc_cents: int = 0,
+) -> int:
+    """
+    Compute adjusted statement closing balance in exact integer cents.
+    - Asset bank accounts (`checking` / `savings`):
+        `closing_cents + dit_cents - oc_cents`
+    - Liability credit-card accounts (`credit_card`):
+        `closing_cents - dit_cents + oc_cents`
+      (payments/credits in transit reduce liability; pending/unposted charges increase it).
+    """
+    if str(kind or "").lower() == "credit_card":
+        return int(closing_cents) - int(dit_cents) + int(oc_cents)
+    return int(closing_cents) + int(dit_cents) - int(oc_cents)
+
+
 def _validate_int_not_bool(val: Any, field: str) -> int:
     if isinstance(val, bool) or not isinstance(val, int):
         raise ValueError(f"{field} must be an integer (exact cents), got {val!r}")
     return val
+
+
+def _validate_timing_items(
+    items: Optional[List[Dict[str, Any]]],
+    field: str,
+) -> Tuple[int, List[Dict[str, Any]]]:
+    """
+    Validate a list of bank-rec timing items (deposits-in-transit or outstanding checks).
+    Each item must have a non-negative integer `amount_cents`, at least one of
+    `description` or `ref`, and an optional ISO `YYYY-MM-DD` `date`.
+    """
+    if items is None:
+        return 0, []
+    if not isinstance(items, (list, tuple)):
+        raise ValueError(f"{field} must be a list of dicts, got {type(items).__name__}")
+
+    item_type = (
+        "deposit_in_transit"
+        if field == "deposits_in_transit"
+        else "outstanding_check"
+    )
+    total_cents = 0
+    normalized: List[Dict[str, Any]] = []
+    for idx, raw in enumerate(items):
+        if not isinstance(raw, dict):
+            raise ValueError(f"{field}[{idx}] must be a dict, got {type(raw).__name__}")
+        amt = _validate_int_not_bool(raw.get("amount_cents"), f"{field}[{idx}].amount_cents")
+        if amt < 0:
+            raise ValueError(f"{field}[{idx}].amount_cents must be non-negative, got {amt}")
+        desc = str(raw.get("description") or "").strip()
+        ref = str(raw.get("ref") or "").strip()
+        if not desc and not ref:
+            raise ValueError(f"{field}[{idx}] requires a non-empty 'description' or 'ref'.")
+        raw_date = raw.get("date")
+        if raw_date is not None and str(raw_date).strip():
+            dt = validate_iso_date(str(raw_date).strip(), f"{field}[{idx}].date")
+        else:
+            dt = ""
+        total_cents += amt
+        normalized.append(
+            {
+                "type": item_type,
+                "amount_cents": amt,
+                "description": desc,
+                "ref": ref,
+                "date": dt,
+            }
+        )
+    return total_cents, normalized
 
 
 def _day_before(iso_date: str) -> str:
@@ -114,9 +184,15 @@ def _compute_metrics_on_con(
     chain_valid: bool,
     head_hash: str,
     chain_error: str = "",
+    deposits_in_transit: Optional[List[Dict[str, Any]]] = None,
+    outstanding_checks: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     bank_row = _fetch_bank_account(con, bank_account_id)
     valid_batch_id = _validate_batch_for_account(con, batch_id, bank_account_id)
+    dit_total_cents, norm_dit = _validate_timing_items(deposits_in_transit, "deposits_in_transit")
+    oc_total_cents, norm_oc = _validate_timing_items(outstanding_checks, "outstanding_checks")
+    timing_items = norm_dit + norm_oc
+    timing_items_json = json.dumps(timing_items, sort_keys=True)
 
     account_code = str(bank_row["account_code"])
     kind = str(bank_row["kind"])
@@ -160,7 +236,10 @@ def _compute_metrics_on_con(
     unposted_txn_count = int(txn_counts["unposted_cnt"])
 
     opening_variance_cents = opening_cents - gl_opening_cents
-    variance_cents = closing_cents - gl_closing_cents
+    adjusted_bank_closing_cents = adjusted_statement_closing_cents(
+        kind, closing_cents, dit_total_cents, oc_total_cents
+    )
+    variance_cents = adjusted_bank_closing_cents - gl_closing_cents
 
     blocking_reasons: List[str] = []
     if not chain_valid:
@@ -174,7 +253,9 @@ def _compute_metrics_on_con(
     if variance_cents != 0:
         blocking_reasons.append(
             f"Reconciliation variance is {variance_cents} cents "
-            f"(statement closing={closing_cents}, GL closing={gl_closing_cents}); zero plugs allowed."
+            f"(statement closing={closing_cents}, DIT={dit_total_cents}, "
+            f"outstanding checks={oc_total_cents}, adjusted bank closing={adjusted_bank_closing_cents}, "
+            f"GL closing={gl_closing_cents}); zero plugs allowed."
         )
 
     can_reconcile = (
@@ -193,6 +274,13 @@ def _compute_metrics_on_con(
         "period_end": p_end,
         "opening_cents": opening_cents,
         "closing_cents": closing_cents,
+        "deposits_in_transit_cents": dit_total_cents,
+        "outstanding_checks_cents": oc_total_cents,
+        "adjusted_bank_closing_cents": adjusted_bank_closing_cents,
+        "deposits_in_transit": norm_dit,
+        "outstanding_checks": norm_oc,
+        "timing_items": timing_items,
+        "timing_items_json": timing_items_json,
         "gl_opening_cents": gl_opening_cents,
         "gl_closing_cents": gl_closing_cents,
         "opening_variance_cents": opening_variance_cents,
@@ -238,6 +326,8 @@ def compute_reconciliation(
     opening_cents: int,
     closing_cents: int,
     batch_id: Optional[int] = None,
+    deposits_in_transit: Optional[List[Dict[str, Any]]] = None,
+    outstanding_checks: Optional[List[Dict[str, Any]]] = None,
     data_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """
@@ -269,6 +359,8 @@ def compute_reconciliation(
             chain_valid=chain_valid,
             head_hash=head_hash,
             chain_error=chain_error,
+            deposits_in_transit=deposits_in_transit,
+            outstanding_checks=outstanding_checks,
         )
     finally:
         con.close()
@@ -286,6 +378,8 @@ def save_draft_reconciliation(
     reconciled_by: str = "cpa",
     prepared_by: Optional[str] = None,
     note: str = "",
+    deposits_in_transit: Optional[List[Dict[str, Any]]] = None,
+    outstanding_checks: Optional[List[Dict[str, Any]]] = None,
     data_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """
@@ -323,6 +417,8 @@ def save_draft_reconciliation(
             chain_valid=chain_valid,
             head_hash=head_hash,
             chain_error=chain_error,
+            deposits_in_transit=deposits_in_transit,
+            outstanding_checks=outstanding_checks,
         )
 
         existing = con.execute(
@@ -345,6 +441,9 @@ def save_draft_reconciliation(
                 SET batch_id = ?,
                     opening_cents = ?,
                     closing_cents = ?,
+                    deposits_in_transit_cents = ?,
+                    outstanding_checks_cents = ?,
+                    timing_items_json = ?,
                     gl_closing_cents = ?,
                     variance_cents = ?,
                     status = 'draft',
@@ -362,6 +461,9 @@ def save_draft_reconciliation(
                     metrics["batch_id"],
                     o_cents,
                     c_cents,
+                    metrics["deposits_in_transit_cents"],
+                    metrics["outstanding_checks_cents"],
+                    metrics["timing_items_json"],
                     metrics["gl_closing_cents"],
                     metrics["variance_cents"],
                     head_hash,
@@ -377,10 +479,12 @@ def save_draft_reconciliation(
                 """
                 INSERT INTO recon_statements(
                     bank_account_id, batch_id, period_start, period_end,
-                    opening_cents, closing_cents, gl_closing_cents, variance_cents,
+                    opening_cents, closing_cents,
+                    deposits_in_transit_cents, outstanding_checks_cents, timing_items_json,
+                    gl_closing_cents, variance_cents,
                     status, head_hash, reconciled_by, prepared_by, prepared_at,
                     reviewed_by, reviewed_at, note, reconciled_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'draft', ?, ?, ?, ?, '', '', ?, '')
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft', ?, ?, ?, ?, '', '', ?, '')
                 """,
                 (
                     ba_id,
@@ -389,6 +493,9 @@ def save_draft_reconciliation(
                     p_end,
                     o_cents,
                     c_cents,
+                    metrics["deposits_in_transit_cents"],
+                    metrics["outstanding_checks_cents"],
+                    metrics["timing_items_json"],
                     metrics["gl_closing_cents"],
                     metrics["variance_cents"],
                     head_hash,
@@ -529,6 +636,8 @@ def finalize_reconciliation(
     batch_id: Optional[int] = None,
     reconciled_by: str = "cpa",
     note: str = "",
+    deposits_in_transit: Optional[List[Dict[str, Any]]] = None,
+    outstanding_checks: Optional[List[Dict[str, Any]]] = None,
     data_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """
@@ -578,6 +687,8 @@ def finalize_reconciliation(
             chain_valid=chain_valid,
             head_hash=head_hash,
             chain_error=chain_error,
+            deposits_in_transit=deposits_in_transit,
+            outstanding_checks=outstanding_checks,
         )
 
         if not metrics["can_reconcile"]:
@@ -587,8 +698,9 @@ def finalize_reconciliation(
 
         existing = con.execute(
             """
-            SELECT id, status, batch_id, opening_cents, closing_cents, gl_closing_cents,
-                   head_hash, prepared_by, prepared_at, reviewed_by, reviewed_at
+            SELECT id, status, batch_id, opening_cents, closing_cents,
+                   deposits_in_transit_cents, outstanding_checks_cents, timing_items_json,
+                   gl_closing_cents, head_hash, prepared_by, prepared_at, reviewed_by, reviewed_at
             FROM recon_statements
             WHERE bank_account_id = ? AND period_start = ? AND period_end = ?
             """,
@@ -621,6 +733,9 @@ def finalize_reconciliation(
                 if (
                     int(existing["opening_cents"]) != o_cents
                     or int(existing["closing_cents"]) != c_cents
+                    or int(existing["deposits_in_transit_cents"]) != int(metrics["deposits_in_transit_cents"])
+                    or int(existing["outstanding_checks_cents"]) != int(metrics["outstanding_checks_cents"])
+                    or str(existing["timing_items_json"] or "[]") != str(metrics["timing_items_json"])
                     or int(existing["gl_closing_cents"]) != int(metrics["gl_closing_cents"])
                     or existing["batch_id"] != metrics["batch_id"]
                 ):
@@ -640,6 +755,9 @@ def finalize_reconciliation(
                 if (
                     int(existing["opening_cents"]) != o_cents
                     or int(existing["closing_cents"]) != c_cents
+                    or int(existing["deposits_in_transit_cents"]) != int(metrics["deposits_in_transit_cents"])
+                    or int(existing["outstanding_checks_cents"]) != int(metrics["outstanding_checks_cents"])
+                    or str(existing["timing_items_json"] or "[]") != str(metrics["timing_items_json"])
                     or int(existing["gl_closing_cents"]) != int(metrics["gl_closing_cents"])
                     or existing["batch_id"] != metrics["batch_id"]
                     or (signed_hash and signed_hash != head_hash)
@@ -657,6 +775,9 @@ def finalize_reconciliation(
                 SET batch_id = ?,
                     opening_cents = ?,
                     closing_cents = ?,
+                    deposits_in_transit_cents = ?,
+                    outstanding_checks_cents = ?,
+                    timing_items_json = ?,
                     gl_closing_cents = ?,
                     variance_cents = 0,
                     status = 'reconciled',
@@ -674,6 +795,9 @@ def finalize_reconciliation(
                     metrics["batch_id"],
                     o_cents,
                     c_cents,
+                    metrics["deposits_in_transit_cents"],
+                    metrics["outstanding_checks_cents"],
+                    metrics["timing_items_json"],
                     metrics["gl_closing_cents"],
                     head_hash,
                     actor_clean,
@@ -691,10 +815,12 @@ def finalize_reconciliation(
                 """
                 INSERT INTO recon_statements(
                     bank_account_id, batch_id, period_start, period_end,
-                    opening_cents, closing_cents, gl_closing_cents, variance_cents,
+                    opening_cents, closing_cents,
+                    deposits_in_transit_cents, outstanding_checks_cents, timing_items_json,
+                    gl_closing_cents, variance_cents,
                     status, head_hash, reconciled_by, prepared_by, prepared_at,
                     reviewed_by, reviewed_at, note, reconciled_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 'reconciled', ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'reconciled', ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     ba_id,
@@ -703,6 +829,9 @@ def finalize_reconciliation(
                     p_end,
                     o_cents,
                     c_cents,
+                    metrics["deposits_in_transit_cents"],
+                    metrics["outstanding_checks_cents"],
+                    metrics["timing_items_json"],
                     metrics["gl_closing_cents"],
                     head_hash,
                     actor_clean,
@@ -757,13 +886,19 @@ def list_reconciliations(
             if signoff_cols
             else ", '' AS prepared_by, '' AS prepared_at, '' AS reviewed_by, '' AS reviewed_at"
         )
+        timing_cols = has_recon_timing_columns(con)
+        timing_select = (
+            ", rs.deposits_in_transit_cents, rs.outstanding_checks_cents, rs.timing_items_json"
+            if timing_cols
+            else ", 0 AS deposits_in_transit_cents, 0 AS outstanding_checks_cents, '[]' AS timing_items_json"
+        )
         sql = f"""
             SELECT rs.id, rs.bank_account_id, ba.account_code, a.name AS account_name,
                    ba.institution, ba.last4, ba.kind,
                    rs.batch_id, rs.period_start, rs.period_end,
                    rs.opening_cents, rs.closing_cents, rs.gl_closing_cents,
                    rs.variance_cents, rs.status, rs.head_hash,
-                   rs.reconciled_by, rs.note, rs.reconciled_at{signoff_select}
+                   rs.reconciled_by, rs.note, rs.reconciled_at{signoff_select}{timing_select}
             FROM recon_statements rs
             JOIN bank_accounts ba ON ba.id = rs.bank_account_id
             JOIN accounts a ON a.code = ba.account_code
@@ -774,33 +909,52 @@ def list_reconciliations(
             params.append(acct_filter)
         sql += " ORDER BY rs.period_end DESC, rs.period_start DESC, rs.id DESC"
         rows = con.execute(sql, params).fetchall()
-        return [
-            {
-                "id": int(r["id"]),
-                "bank_account_id": int(r["bank_account_id"]),
-                "account_code": r["account_code"],
-                "account_name": r["account_name"],
-                "institution": r["institution"],
-                "last4": r["last4"],
-                "kind": r["kind"],
-                "batch_id": r["batch_id"],
-                "period_start": r["period_start"],
-                "period_end": r["period_end"],
-                "opening_cents": int(r["opening_cents"]),
-                "closing_cents": int(r["closing_cents"]),
-                "gl_closing_cents": int(r["gl_closing_cents"]),
-                "variance_cents": int(r["variance_cents"]),
-                "status": r["status"],
-                "head_hash": r["head_hash"],
-                "reconciled_by": r["reconciled_by"],
-                "prepared_by": r["prepared_by"] or "",
-                "prepared_at": r["prepared_at"] or "",
-                "reviewed_by": r["reviewed_by"] or "",
-                "reviewed_at": r["reviewed_at"] or "",
-                "note": r["note"],
-                "reconciled_at": r["reconciled_at"],
-            }
-            for r in rows
-        ]
+        out: List[Dict[str, Any]] = []
+        for r in rows:
+            closing_c = int(r["closing_cents"])
+            dit_c = int(r["deposits_in_transit_cents"] or 0)
+            oc_c = int(r["outstanding_checks_cents"] or 0)
+            raw_timing = str(r["timing_items_json"] or "[]")
+            try:
+                parsed_timing = json.loads(raw_timing)
+                if not isinstance(parsed_timing, list):
+                    parsed_timing = []
+            except (ValueError, TypeError):
+                parsed_timing = []
+            out.append(
+                {
+                    "id": int(r["id"]),
+                    "bank_account_id": int(r["bank_account_id"]),
+                    "account_code": r["account_code"],
+                    "account_name": r["account_name"],
+                    "institution": r["institution"],
+                    "last4": r["last4"],
+                    "kind": r["kind"],
+                    "batch_id": r["batch_id"],
+                    "period_start": r["period_start"],
+                    "period_end": r["period_end"],
+                    "opening_cents": int(r["opening_cents"]),
+                    "closing_cents": closing_c,
+                    "deposits_in_transit_cents": dit_c,
+                    "outstanding_checks_cents": oc_c,
+                    "adjusted_bank_closing_cents": adjusted_statement_closing_cents(
+                        str(r["kind"] or ""), closing_c, dit_c, oc_c
+                    ),
+                    "timing_items_json": raw_timing,
+                    "timing_items": parsed_timing,
+                    "gl_closing_cents": int(r["gl_closing_cents"]),
+                    "variance_cents": int(r["variance_cents"]),
+                    "status": r["status"],
+                    "head_hash": r["head_hash"],
+                    "reconciled_by": r["reconciled_by"],
+                    "prepared_by": r["prepared_by"] or "",
+                    "prepared_at": r["prepared_at"] or "",
+                    "reviewed_by": r["reviewed_by"] or "",
+                    "reviewed_at": r["reviewed_at"] or "",
+                    "note": r["note"],
+                    "reconciled_at": r["reconciled_at"],
+                }
+            )
+        return out
     finally:
         con.close()

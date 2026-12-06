@@ -1368,9 +1368,16 @@ def _beancount_slug(name: str) -> str:
 
 
 def _csv_safe_cell(val: Any) -> str:
-    """Neutralize spreadsheet formula injection (=, +, -, @, tab, CR) on text columns."""
+    """Neutralize spreadsheet formula injection (=, +, -, @, tab, CR, LF, or leading whitespace + formula) on text columns."""
+    if val is None:
+        return ""
     s = str(val)
-    if s and s[0] in ("=", "+", "-", "@", "\t", "\r"):
+    if not s:
+        return ""
+    stripped = s.lstrip(" \t\r\n")
+    if s[0] in ("=", "+", "-", "@", "\t", "\r", "\n") or (
+        stripped and stripped[0] in ("=", "+", "-", "@")
+    ):
         return "'" + s
     return s
 

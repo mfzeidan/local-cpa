@@ -32,13 +32,20 @@ LocalCPA ships with **two complementary interfaces** backed by the exact same de
 
 Grok Bot and Grok Build CLI connect natively to **Streamable HTTP MCP** servers (`POST /mcp`).
 
+### 0. One-Command Token & Setup Helper
+Generate a fresh 256-bit Bearer token and print the exact copy-pasteable startup and registration commands (no files written):
+```bash
+local-cpa setup --client grok
+```
+This outputs JSON with `bearer_token`, `url` (`http://127.0.0.1:8743/mcp`), `server_command`, `register_command`, and an `irc_7216_warning`.
+
 ### 1. Start LocalCPA Streamable HTTP MCP (strictly on `127.0.0.1`)
 ```bash
-# Safe Draft Mode (auto-generates a 256-bit Bearer token; agent can ingest feeds, attach receipts, triage drafts & preview recon — CANNOT post staged txns or finalize close):
-localcpa mcp --transport http --port 8743 --profile smb-agent
+# Safe Draft Mode (using the token from `local-cpa setup --client grok`, or omit LOCAL_CPA_MCP_TOKEN to auto-generate one on startup):
+LOCAL_CPA_MCP_TOKEN=<token> local-cpa mcp --transport http --port 8743 --profile smb-agent
 
 # Full Close Mode (enables human-confirmed GL posting, final $0.00 recon, and period locks):
-localcpa mcp --transport http --port 8743 --profile smb-agent --allow-direct-post
+LOCAL_CPA_MCP_TOKEN=<token> local-cpa mcp --transport http --port 8743 --profile smb-agent --allow-direct-post
 ```
 
 > **Security defaults:**
@@ -50,8 +57,8 @@ localcpa mcp --transport http --port 8743 --profile smb-agent --allow-direct-pos
 
 ### 2. Register with Grok Build CLI / Grok Bot
 ```bash
-grok mcp add --transport http --header "Authorization: Bearer <token>" localcpa http://127.0.0.1:8743/mcp
-grok mcp list-tools localcpa
+grok mcp add --transport http --header "Authorization: Bearer <token>" local-cpa http://127.0.0.1:8743/mcp
+grok mcp list-tools local-cpa
 ```
 Or in `~/.grok/config.toml`:
 ```toml
@@ -104,6 +111,30 @@ localcpa smb pnl --slug my-biz --start 2026-01-01 --end 2026-12-31
 localcpa smb balance-sheet --slug my-biz --as-of 2026-12-31
 localcpa smb packet --slug my-biz --tax-year 2026 --require-ready
 ```
+
+---
+
+## Quickstart 4: Schedule E Rental — CSV to Binder in 5 Commands
+
+Go from a rental checking CSV to a Schedule E Part I lead sheet and verifiable `.zip` CPA binder in 5 commands:
+
+```bash
+# 1. Create a Schedule E rental workspace (seeds 1010 Checking, 4010 Rents Received, 6140 Repairs, etc.)
+local-cpa smb init-client --slug oak-rental --name "Oak St Rental LLC" --tax-year 2026 --template schedule-e-rental
+
+# 2. Register the rental operating bank account
+local-cpa smb add-account --slug oak-rental --code 1010 --name "Rental Operating Checking" --kind checking --opening 5000.00
+
+# 3. Import bank CSV with exact-cent opening + Σ == closing statement tie-out
+local-cpa smb import-csv --slug oak-rental --account-id 1 rental-2026.csv --opening 5000.00 --closing 21450.00
+
+# 4. Approve staged transactions (e.g. 4010 Rents Received, 6140 Repairs) and post to the hash-chained GL
+local-cpa smb approve --slug oak-rental --txn-ids 1 --account 4010 && local-cpa smb approve --slug oak-rental --txn-ids 2 --account 6140 && local-cpa smb post-ready --slug oak-rental
+
+# 5. Generate the Schedule E Lead Sheet and build the year-end CPA workpaper binder (.zip)
+local-cpa smb lead-sheet --slug oak-rental --tax-year 2026 && local-cpa smb packet --slug oak-rental --tax-year 2026
+```
+*(Tip: Run `local-cpa smb reconcile --slug oak-rental --account-id 1 --start-date 2026-01-01 --end-date 2026-12-31 --opening 5000.00 --closing 21450.00 --finalize` before passing `--require-ready` to `smb packet` to enforce a `$0.00` reconciled close.)*
 
 ---
 

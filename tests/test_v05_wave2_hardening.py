@@ -968,6 +968,7 @@ class TestWave2PreBusySeasonUXFeatures(unittest.TestCase):
                     "Balance_Sheet",
                     "1099_NEC",
                     "Recon_CashFlow",
+                    "General_Ledger",
                 ],
             )
             pnl_xml = zf.read("xl/worksheets/sheet3.xml").decode("utf-8")
@@ -994,7 +995,7 @@ class TestWave2PreBusySeasonUXFeatures(unittest.TestCase):
                 ]
             )
         cli_meta = json.loads(out_buf.getvalue())
-        self.assertEqual(cli_meta["sheet_count"], 6)
+        self.assertEqual(cli_meta["sheet_count"], 7)
         self.assertTrue(cli_xlsx.is_file())
 
         mcp_xlsx = handle_smb_agent_tool_call(

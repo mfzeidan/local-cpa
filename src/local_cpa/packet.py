@@ -10,6 +10,7 @@ bound to the verified ledger `head_hash`.
 from __future__ import annotations
 
 import csv
+import datetime
 import hashlib
 import io
 import json
@@ -30,18 +31,26 @@ from .ledger import (
     verify_chain,
 )
 from .primitives import fmt_money, strict_int
+from .reconcile import adjusted_statement_closing_cents
 from .reports import (
     balance_sheet,
     cash_flow_direct,
     entity_lead_sheet,
+    general_ledger_detail,
     profit_and_loss,
     schedule_c_lead_sheet,
 )
-from .tax_tables import canonical_template_name
-from .schema_smb import get_active_period_lock, has_receipt_attachments_table, has_smb_schema
+from .tax_tables import SUPPORTED_TAX_YEARS, canonical_template_name
+from .schema_smb import (
+    get_active_period_lock,
+    has_receipt_attachments_table,
+    has_recon_timing_columns,
+    has_smb_schema,
+)
 from .tax_1099 import compute_1099_nec_worksheet, export_ask_client_sheet
 from .workspaces import (
     get_workspace,
+    get_workspace_fiscal_period,
     open_workspace_ledger_ro,
     resolve_workspace_paths,
 )
@@ -157,22 +166,29 @@ def _next_steps_for_blockers(blockers: List[str]) -> List[str]:
 def _evaluate_workspace_close_readiness(
     slug: str,
     *,
-    tax_year: int = 2026,
+    tax_year: Optional[int] = None,
     data_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """
     Shared strictly read-only evaluation of close/packet readiness for a workspace
     and tax year. Used by both `get_close_readiness` and `build_year_end_packet`.
     """
-    yr = strict_int(tax_year, "tax_year")
     paths = resolve_workspace_paths(slug, data_dir=data_dir)
     if not paths.books_db.is_file():
         raise FileNotFoundError(f"Workspace '{paths.slug}' ledger not found: {paths.books_db}")
 
     ws = get_workspace(paths.slug, data_dir=data_dir)
-    ws_1099 = compute_1099_nec_worksheet(paths.slug, tax_year=yr, data_dir=data_dir)
-    start_date = f"{yr}-01-01"
-    end_date = f"{yr}-12-31"
+    if tax_year is None:
+        raw_ws_year = ws.get("tax_year")
+        if raw_ws_year is not None and not isinstance(raw_ws_year, bool):
+            yr = strict_int(raw_ws_year, "tax_year")
+        else:
+            yr = datetime.date.today().year
+    else:
+        yr = strict_int(tax_year, "tax_year")
+    effective_1099_year = yr if yr in SUPPORTED_TAX_YEARS else (2025 if yr < min(SUPPORTED_TAX_YEARS) else max(SUPPORTED_TAX_YEARS))
+    ws_1099 = compute_1099_nec_worksheet(paths.slug, tax_year=effective_1099_year, data_dir=data_dir)
+    start_date, end_date = get_workspace_fiscal_period(ws, tax_year=yr)
 
     chain = verify_chain(paths.books_db)
     ws_tpl = canonical_template_name(ws.get("template") or "schedule-c-cash")
@@ -286,9 +302,15 @@ def _evaluate_workspace_close_readiness(
                     (start_date, end_date),
                 ).fetchone()[0]
             )
+            timing_cols = has_recon_timing_columns(con)
+            timing_sql = (
+                "rs.deposits_in_transit_cents, rs.outstanding_checks_cents"
+                if timing_cols
+                else "0 AS deposits_in_transit_cents, 0 AS outstanding_checks_cents"
+            )
             recon_check_rows = con.execute(
-                """
-                SELECT rs.closing_cents, rs.period_end, ba.account_code, ba.kind
+                f"""
+                SELECT rs.closing_cents, {timing_sql}, rs.period_end, ba.account_code, ba.kind
                 FROM recon_statements rs
                 JOIN bank_accounts ba ON ba.id = rs.bank_account_id
                 WHERE rs.status = 'reconciled'
@@ -313,7 +335,13 @@ def _evaluate_workspace_close_readiness(
                     if rcr["kind"] == "credit_card"
                     else int(bal_row["dr"]) - int(bal_row["cr"])
                 )
-                if live_gl != int(rcr["closing_cents"]):
+                expected_gl = adjusted_statement_closing_cents(
+                    str(rcr["kind"] or ""),
+                    int(rcr["closing_cents"]),
+                    int(rcr["deposits_in_transit_cents"] or 0),
+                    int(rcr["outstanding_checks_cents"] or 0),
+                )
+                if live_gl != expected_gl:
                     stale_reconciliations_count += 1
     finally:
         con.close()
@@ -366,7 +394,7 @@ def _evaluate_workspace_close_readiness(
 def get_close_readiness(
     slug: str,
     *,
-    tax_year: int = 2026,
+    tax_year: Optional[int] = None,
     data_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """
@@ -432,12 +460,14 @@ def _render_cover_md(
         else "OPEN ITEMS REQUIRE CPA REVIEW"
     )
 
+    cover_start = str(lead.get("start_date") or f"{tax_year}-01-01")
+    cover_end = str(lead.get("end_date") or f"{tax_year}-12-31")
     lines = [
         f"# Year-End CPA Workpaper Packet — {_md_escape(display_name)} (TY{tax_year})",
         "",
         f"- **Packet Status:** `{readiness}` (`{readiness_verdict}`)",
         f"- **Workspace Slug:** `{ws.get('slug', '')}`",
-        f"- **Tax Year:** `{tax_year}` (`{tax_year}-01-01` to `{tax_year}-12-31`)",
+        f"- **Tax Year:** `{tax_year}` (`{cover_start}` to `{cover_end}`)",
         f"- **Template / Filing Status:** `{template}` / `{filing_status}`",
         f"- **Industry:** {_md_escape(industry)}",
         f"- **EIN (Last 4):** `{ein_last4}`",
@@ -555,6 +585,379 @@ def _render_cover_md(
                 "",
             ]
         )
+    return "\n".join(lines)
+
+
+def _resolve_de_minimis_threshold_cents(
+    ext_meta: Dict[str, str],
+    policy: Optional[Dict[str, Any]] = None,
+) -> Tuple[int, str]:
+    """
+    Resolve the de minimis safe harbor capitalization threshold in exact cents.
+    Defaults to $2,500.00 (250_000 cents, Treas. Reg. § 1.263(a)-1(f) non-AFS limit).
+    """
+    if policy is not None and policy.get("de_minimis_threshold_cents") is not None:
+        val = strict_int(policy["de_minimis_threshold_cents"], "de_minimis_threshold_cents")
+        if val > 0:
+            src = str(policy.get("de_minimis_source") or "workspace policy")
+            return val, src
+    for key in (
+        "de_minimis_threshold_cents",
+        "de_minimis_safe_harbor_cents",
+        "capitalization_threshold_cents",
+    ):
+        raw = ext_meta.get(key)
+        if raw is not None and str(raw).strip() != "":
+            try:
+                val = strict_int(str(raw).strip(), key)
+                if val > 0:
+                    return val, f"workspace policy (`ext_meta.{key}`)"
+            except ValueError:
+                pass
+    return 250_000, "default non-AFS safe harbor"
+
+
+def _render_positions_md(
+    ws: Dict[str, Any],
+    tax_year: int,
+    chain: Dict[str, Any],
+    active_lock: Optional[Dict[str, Any]],
+    blockers: Dict[str, Any],
+    lead: Dict[str, Any],
+    bs: Dict[str, Any],
+    ws_1099: Dict[str, Any],
+    *,
+    recon_payload: Optional[Dict[str, Any]] = None,
+    policy: Optional[Dict[str, Any]] = None,
+    readiness_verdict: str = "EXCEPTIONS_OPEN",
+    readiness_reasons: Optional[List[str]] = None,
+) -> str:
+    """
+    Deterministically render `POSITIONS.md` ("Positions Taken — CPA Workpaper Summary")
+    for inclusion in the immutable year-end CPA `.zip` binder and `MANIFEST.json`.
+    """
+    pol = policy or {}
+    ext_meta: Dict[str, str] = dict(pol.get("ext_meta") or {})
+    display_name = ws.get("display_name") or ws.get("slug") or "Client"
+    ein_last4 = ws.get("ein_last4") or "N/A"
+    industry = ws.get("industry") or "N/A"
+    filing_status = ws.get("filing_status") or "single"
+    template = ws.get("template") or "schedule-c-cash"
+    tpl_canon = canonical_template_name(lead.get("template") or template)
+    form_name = str(lead.get("form") or "Schedule C")
+
+    start_date = str(lead.get("start_date") or f"{tax_year}-01-01")
+    end_date = str(lead.get("end_date") or f"{tax_year}-12-31")
+
+    raw_basis = str(pol.get("accounting_basis") or "").strip().lower()
+    if raw_basis in {"cash", "accrual", "modified_cash", "hybrid"}:
+        accounting_basis = raw_basis
+        basis_source = str(pol.get("accounting_basis_source") or "workspace policy")
+    elif "accrual" in tpl_canon.lower():
+        accounting_basis = "accrual"
+        basis_source = f"template (`{tpl_canon}`)"
+    else:
+        accounting_basis = "cash"
+        basis_source = f"template (`{tpl_canon}`)"
+    basis_label = accounting_basis.replace("_", " ").title()
+
+    de_minimis_cents, de_minimis_source = _resolve_de_minimis_threshold_cents(ext_meta, pol)
+    de_minimis_fmt = _fmt_cents(de_minimis_cents)
+    de_minimis_flagged_count = int(pol.get("de_minimis_flagged_count", 0))
+    two_step_signoff = bool(pol.get("require_two_step_signoff", False))
+
+    bridge = lead["book_to_tax_bridge"]
+    tax_net_fmt = (
+        lead.get("line_31_tentative_profit_formatted")
+        or lead.get("line_21_ordinary_income_formatted")
+        or lead.get("line_22_ordinary_income_formatted")
+        or lead.get("line_21_net_rental_income_formatted")
+        or lead.get("tax_net_income_formatted")
+        or "$0.00"
+    )
+
+    lock_summary = "NONE (Unlocked)"
+    if active_lock:
+        lock_summary = (
+            f"`{active_lock['event_type']}` through `{active_lock['lock_through_date']}` "
+            f"(by `{active_lock['actor']}`, reason: {_md_escape(active_lock['reason'])}, "
+            f"tb_digest: `{active_lock['tb_digest'][:16]}`)"
+        )
+
+    readiness_label = (
+        "READY FOR TAX PREP"
+        if readiness_verdict == "READY"
+        else "OPEN ITEMS REQUIRE CPA REVIEW"
+    )
+
+    lines: List[str] = [
+        f"# Positions Taken — CPA Workpaper Summary ({_md_escape(display_name)}, TY{tax_year})",
+        "",
+        "> Deterministic workpaper summary of accounting methods, tax-return positions, compliance screening rules,",
+        "> statement tie-outs, and cryptographic close controls reflected in this year-end CPA binder.",
+        "",
+        "## 1. Entity Metadata, Accounting Basis & Fiscal Period",
+        "",
+        f"- **Entity / Client Name:** {_md_escape(display_name)}",
+        f"- **Workspace Slug:** `{ws.get('slug', '')}`",
+        f"- **Tax Return Form / Template:** `{form_name}` (`{tpl_canon}`)",
+        f"- **Filing Status:** `{filing_status}`",
+        f"- **Industry:** {_md_escape(industry)}",
+        f"- **EIN (Last 4):** `{ein_last4}`",
+        f"- **Accounting Basis:** `{basis_label}` (`{accounting_basis}`, sourced from {basis_source}; `IRC § 446`)",
+        f"- **Fiscal Period:** `{start_date}` through `{end_date}` (`TY{tax_year}`)",
+        f"- **Binder Readiness Status:** `{readiness_label}` (`{readiness_verdict}`)",
+        "",
+        "## 2. Capitalization Policy — De Minimis Safe Harbor",
+        "",
+        f"- **Capitalization Threshold:** `{de_minimis_fmt}` per invoice or item ({de_minimis_source})",
+        "- **Statutory Authority:** `Treas. Reg. § 1.263(a)-1(f)` (Tangible Property Regulations — De Minimis Safe Harbor Election)",
+        "- **Policy Treatment:** Tangible property outlays below the safe harbor threshold are expensed as incurred;",
+        f"  outlays at or above `{de_minimis_fmt}` are flagged for fixed-asset capitalization review vs. immediate expensing.",
+        "- **Election Note:** Attach the annual `Treas. Reg. § 1.263(a)-1(f)` de minimis safe harbor election statement to the timely filed federal return.",
+        f"- **Transactions Flagged for De Minimis Review in TY{tax_year}:** `{de_minimis_flagged_count}`",
+        "",
+        f"## 3. Book-to-Tax M-1 Adjustments ({form_name})",
+        "",
+        "| Book-to-Tax Reconciliation Item | Authority | Amount |",
+        "|---|---|---:|",
+        f"| Book Net Income (Pre-Tax Adjustments) | GAAP / Cash-Basis Ledger | {bridge['book_net_income_formatted']} |",
+        f"| + 50% Business Meals Disallowed | `IRC § 274(n)` | {bridge['meals_50pct_disallowed_formatted']} |",
+        f"| + Nondeductible Penalties & Fines | `IRC § 162(f)` | {bridge['nondeductible_penalties_formatted']} |",
+        f"| + Other Book-to-Tax Disallowed Differences | Statutory / M-1 | {bridge.get('other_disallowed_formatted', '$0.00')} |",
+        f"| Total M-1 Add-Backs | | {bridge['total_addbacks_formatted']} |",
+        f"| **Reconciled Tax Net Income ({form_name})** | `reconciles={bridge['reconciles']}` | **{tax_net_fmt}** |",
+        "",
+    ]
+
+    # Non-P&L equity / distribution treatment
+    if tpl_canon == "s-corp-1120s":
+        eq = lead.get("shareholder_equity_memo") or {}
+        lines.extend(
+            [
+                "### Shareholder Distributions & Equity Treatment (Excluded from Ordinary Income)",
+                "",
+                f"- **Shareholder Distributions (`3200`, Schedule M-2 / AAA):** `{eq.get('shareholder_distributions_formatted', '$0.00')}`",
+                "- **Position:** Shareholder distributions are recorded directly to equity/AAA and excluded from Form 1120-S ordinary deductions (`IRC § 1368`).",
+                "",
+            ]
+        )
+    elif tpl_canon == "partnership-1065":
+        eq = lead.get("partner_capital_memo") or {}
+        lines.extend(
+            [
+                "### Partner Distributions & Capital Treatment (Excluded from Ordinary Income)",
+                "",
+                f"- **Partner Distributions (`3200`, Schedule M-2):** `{eq.get('partner_distributions_formatted', '$0.00')}`",
+                "- **Position:** Partner draws/distributions are recorded to partner capital accounts and excluded from Form 1065 ordinary deductions (`IRC § 731`).",
+                "",
+            ]
+        )
+    elif tpl_canon == "schedule-e-rental":
+        lines.extend(
+            [
+                "### Rental Property & Depreciation Memo",
+                "",
+                f"- **Properties Reported:** `{lead.get('property_count', 0)}`",
+                f"- **Schedule E Line 18 — Depreciation Expense:** `{lead.get('line_18_depreciation_formatted', '$0.00')}`",
+                "",
+            ]
+        )
+    else:
+        eq = lead.get("owner_equity_memo") or {}
+        lines.extend(
+            [
+                "### Owner Draws & Equity Activity (Balance Sheet Only — Excluded from Schedule C)",
+                "",
+                "| Equity Account | Balance Sheet Activity |",
+                "|---|---:|",
+                f"| Owner Contributions (`3100`) | {eq.get('owner_contributions_formatted', '$0.00')} |",
+                f"| Owner Draws & Personal (`3200`) | {eq.get('owner_draws_formatted', '$0.00')} |",
+                f"| Owner Estimated Taxes Paid (`3300`) | {eq.get('owner_est_taxes_paid_formatted', '$0.00')} |",
+                "",
+            ]
+        )
+
+    # Section 4: 1099-NEC Screening Policy
+    summary_1099 = ws_1099.get("summary") or {}
+    w9_chase = ws_1099.get("w9_chase_list") or []
+    unmapped_1099 = ws_1099.get("unmapped_payees") or []
+    eff_1099_yr = int(ws_1099.get("tax_year", tax_year))
+    threshold_fmt = str(ws_1099.get("threshold_formatted", "$2,000.00"))
+    authority_1099 = str(ws_1099.get("authority") or "")
+    if eff_1099_yr <= 2025:
+        threshold_regime = "TY2025 `$600.00` statutory threshold (`IRC § 6041A`; TY2026+ increases to `$2,000.00` under OBBBA)"
+    else:
+        threshold_regime = "TY2026+ `$2,000.00` OBBBA threshold (`P.L. 119-21`, raised from TY2025 `$600.00`)"
+
+    lines.extend(
+        [
+            "## 4. Form 1099-NEC Screening & Payment Rail Policy",
+            "",
+            f"- **Active TY{eff_1099_yr} Reporting Threshold:** `{threshold_fmt}` — {threshold_regime}",
+            f"- **Statutory Authority:** `{_md_escape(authority_1099)}`" if authority_1099 else "- **Statutory Authority:** `IRC § 6041A`",
+            "- **Payment Rail Exclusions (`IRC § 6050W`):** Credit card, debit card, and Third-Party Settlement Organization (TPSO / PayPal / Stripe) payments are excluded from Form 1099-NEC and reported on Form 1099-K by the payment processor.",
+            "- **Entity Exemptions:** C-Corporations, S-Corporations, and tax-exempt/government entities are excluded, except legal and medical service payments (`IRC § 6045(f)` / `IRC § 6041`).",
+            "",
+            "| 1099-NEC Screening Metric | Value |",
+            "|---|---:|",
+            f"| Reportable Vendors (`>= {threshold_fmt}`) | {summary_1099.get('requires_1099_nec_count', 0)} |",
+            f"| Total Reportable Rail Payments (ACH / Check / Wire / Zelle / Cash) | {summary_1099.get('total_reportable_rail_formatted', '$0.00')} |",
+            f"| Total Excluded Card / TPSO Payments (`IRC § 6050W` / 1099-K rail) | {summary_1099.get('total_excluded_card_or_tpso_formatted', '$0.00')} |",
+            f"| Reportable / Approaching Vendors Missing W-9 (`w9_chase_list`) | {len(w9_chase)} |",
+            f"| Unmapped Payees on 1099-Tracked Accounts | {len(unmapped_1099)} |",
+            "",
+        ]
+    )
+    if w9_chase:
+        lines.extend(
+            [
+                "### Missing W-9 Action Items",
+                "",
+                "| Vendor | Classification | W-9 Status | Reportable Rail Paid |",
+                "|---|---|---|---:|",
+            ]
+        )
+        for item in sorted(w9_chase, key=lambda x: str(x.get("vendor_name") or "").lower()):
+            lines.append(
+                f"| {_md_escape(item.get('vendor_name'))} "
+                f"| `{_md_escape(item.get('tax_classification'))}` "
+                f"| `{_md_escape(item.get('w9_status'))}` "
+                f"| {item.get('reportable_rail_formatted', '$0.00')} |"
+            )
+        lines.append("")
+
+    # Section 5: Statement Tie-Out Summary
+    recons = list((recon_payload or {}).get("reconciliations") or [])
+    batches = list((recon_payload or {}).get("import_batches") or [])
+    # Scope to statements overlapping [start_date, end_date]
+    yr_recons = [
+        r for r in recons
+        if str(r.get("period_end") or "") >= start_date and str(r.get("period_start") or "") <= end_date
+    ]
+    yr_batches = [
+        b for b in batches
+        if str(b.get("period_end") or "") >= start_date and str(b.get("period_start") or "") <= end_date
+    ]
+
+    acct_summary: Dict[str, Dict[str, Any]] = {}
+    for b in yr_batches:
+        code = str(b.get("account_code") or "")
+        entry = acct_summary.setdefault(
+            code,
+            {
+                "account_code": code,
+                "institution": "",
+                "last4": "",
+                "kind": "",
+                "batch_count": 0,
+                "recon_count": 0,
+                "stmt_variance_abs_cents": 0,
+                "gl_variance_abs_cents": 0,
+            },
+        )
+        entry["batch_count"] += 1
+        entry["stmt_variance_abs_cents"] += abs(int(b.get("variance_cents") or 0))
+
+    for r in yr_recons:
+        code = str(r.get("account_code") or "")
+        entry = acct_summary.setdefault(
+            code,
+            {
+                "account_code": code,
+                "institution": "",
+                "last4": "",
+                "kind": "",
+                "batch_count": 0,
+                "recon_count": 0,
+                "stmt_variance_abs_cents": 0,
+                "gl_variance_abs_cents": 0,
+            },
+        )
+        if r.get("institution"):
+            entry["institution"] = str(r["institution"])
+        if r.get("last4"):
+            entry["last4"] = str(r["last4"])
+        if r.get("kind"):
+            entry["kind"] = str(r["kind"])
+        if str(r.get("status") or "") == "reconciled":
+            entry["recon_count"] += 1
+        entry["gl_variance_abs_cents"] += abs(int(r.get("variance_cents") or 0))
+
+    lines.extend(
+        [
+            "## 5. Statement Tie-Out & Reconciliation Summary",
+            "",
+            f"- **Balance Sheet Tie-Out:** `{'BALANCED' if bs.get('balanced') else 'OUT OF BALANCE'}` "
+            f"(Assets {bs['total_assets_formatted']} == Liabilities + Equity {bs['total_liabilities_and_equity_formatted']})",
+            f"- **Transfers Clearing (`1099`) Year-End Balance:** `{blockers.get('transfers_clearing_balance_formatted', '$0.00')}`",
+            "",
+        ]
+    )
+    if acct_summary:
+        lines.extend(
+            [
+                "| Account | Institution / Last 4 | Type | Statements Imported | Reconciled | Statement Tie-Out Variance | GL Recon Variance | Status |",
+                "|---|---|---|---:|---:|---:|---:|---|",
+            ]
+        )
+        for code in sorted(acct_summary.keys()):
+            a = acct_summary[code]
+            inst_label = _md_escape(a["institution"]) if a["institution"] else "Bank/Card"
+            if a["last4"]:
+                inst_label = f"{inst_label} (••••{a['last4']})"
+            kind_label = a["kind"] or "bank"
+            stmt_var_fmt = _fmt_cents(a["stmt_variance_abs_cents"])
+            gl_var_fmt = _fmt_cents(a["gl_variance_abs_cents"])
+            if a["stmt_variance_abs_cents"] == 0 and a["gl_variance_abs_cents"] == 0 and a["recon_count"] >= a["batch_count"] and a["recon_count"] > 0:
+                status_label = "`RECONCILED ($0.00)`"
+            elif a["stmt_variance_abs_cents"] != 0 or a["gl_variance_abs_cents"] != 0:
+                status_label = "`VARIANCE`"
+            else:
+                status_label = "`PENDING_RECON`"
+            lines.append(
+                f"| `{code}` | {inst_label} | `{kind_label}` | {a['batch_count']} | {a['recon_count']} "
+                f"| {stmt_var_fmt} | {gl_var_fmt} | {status_label} |"
+            )
+        lines.append("")
+    else:
+        lines.extend(
+            [
+                f"No bank or credit card statement batches imported for TY{tax_year}.",
+                "",
+            ]
+        )
+
+    # Section 6: Cryptographic Integrity & Close Controls
+    lines.extend(
+        [
+            "## 6. Cryptographic Integrity, Period Lock & Open Review Controls",
+            "",
+            f"- **Ledger Hash-Chain Verification (`verify_chain`):** `{'VERIFIED' if chain.get('valid') else 'INVALID'}`",
+            f"- **Ledger Head Hash:** `{chain.get('head_hash', 'GENESIS')}`",
+            f"- **Journal Entries Verified:** `{chain.get('entries_verified', 0)}` (Core Schema v`{chain.get('schema_version', 2)}`, `{chain.get('mode', 'sha256')}`)",
+            f"- **Active Period Lock:** {lock_summary}",
+            f"- **Two-Step Sign-Off Policy (`require_two_step_signoff`):** `{'ENABLED' if two_step_signoff else 'DISABLED'}`",
+            "",
+            "| Close Control Check | Open Count |",
+            "|---|---:|",
+            f"| Transactions Needs Review (`needs_review`) | {blockers.get('needs_review_count', 0)} |",
+            f"| Ready but Unposted Drafts (`ready`) | {blockers.get('ready_unposted_count', 0)} |",
+            f"| Unresolved Client Questions (`ask_client`) | {blockers.get('ask_client_count', 0)} |",
+            f"| Unreconciled Statement Batches | {blockers.get('unreconciled_batches_count', 0)} |",
+            f"| Stale Reconciliations | {blockers.get('stale_reconciliations_count', 0)} |",
+            f"| 1099-NEC Vendors Missing W-9 | {blockers.get('missing_w9_1099_count', 0)} |",
+            f"| Unmapped P&L Accounts Missing Tax-Line Map | {blockers.get('unmapped_accounts_count', 0)} |",
+            "",
+        ]
+    )
+    if readiness_reasons:
+        lines.append(f"**Open Readiness Exceptions:** `{'`, `'.join(readiness_reasons)}`")
+        lines.append("")
+    else:
+        lines.append("**Close Control Verdict:** No open exceptions; ledger and workpapers are `READY` for tax preparation.")
+        lines.append("")
+
     return "\n".join(lines)
 
 
@@ -1068,6 +1471,7 @@ def build_year_end_packet(
     tax_year: int = 2026,
     output_path: Optional[Path] = None,
     require_ready: bool = False,
+    include_qb_export: bool = False,
     data_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """
@@ -1105,13 +1509,52 @@ def build_year_end_packet(
         data_dir=data_dir,
     )
     tb_md = export_trial_balance_md(paths.books_db, as_of=end_date)
-    gl_csv = export_csv(paths.books_db)
+    gl_detail = general_ledger_detail(
+        paths.slug,
+        start_date=start_date,
+        end_date=end_date,
+        data_dir=data_dir,
+    )
+    gl_lines = gl_detail.get("lines", [])
+    citation_by_entry: Dict[str, str] = {}
+    for gl_row in gl_lines:
+        eid = str(gl_row.get("entry_id") or "")
+        cit = str(gl_row.get("source_citation") or "")
+        if eid and cit and eid not in citation_by_entry:
+            citation_by_entry[eid] = cit
+
+    raw_gl_csv = export_csv(paths.books_db)
+    gl_in = io.StringIO(raw_gl_csv)
+    gl_reader = csv.reader(gl_in)
+    gl_rows = list(gl_reader)
+    if gl_rows:
+        header = gl_rows[0]
+        if "source_citation" not in header:
+            eid_idx = header.index("entry_id") if "entry_id" in header else -1
+            gl_out = io.StringIO()
+            gl_writer = csv.writer(gl_out)
+            gl_writer.writerow(header + ["source_citation"])
+            for row in gl_rows[1:]:
+                eid_val = row[eid_idx] if 0 <= eid_idx < len(row) else ""
+                gl_writer.writerow(row + [_csv_safe_cell(citation_by_entry.get(eid_val, ""))])
+            gl_csv = gl_out.getvalue()
+        else:
+            gl_csv = raw_gl_csv
+    else:
+        gl_csv = raw_gl_csv
     ask_client_md = export_ask_client_sheet(paths.slug, fmt="markdown", data_dir=data_dir)
     beancount_txt = export_beancount(paths.books_db)
 
     con = open_workspace_ledger_ro(paths.slug, data_dir=data_dir)
     try:
         smb_schema_version = None
+        positions_policy: Dict[str, Any] = {
+            "ext_meta": {},
+            "accounting_basis": "",
+            "accounting_basis_source": "",
+            "de_minimis_flagged_count": 0,
+            "require_two_step_signoff": False,
+        }
         recon_payload: Dict[str, Any] = {
             "slug": paths.slug,
             "tax_year": yr,
@@ -1121,24 +1564,77 @@ def build_year_end_packet(
         }
 
         if smb:
-            ver_row = con.execute(
-                "SELECT value FROM ext_meta WHERE key = 'smb_schema_version'"
-            ).fetchone()
-            if ver_row:
-                smb_schema_version = ver_row["value"]
+            ext_meta_map: Dict[str, str] = {
+                str(r["key"]): str(r["value"])
+                for r in con.execute("SELECT key, value FROM ext_meta").fetchall()
+            }
+            positions_policy["ext_meta"] = ext_meta_map
+            smb_schema_version = ext_meta_map.get("smb_schema_version")
+            positions_policy["require_two_step_signoff"] = (
+                ext_meta_map.get("require_two_step_signoff") == "1"
+            )
 
+            tp_row = con.execute(
+                "SELECT accounting_basis FROM tax_profile WHERE tax_year = ?",
+                (yr,),
+            ).fetchone()
+            if tp_row is None:
+                tp_row = con.execute(
+                    "SELECT accounting_basis FROM tax_profile ORDER BY tax_year DESC LIMIT 1"
+                ).fetchone()
+            if tp_row is not None and str(tp_row["accounting_basis"] or "").strip():
+                positions_policy["accounting_basis"] = str(tp_row["accounting_basis"]).strip().lower()
+                positions_policy["accounting_basis_source"] = "workspace `tax_profile`"
+            elif ext_meta_map.get("accounting_basis", "").strip():
+                positions_policy["accounting_basis"] = ext_meta_map["accounting_basis"].strip().lower()
+                positions_policy["accounting_basis_source"] = "workspace `ext_meta`"
+
+            positions_policy["de_minimis_flagged_count"] = int(
+                con.execute(
+                    """
+                    SELECT COUNT(*)
+                    FROM txn_review tr
+                    JOIN bank_txns bt ON bt.id = tr.bank_txn_id
+                    WHERE tr.de_minimis_flag = 1
+                      AND bt.txn_date >= ?
+                      AND bt.txn_date <= ?
+                    """,
+                    (start_date, end_date),
+                ).fetchone()[0]
+            )
+
+            timing_cols = has_recon_timing_columns(con)
+            timing_select = (
+                ", rs.deposits_in_transit_cents, rs.outstanding_checks_cents, rs.timing_items_json"
+                if timing_cols
+                else ", 0 AS deposits_in_transit_cents, 0 AS outstanding_checks_cents, '[]' AS timing_items_json"
+            )
             recon_rows = con.execute(
-                """
+                f"""
                 SELECT rs.id, rs.bank_account_id, ba.account_code, ba.institution, ba.last4, ba.kind,
                        rs.batch_id, rs.period_start, rs.period_end,
                        rs.opening_cents, rs.closing_cents, rs.gl_closing_cents, rs.variance_cents,
-                       rs.status, rs.head_hash, rs.reconciled_by, rs.note, rs.reconciled_at
+                       rs.status, rs.head_hash, rs.reconciled_by, rs.note, rs.reconciled_at{timing_select}
                 FROM recon_statements rs
                 JOIN bank_accounts ba ON ba.id = rs.bank_account_id
                 ORDER BY ba.account_code ASC, rs.period_start ASC, rs.id ASC
                 """
             ).fetchall()
-            recon_payload["reconciliations"] = [dict(r) for r in recon_rows]
+            recon_list: List[Dict[str, Any]] = []
+            for r in recon_rows:
+                rd = dict(r)
+                dit_c = int(rd.get("deposits_in_transit_cents") or 0)
+                oc_c = int(rd.get("outstanding_checks_cents") or 0)
+                rd["deposits_in_transit_cents"] = dit_c
+                rd["outstanding_checks_cents"] = oc_c
+                rd["adjusted_bank_closing_cents"] = adjusted_statement_closing_cents(
+                    str(rd.get("kind") or ""),
+                    int(rd["closing_cents"]),
+                    dit_c,
+                    oc_c,
+                )
+                recon_list.append(rd)
+            recon_payload["reconciliations"] = recon_list
 
             batch_rows = con.execute(
                 """
@@ -1273,6 +1769,7 @@ def build_year_end_packet(
         cf=cf,
         ws_1099=ws_1099,
         reconciliations=recon_payload["reconciliations"],
+        gl_lines=gl_lines,
     )
     workpaper_files: List[Tuple[str, bytes]] = [
         (
@@ -1305,7 +1802,41 @@ def build_year_end_packet(
         ("08_OPEN_CLIENT_QUESTIONS.md", ask_client_md.encode("utf-8")),
         ("09_LEDGER.beancount", beancount_txt.encode("utf-8")),
         ("10_WORKPAPERS.xlsx", workpapers_xlsx),
+        (
+            "POSITIONS.md",
+            _render_positions_md(
+                ws,
+                yr,
+                chain,
+                active_lock,
+                blockers,
+                lead,
+                bs,
+                ws_1099,
+                recon_payload=recon_payload,
+                policy=positions_policy,
+                readiness_verdict=readiness_verdict,
+                readiness_reasons=readiness_reasons,
+            ).encode("utf-8"),
+        ),
     ]
+    if include_qb_export:
+        from .qb_export import export_qbd_iif, export_qbo_journal_csv
+
+        qbd_iif = export_qbd_iif(
+            paths.slug,
+            start_date=start_date,
+            end_date=end_date,
+            data_dir=data_dir,
+        )
+        qbo_csv = export_qbo_journal_csv(
+            paths.slug,
+            start_date=start_date,
+            end_date=end_date,
+            data_dir=data_dir,
+        )
+        workpaper_files.append(("11_QUICKBOOKS_DESKTOP.iif", qbd_iif.encode("utf-8")))
+        workpaper_files.append(("12_QBO_JOURNAL_BATCH.csv", qbo_csv.encode("utf-8")))
     if receipt_zip_entries:
         workpaper_files.append(
             (

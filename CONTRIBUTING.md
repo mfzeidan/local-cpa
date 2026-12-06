@@ -12,6 +12,14 @@ Thank you for helping build a 100% local, auditable, open-source accounting work
 
 ## Running Tests Locally
 
+Zero-install (no `pip` / `setuptools` required):
+
+```bash
+PYTHONPATH=src python3 -m unittest discover -s tests -v
+```
+
+Or after an editable install:
+
 ```bash
 pip install -e .
 python3 -m unittest discover -s tests -v

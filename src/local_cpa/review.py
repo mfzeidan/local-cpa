@@ -23,9 +23,11 @@ from .ledger import (
     reverse_entry,
     validate_iso_date,
 )
+from .reports import format_source_citation
 from .schema_smb import (
     ensure_smb_schema,
     get_workspace_policy,
+    has_receipt_attachments_table,
     has_signoff_columns,
     has_smb_schema,
 )
@@ -64,6 +66,147 @@ _STATUS_SORT_ORDER = {
     "excluded_dup": 3,
     "posted": 4,
 }
+
+_STAGE_SORT_ORDER = {
+    "needs_review": 0,
+    "ask_client": 0,
+    "ready": 1,
+    "excluded_dup": 2,
+    "posted": 3,
+}
+
+LOW_CONFIDENCE_THRESHOLD = 0.80
+
+EXCEPTION_BUCKET_ORDER: Dict[str, int] = {
+    "guardrail_block": 0,
+    "category_drift": 1,
+    "low_confidence": 2,
+    "uncategorized": 3,
+    "routine_rule_match": 4,
+}
+
+_LOW_CONFIDENCE_SOURCES = frozenset({"llm", "llm_suggested", "ai", "unverified"})
+
+
+def _empty_drift_meta(prior_acct: Optional[str] = None) -> Dict[str, Any]:
+    return {
+        "prior_posted_account_code": prior_acct,
+        "category_drift": False,
+        "drift_prior_account": None,
+        "drift_prior_account_name": "",
+        "drift_prior_months": 0,
+        "drift_summary": "",
+    }
+
+
+def _compute_prior_month_drift(
+    norm_payee: str,
+    txn_date: str,
+    suggested_account_code: Optional[str],
+    status: str,
+    posted_history_by_payee: Dict[str, List[Tuple[str, str, str]]],
+    account_names: Dict[str, str],
+) -> Dict[str, Any]:
+    """
+    Compare a staged transaction's suggested account against the dominant posted
+    account for `norm_payee` in strictly earlier YYYY-MM months.
+    """
+    pkey = (norm_payee or "").strip().upper()
+    if status == "posted" or not pkey or not txn_date or len(txn_date) < 7:
+        return _empty_drift_meta(None)
+
+    staged_ym = txn_date[:7]
+    hist = posted_history_by_payee.get(pkey)
+    if not hist:
+        return _empty_drift_meta(None)
+
+    prior_rows = [item for item in hist if item[0] < staged_ym]
+    if not prior_rows:
+        return _empty_drift_meta(None)
+
+    counts: Dict[str, int] = {}
+    months_by_acct: Dict[str, set[str]] = {}
+    last_date_by_acct: Dict[str, str] = {}
+    for ym, hdate, acct_code in prior_rows:
+        counts[acct_code] = counts.get(acct_code, 0) + 1
+        months_by_acct.setdefault(acct_code, set()).add(ym)
+        prev_last = last_date_by_acct.get(acct_code, "")
+        if hdate > prev_last:
+            last_date_by_acct[acct_code] = hdate
+
+    def _date_rank(d: str) -> int:
+        digits = re.sub(r"\D", "", d or "")[:8]
+        return int(digits) if digits else 0
+
+    dominant_acct = min(
+        counts.keys(),
+        key=lambda c: (-counts[c], -len(months_by_acct[c]), -_date_rank(last_date_by_acct[c]), c),
+    )
+    prior_months = len(months_by_acct[dominant_acct])
+    prior_name = account_names.get(dominant_acct, "")
+
+    cur_code = (suggested_account_code or "").strip()
+    if cur_code and cur_code != dominant_acct:
+        cur_name = account_names.get(cur_code, "")
+        prior_label = f"{dominant_acct} {prior_name}".strip()
+        cur_label = f"{cur_code} {cur_name}".strip()
+        month_word = "month" if prior_months == 1 else "months"
+        return {
+            "prior_posted_account_code": dominant_acct,
+            "category_drift": True,
+            "drift_prior_account": dominant_acct,
+            "drift_prior_account_name": prior_name,
+            "drift_prior_months": prior_months,
+            "drift_summary": f"Posted to {prior_label} in {prior_months} prior {month_word} → suggested {cur_label}",
+        }
+    return _empty_drift_meta(dominant_acct)
+
+
+def _classify_exception_bucket(
+    *,
+    status: str,
+    suggested_account_code: Optional[str],
+    suggestion_source: Optional[str],
+    confidence: Optional[float],
+    guardrail_flags: Sequence[str],
+    de_minimis_flag: bool,
+    category_drift: bool,
+    valid_account_codes: set[str],
+) -> str:
+    """
+    Classify a review item or payee group into an explicit exception bucket
+    in deterministic priority order:
+      1. guardrail_block
+      2. category_drift
+      3. low_confidence
+      4. uncategorized
+      5. routine_rule_match
+    """
+    acct = (suggested_account_code or "").strip()
+    src = (suggestion_source or "none").strip().lower()
+
+    if (
+        status == "ask_client"
+        or bool(guardrail_flags)
+        or bool(de_minimis_flag)
+        or (bool(acct) and valid_account_codes and acct not in valid_account_codes)
+    ):
+        return "guardrail_block"
+
+    if category_drift:
+        return "category_drift"
+
+    if not acct:
+        return "uncategorized"
+
+    if (
+        (confidence is not None and float(confidence) < LOW_CONFIDENCE_THRESHOLD)
+        or src in _LOW_CONFIDENCE_SOURCES
+        or src.startswith("llm")
+    ):
+        return "low_confidence"
+
+    return "routine_rule_match"
 
 
 def _detect_workspace_template_on_con(con: sqlite3.Connection) -> str:
@@ -321,11 +464,18 @@ def get_review_queue(
         "excluded_dup": 0,
     }
 
+    empty_exception_counts: Dict[str, int] = {k: 0 for k in EXCEPTION_BUCKET_ORDER}
+
     con = open_workspace_ledger_ro(slug, data_dir=data_dir)
     try:
         if not has_smb_schema(con):
             return {
                 "counts_by_status": counts_by_status,
+                "require_two_step_signoff": False,
+                "drift_group_count": 0,
+                "exception_counts": empty_exception_counts,
+                "routine_count": 0,
+                "exception_group_count": 0,
                 "total_groups": 0,
                 "groups": [],
             }
@@ -351,12 +501,29 @@ def get_review_queue(
             else ", '' AS prepared_by, '' AS prepared_at, '' AS reviewed_by, '' AS reviewed_at"
         )
 
+        bt_cols = {r[1] for r in con.execute("PRAGMA table_info(bank_txns)").fetchall()}
+        page_col_sql = "bt.source_page" if "source_page" in bt_cols else "NULL"
+        row_col_sql = (
+            "COALESCE(bt.source_row_index, bt.row_num)"
+            if "source_row_index" in bt_cols
+            else "bt.row_num"
+        )
+
+        account_names: Dict[str, str] = {
+            str(ar["code"]): str(ar["name"] or "")
+            for ar in con.execute("SELECT code, name FROM accounts").fetchall()
+        }
+        valid_account_codes: set[str] = set(account_names.keys())
+
         sql = f"""
             SELECT bt.id AS bank_txn_id, bt.batch_id, bt.bank_account_id,
                    ba.account_code AS bank_account_code, ba.kind AS bank_kind,
                    bt.row_num, bt.txn_date, bt.raw_description, bt.norm_payee,
                    bt.signed_cents, bt.duplicate_ordinal, bt.within_batch_repeat,
                    bt.fingerprint,
+                   {page_col_sql} AS source_page,
+                   {row_col_sql} AS source_row_index,
+                   sd.filename AS source_file,
                    tr.status, tr.target_account_code, tr.vendor_id,
                    v.name AS vendor_name,
                    tr.splits_json, tr.paired_bank_txn_id,
@@ -367,6 +534,8 @@ def get_review_queue(
             FROM bank_txns bt
             JOIN bank_accounts ba ON ba.id = bt.bank_account_id
             JOIN txn_review tr ON tr.bank_txn_id = bt.id
+            LEFT JOIN import_batches ib ON ib.id = bt.batch_id
+            LEFT JOIN source_documents sd ON sd.id = ib.source_document_id
             LEFT JOIN vendors v ON v.id = tr.vendor_id
             WHERE 1=1
         """
@@ -381,11 +550,13 @@ def get_review_queue(
 
         rows = con.execute(sql, params).fetchall()
 
-        prior_posted_by_payee: Dict[str, str] = {}
+        # Fetch posted history by normalized payee (strictly non-reversed entries).
+        # Covers both standard txn_review postings and entry_links/journal_lines postings.
+        posted_history_by_payee: Dict[str, List[Tuple[str, str, str]]] = {}
+        seen_posted_txn_ids: set[int] = set()
         posted_hist = con.execute(
             """
-            SELECT bt.norm_payee, tr.target_account_code,
-                   COUNT(*) AS cnt, MAX(bt.txn_date) AS last_date
+            SELECT bt.id AS bank_txn_id, bt.norm_payee, bt.txn_date, tr.target_account_code
             FROM txn_review tr
             JOIN bank_txns bt ON bt.id = tr.bank_txn_id
             LEFT JOIN journal_entries je_rev ON je_rev.reverses_entry_id = tr.posted_entry_id
@@ -393,14 +564,84 @@ def get_review_queue(
               AND tr.target_account_code IS NOT NULL
               AND bt.norm_payee != ''
               AND je_rev.id IS NULL
-            GROUP BY bt.norm_payee, tr.target_account_code
-            ORDER BY bt.norm_payee ASC, cnt DESC, last_date DESC, tr.target_account_code ASC
+            ORDER BY bt.txn_date ASC, bt.id ASC
             """
         ).fetchall()
         for phr in posted_hist:
-            pkey = str(phr["norm_payee"]).strip()
-            if pkey and pkey not in prior_posted_by_payee:
-                prior_posted_by_payee[pkey] = str(phr["target_account_code"])
+            pkey = str(phr["norm_payee"]).strip().upper()
+            hdate = str(phr["txn_date"] or "")
+            acct_code = str(phr["target_account_code"]).strip()
+            if pkey and len(hdate) >= 7 and acct_code:
+                posted_history_by_payee.setdefault(pkey, []).append((hdate[:7], hdate, acct_code))
+                seen_posted_txn_ids.add(int(phr["bank_txn_id"]))
+
+        # Fallback: non-reversed journal_entries linked via entry_links whose bank_txn wasn't
+        # covered by txn_review.target_account_code (e.g. direct entry_links or splits).
+        link_hist = con.execute(
+            """
+            SELECT bt.id AS bank_txn_id, bt.norm_payee, bt.txn_date,
+                   jl.account_code,
+                   MAX(jl.debit_cents, jl.credit_cents) AS line_amt
+            FROM entry_links el
+            JOIN bank_txns bt ON bt.id = el.bank_txn_id
+            JOIN bank_accounts ba ON ba.id = bt.bank_account_id
+            JOIN journal_entries je ON je.id = el.entry_id
+            JOIN journal_lines jl ON jl.entry_id = je.id
+            LEFT JOIN journal_entries je_rev ON je_rev.reverses_entry_id = je.id
+            WHERE bt.norm_payee != ''
+              AND je.reverses_entry_id IS NULL
+              AND je_rev.id IS NULL
+              AND el.link_type != 'transfer'
+              AND jl.account_code != ba.account_code
+              AND jl.account_code NOT IN (SELECT account_code FROM bank_accounts)
+            ORDER BY bt.id ASC, line_amt DESC, jl.id ASC
+            """
+        ).fetchall()
+        for lhr in link_hist:
+            bid = int(lhr["bank_txn_id"])
+            if bid in seen_posted_txn_ids:
+                continue
+            pkey = str(lhr["norm_payee"]).strip().upper()
+            hdate = str(lhr["txn_date"] or "")
+            acct_code = str(lhr["account_code"]).strip()
+            if pkey and len(hdate) >= 7 and acct_code:
+                posted_history_by_payee.setdefault(pkey, []).append((hdate[:7], hdate, acct_code))
+                seen_posted_txn_ids.add(bid)
+
+        # Fetch attached receipt metadata for all returned bank_txns
+        receipts_by_txn: Dict[int, List[Dict[str, Any]]] = {}
+        if rows and has_receipt_attachments_table(con):
+            txn_ids = sorted({int(r["bank_txn_id"]) for r in rows})
+            for i in range(0, len(txn_ids), 500):
+                chunk = txn_ids[i : i + 500]
+                ph = ",".join("?" for _ in chunk)
+                r_rows = con.execute(
+                    f"""
+                    SELECT ra.id AS receipt_id, ra.bank_txn_id, ra.entry_id,
+                           ra.receipt_date, ra.amount_cents, ra.vendor_hint, ra.note,
+                           sd.id AS source_document_id, sd.filename, sd.mime_type, sd.byte_size
+                    FROM receipt_attachments ra
+                    JOIN source_documents sd ON sd.id = ra.source_document_id
+                    WHERE ra.bank_txn_id IN ({ph})
+                    ORDER BY ra.id ASC
+                    """,
+                    chunk,
+                ).fetchall()
+                for rr in r_rows:
+                    bid = int(rr["bank_txn_id"])
+                    receipts_by_txn.setdefault(bid, []).append(
+                        {
+                            "receipt_id": int(rr["receipt_id"]),
+                            "source_document_id": int(rr["source_document_id"]),
+                            "filename": rr["filename"],
+                            "mime_type": rr["mime_type"],
+                            "byte_size": int(rr["byte_size"]),
+                            "receipt_date": rr["receipt_date"] or "",
+                            "note": rr["note"] or "",
+                            "vendor_hint": rr["vendor_hint"] or "",
+                            "amount_cents": int(rr["amount_cents"]) if rr["amount_cents"] is not None else None,
+                        }
+                    )
     finally:
         con.close()
 
@@ -408,16 +649,42 @@ def get_review_queue(
     for r in rows:
         group_payee = (r["norm_payee"] or "").strip() or r["raw_description"]
         key = (group_payee, r["status"])
-        prior_acct = prior_posted_by_payee.get((r["norm_payee"] or "").strip())
         cur_acct = r["target_account_code"]
-        is_drift = bool(
-            r["status"] != "posted"
-            and prior_acct
-            and cur_acct
-            and str(cur_acct) != str(prior_acct)
+        drift = _compute_prior_month_drift(
+            r["norm_payee"] or "",
+            r["txn_date"] or "",
+            cur_acct,
+            r["status"],
+            posted_history_by_payee,
+            account_names,
         )
+        g_flags = _safe_json_list(r["guardrail_flags_json"])
+        de_min = bool(r["de_minimis_flag"])
+        txn_bucket = _classify_exception_bucket(
+            status=r["status"],
+            suggested_account_code=cur_acct,
+            suggestion_source=r["suggestion_source"],
+            confidence=r["confidence"],
+            guardrail_flags=g_flags,
+            de_minimis_flag=de_min,
+            category_drift=drift["category_drift"],
+            valid_account_codes=valid_account_codes,
+        )
+        src_file = r["source_file"] or None
+        src_page = int(r["source_page"]) if r["source_page"] is not None else None
+        src_row_idx = int(r["source_row_index"]) if r["source_row_index"] is not None else None
+        src_citation = format_source_citation(src_file, page=src_page, row_index=src_row_idx)
+        bid = int(r["bank_txn_id"])
+        evidence = {
+            "raw_memo": r["raw_description"],
+            "source_file": src_file,
+            "source_page": src_page,
+            "source_row_index": src_row_idx,
+            "source_citation": src_citation,
+            "receipts": receipts_by_txn.get(bid, []),
+        }
         txn_dict = {
-            "bank_txn_id": int(r["bank_txn_id"]),
+            "bank_txn_id": bid,
             "batch_id": int(r["batch_id"]),
             "bank_account_id": int(r["bank_account_id"]),
             "bank_account_code": r["bank_account_code"],
@@ -431,7 +698,7 @@ def get_review_queue(
             "within_batch_repeat": bool(r["within_batch_repeat"]),
             "fingerprint": r["fingerprint"],
             "status": r["status"],
-            "target_account_code": r["target_account_code"],
+            "target_account_code": cur_acct,
             "vendor_id": r["vendor_id"],
             "vendor_name": r["vendor_name"] or "",
             "splits": _safe_json_list(r["splits_json"]),
@@ -439,10 +706,17 @@ def get_review_queue(
             "suggestion_source": r["suggestion_source"],
             "confidence": r["confidence"],
             "reason": r["reason"],
-            "guardrail_flags": _safe_json_list(r["guardrail_flags_json"]),
-            "de_minimis_flag": bool(r["de_minimis_flag"]),
-            "prior_posted_account_code": prior_acct,
-            "prior_month_drift": is_drift,
+            "guardrail_flags": g_flags,
+            "de_minimis_flag": de_min,
+            "prior_posted_account_code": drift["prior_posted_account_code"],
+            "prior_month_drift": drift["category_drift"],
+            "category_drift": drift["category_drift"],
+            "drift_prior_account": drift["drift_prior_account"],
+            "drift_prior_account_name": drift["drift_prior_account_name"],
+            "drift_prior_months": drift["drift_prior_months"],
+            "drift_summary": drift["drift_summary"],
+            "exception_bucket": txn_bucket,
+            "evidence": evidence,
             "client_question": r["client_question"],
             "client_answer": r["client_answer"],
             "posted_entry_id": r["posted_entry_id"],
@@ -494,6 +768,70 @@ def get_review_queue(
             for t in txns
         )
 
+        drifting_txns = [t for t in txns if t["category_drift"]]
+        if drifting_txns:
+            rep_drift = max(drifting_txns, key=lambda t: (t["drift_prior_months"], t["txn_date"]))
+            grp_category_drift = True
+            grp_drift_prior_account = rep_drift["drift_prior_account"]
+            grp_drift_prior_account_name = rep_drift["drift_prior_account_name"]
+            grp_drift_prior_months = rep_drift["drift_prior_months"]
+            grp_drift_summary = rep_drift["drift_summary"]
+            grp_prior_posted = rep_drift["prior_posted_account_code"]
+        else:
+            grp_category_drift = False
+            grp_drift_prior_account = None
+            grp_drift_prior_account_name = ""
+            grp_drift_prior_months = 0
+            grp_drift_summary = ""
+            grp_prior_posted = next(
+                (t["prior_posted_account_code"] for t in txns if t.get("prior_posted_account_code")),
+                None,
+            )
+
+        has_de_minimis = any(t["de_minimis_flag"] for t in txns)
+        grp_bucket = _classify_exception_bucket(
+            status=status,
+            suggested_account_code=suggested_account_code,
+            suggestion_source=suggestion_source,
+            confidence=confidence,
+            guardrail_flags=sorted(flags_set),
+            de_minimis_flag=has_de_minimis,
+            category_drift=grp_category_drift,
+            valid_account_codes=valid_account_codes,
+        )
+        # Ensure group bucket reflects the highest-priority exception among its txns
+        txn_min_bucket = min(
+            (t["exception_bucket"] for t in txns),
+            key=lambda b: EXCEPTION_BUCKET_ORDER.get(b, 99),
+            default=grp_bucket,
+        )
+        if EXCEPTION_BUCKET_ORDER.get(txn_min_bucket, 99) < EXCEPTION_BUCKET_ORDER.get(grp_bucket, 99):
+            grp_bucket = txn_min_bucket
+
+        group_receipts: List[Dict[str, Any]] = []
+        seen_receipt_ids: set[int] = set()
+        group_citations: List[str] = []
+        for t in txns:
+            ev = t["evidence"]
+            cit = ev.get("source_citation")
+            if cit and cit not in group_citations:
+                group_citations.append(cit)
+            for rc in ev.get("receipts") or []:
+                rid = int(rc["receipt_id"])
+                if rid not in seen_receipt_ids:
+                    seen_receipt_ids.add(rid)
+                    group_receipts.append(rc)
+        first_ev = txns[0]["evidence"] if txns else {}
+        group_evidence = {
+            "raw_memo": first_ev.get("raw_memo", ""),
+            "source_file": first_ev.get("source_file"),
+            "source_page": first_ev.get("source_page"),
+            "source_row_index": first_ev.get("source_row_index"),
+            "source_citation": first_ev.get("source_citation"),
+            "source_citations": group_citations,
+            "receipts": group_receipts,
+        }
+
         groups.append(
             {
                 "norm_payee": payee,
@@ -503,13 +841,21 @@ def get_review_queue(
                 "total_abs_cents": total_abs_cents,
                 "bank_txn_ids": [t["bank_txn_id"] for t in txns],
                 "suggested_account_code": suggested_account_code,
+                "suggested_account_name": account_names.get(suggested_account_code or "", ""),
                 "suggestion_source": suggestion_source,
                 "confidence": confidence,
                 "reason": reason,
                 "guardrail_flags": sorted(flags_set),
-                "has_de_minimis_flag": any(t["de_minimis_flag"] for t in txns),
-                "prior_posted_account_code": prior_posted_by_payee.get(payee),
-                "has_prior_month_drift": any(t["prior_month_drift"] for t in txns),
+                "has_de_minimis_flag": has_de_minimis,
+                "prior_posted_account_code": grp_prior_posted,
+                "has_prior_month_drift": grp_category_drift,
+                "category_drift": grp_category_drift,
+                "drift_prior_account": grp_drift_prior_account,
+                "drift_prior_account_name": grp_drift_prior_account_name,
+                "drift_prior_months": grp_drift_prior_months,
+                "drift_summary": grp_drift_summary,
+                "exception_bucket": grp_bucket,
+                "evidence": group_evidence,
                 "paired_count": sum(1 for t in txns if t["paired_bank_txn_id"] is not None),
                 "prepared_by": preparers[0] if len(preparers) == 1 else (", ".join(preparers) if preparers else ""),
                 "reviewed_by": reviewers[0] if len(reviewers) == 1 else (", ".join(reviewers) if reviewers else ""),
@@ -520,16 +866,28 @@ def get_review_queue(
 
     groups.sort(
         key=lambda g: (
-            _STATUS_SORT_ORDER.get(g["status"], 99),
+            _STAGE_SORT_ORDER.get(g["status"], 99),
+            EXCEPTION_BUCKET_ORDER.get(g["exception_bucket"], 99),
             -g["total_abs_cents"],
             g["norm_payee"],
         )
     )
 
+    exception_counts: Dict[str, int] = {k: 0 for k in EXCEPTION_BUCKET_ORDER}
+    for g in groups:
+        b = g["exception_bucket"]
+        if b in exception_counts:
+            exception_counts[b] += 1
+
     return {
         "counts_by_status": counts_by_status,
         "require_two_step_signoff": bool(policy.get("require_two_step_signoff", False)),
         "drift_group_count": sum(1 for g in groups if g["has_prior_month_drift"]),
+        "exception_counts": exception_counts,
+        "routine_count": exception_counts["routine_rule_match"],
+        "exception_group_count": sum(
+            v for k, v in exception_counts.items() if k != "routine_rule_match"
+        ),
         "total_groups": len(groups),
         "groups": groups,
     }

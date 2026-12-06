@@ -45,6 +45,7 @@ from typing import Any, Callable, Dict, FrozenSet, List, Optional, Sequence
 
 from . import __version__
 from .calc import to_bool
+from .client_qa import import_client_answers, list_client_qa_history, promote_client_answer_to_rule
 from .ledger import verify_chain
 from .mcp_server import (
     MCP_TOOLS,
@@ -103,6 +104,7 @@ from .review import (
     split_transaction,
     upsert_vendor,
 )
+from .roll_forward import roll_forward_workspace
 from .schema_smb import (
     VALID_PERIOD_LOCK_EVENTS,
     get_active_period_lock,
@@ -196,6 +198,8 @@ SMB_AGENT_DRAFT_TOOLS: FrozenSet[str] = frozenset(
         "smb_attach_receipt",
         "smb_upsert_vendor",
         "smb_triage_transactions",
+        "smb_import_client_answers",
+        "smb_promote_qa_rule",
         "smb_save_draft_reconciliation",
         "smb_export_packet",
     }
@@ -210,6 +214,7 @@ SMB_AGENT_FINALIZE_TOOLS: FrozenSet[str] = frozenset(
         "smb_finalize_reconciliation",
         "smb_lock_period",
         "smb_set_policy",
+        "smb_roll_forward",
     }
 )
 
@@ -407,6 +412,8 @@ _TIER_B_TOOL_DEFS: List[Dict[str, Any]] = [
                 "filing_status": {"type": "string", "enum": sorted(VALID_FILING_STATUSES), "default": "single"},
                 "industry": {"type": "string", "default": ""},
                 "ein_last4": {"type": "string", "default": "", "description": "Optional last 4 digits of EIN only (never full EIN/SSN)."},
+                "fiscal_year_start": {"type": "string", "description": "Optional non-calendar fiscal year start date YYYY-MM-DD."},
+                "fiscal_year_end": {"type": "string", "description": "Optional non-calendar fiscal year end date YYYY-MM-DD."},
                 "seed_demo": {"type": "boolean", "default": False, "description": "When true, seeds the realistic Apex Plumbing & Drain LLC demo workspace."},
                 "overwrite": {"type": "boolean", "default": False, "description": "Only for seed_demo=true: replace existing demo workspace if present."},
                 "auto_post_core": {"type": "boolean", "default": True, "description": "Only for seed_demo=true: post baseline demo entries while leaving Q4 exceptions open."},
@@ -583,6 +590,38 @@ _TIER_B_TOOL_DEFS: List[Dict[str, Any]] = [
         },
     },
     {
+        "name": "smb_import_client_answers",
+        "description": "[Tier B · Staged Review] Import answered client Q&A CSV (via csv_content/csv_text or inbox-confined file_path), attach answers to txn_review notes, record durable client_qa history, and apply optional valid suggested_account_hint without ever auto-posting to GL.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "slug": {"type": "string", "description": "Client workspace slug."},
+                "csv_content": {"type": "string", "description": "Answered client Q&A CSV content."},
+                "csv_text": {"type": "string", "description": "Alias for csv_content."},
+                "file_path": {"type": "string", "description": "CSV file path strictly inside inbox_dir."},
+                "source_filename": {"type": "string", "default": "client_answers.csv", "description": "Logical source filename recorded in client_qa history."},
+                "actor": {"type": "string", "default": "agent", "description": "Audit trail actor attribution (default 'agent')."},
+            },
+            "required": ["slug"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "smb_promote_qa_rule",
+        "description": "[Tier B · Staged Rule] Promote a persisted client_qa answer into a reusable client-specific categorization rule in rules (auto_approve=false) and link client_qa.promoted_rule_id.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "slug": {"type": "string", "description": "Client workspace slug."},
+                "qa_id": {"type": "integer", "description": "Persisted client_qa row ID."},
+                "account_code": {"type": "string", "description": "Valid GL account code in the workspace COA."},
+                "actor": {"type": "string", "default": "agent", "description": "Audit trail actor attribution (default 'agent')."},
+            },
+            "required": ["slug", "qa_id", "account_code"],
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "smb_save_draft_reconciliation",
         "description": "[Tier B · Staged Draft] Save or update a mutable draft statement reconciliation in recon_statements without freezing it.",
         "inputSchema": {
@@ -718,6 +757,24 @@ _TIER_C_TOOL_DEFS: List[Dict[str, Any]] = [
                 "actor": {"type": "string", "default": "cpa"},
             },
             "required": ["slug"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "smb_roll_forward",
+        "description": "[Tier C · Requires allow_ledger_writes] Deterministically roll forward a verified prior-year client workspace into a new target-year workspace, carrying forward custom COA, bank accounts, vendors, active rules, and client Q&A history, shifting non-calendar fiscal years by +1 year, and posting a balanced opening balance journal entry.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "source_slug": {"type": "string", "description": "Source client workspace slug to roll forward from."},
+                "slug": {"type": "string", "description": "Alias for source_slug."},
+                "target_slug": {"type": "string", "description": "Optional target workspace slug (defaults to <source>-ty<target_tax_year>)."},
+                "target_tax_year": {"type": "integer", "description": "Optional target tax year (defaults to source tax_year + 1)."},
+                "fiscal_year_start": {"type": "string", "description": "Optional target fiscal year start date YYYY-MM-DD."},
+                "fiscal_year_end": {"type": "string", "description": "Optional target fiscal year end date YYYY-MM-DD."},
+                "actor": {"type": "string", "default": "cpa"},
+                "require_closed": {"type": "boolean", "default": False, "description": "When true, require an active soft_lock or hard_lock through source fiscal_year_end."},
+            },
             "additionalProperties": False,
         },
     },
@@ -1065,8 +1122,6 @@ def handle_smb_agent_tool_call(
         ws = get_workspace(slug, data_dir=data_dir)
         paths = resolve_workspace_paths(slug, data_dir=data_dir)
         ty = _optional_exact_int(args.get("tax_year"), "tax_year")
-        if ty is None:
-            ty = int(ws.get("tax_year") or 2026)
 
         bank_accounts = list_bank_accounts(slug, data_dir=data_dir)
         import_batches = list_import_batches(slug, data_dir=data_dir)
@@ -1080,10 +1135,11 @@ def handle_smb_agent_tool_call(
             con.close()
 
         close_readiness = get_close_readiness(slug, tax_year=ty, data_dir=data_dir)
+        resolved_ty = int(close_readiness["tax_year"])
 
         return {
             "slug": slug,
-            "tax_year": ty,
+            "tax_year": resolved_ty,
             "workspace": ws,
             "bank_accounts": bank_accounts,
             "import_batches": import_batches,
@@ -1389,6 +1445,24 @@ def handle_smb_agent_tool_call(
             filing_status=str(args.get("filing_status") or "single"),
             industry=str(args.get("industry") or ""),
             ein_last4=str(args.get("ein_last4") or ""),
+            fiscal_year_start=str(args["fiscal_year_start"]).strip() if args.get("fiscal_year_start") else None,
+            fiscal_year_end=str(args["fiscal_year_end"]).strip() if args.get("fiscal_year_end") else None,
+            data_dir=data_dir,
+        )
+
+    if name == "smb_roll_forward":
+        src_slug = str(args.get("source_slug") or args.get("slug") or "").strip()
+        if not src_slug:
+            raise ValueError("source_slug (or slug) is required for smb_roll_forward.")
+        tgt_ty = _optional_exact_int(args.get("target_tax_year"), "target_tax_year")
+        return roll_forward_workspace(
+            src_slug,
+            target_slug=str(args["target_slug"]).strip() if args.get("target_slug") else None,
+            target_tax_year=tgt_ty,
+            fiscal_year_start=str(args["fiscal_year_start"]).strip() if args.get("fiscal_year_start") else None,
+            fiscal_year_end=str(args["fiscal_year_end"]).strip() if args.get("fiscal_year_end") else None,
+            actor=str(args.get("actor") or "cpa").strip() or "cpa",
+            require_closed=to_bool(args.get("require_closed", False)),
             data_dir=data_dir,
         )
 
@@ -1766,6 +1840,9 @@ def handle_smb_agent_tool_call(
                 csv_txt = str(args["csv_text"])
             elif has_path:
                 resolved_csv = _resolve_confined_inbox_file(args["file_path"], inbox_dir)
+                fsize = resolved_csv.stat().st_size
+                if fsize > MAX_FEED_FILE_BYTES:
+                    raise ValueError(f"Client answers CSV file exceeds 25 MiB limit ({fsize} bytes).")
                 csv_txt = resolved_csv.read_text(encoding="utf-8-sig")
             res = import_ask_client_answers(
                 slug,
@@ -1783,6 +1860,50 @@ def handle_smb_agent_tool_call(
             raise ValueError("reason is required for action='exclude_duplicate'.")
         res = exclude_duplicate(slug, ids, reason, actor=actor, data_dir=data_dir)
         return {"action": action, **res}
+
+    if name == "smb_import_client_answers":
+        slug = _require_slug(args)
+        actor = str(args.get("actor") or "agent").strip() or "agent"
+        raw_csv = args.get("csv_content") if args.get("csv_content") is not None else args.get("csv_text")
+        has_csv = raw_csv is not None
+        has_path = args.get("file_path") is not None
+        if sum([has_csv, has_path]) != 1:
+            raise ValueError(
+                "Provide exactly one of 'csv_content' (or 'csv_text') or 'file_path' (inside inbox_dir) for smb_import_client_answers."
+            )
+        src_name = str(args.get("source_filename") or "").strip() or "client_answers.csv"
+        if has_csv:
+            csv_payload: Any = str(raw_csv)
+        else:
+            resolved_csv = _resolve_confined_inbox_file(args["file_path"], inbox_dir)
+            fsize = resolved_csv.stat().st_size
+            if fsize > MAX_FEED_FILE_BYTES:
+                raise ValueError(f"Client answers CSV file exceeds 25 MiB limit ({fsize} bytes).")
+            csv_payload = resolved_csv.read_bytes()
+            if not args.get("source_filename"):
+                src_name = resolved_csv.name
+        return import_client_answers(
+            slug,
+            csv_payload,
+            actor=actor,
+            source_filename=src_name,
+            data_dir=data_dir,
+        )
+
+    if name == "smb_promote_qa_rule":
+        slug = _require_slug(args)
+        qa_id = _require_exact_int(args.get("qa_id"), "qa_id")
+        account_code = str(args.get("account_code") or "").strip()
+        if not account_code:
+            raise ValueError("account_code is required for smb_promote_qa_rule.")
+        actor = str(args.get("actor") or "agent").strip() or "agent"
+        return promote_client_answer_to_rule(
+            slug,
+            qa_id,
+            account_code,
+            actor=actor,
+            data_dir=data_dir,
+        )
 
     if name == "smb_save_draft_reconciliation":
         slug = _require_slug(args)

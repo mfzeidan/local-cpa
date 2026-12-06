@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import platform
+import secrets
 import shutil
 import sys
 import urllib.request
@@ -22,15 +23,26 @@ CLOUD_MCP_CLIENTS = frozenset({"claude", "cursor"})
 
 
 def _cloud_egress_warning(client: str) -> str:
-    label = "Claude Desktop" if client == "claude" else ("Cursor" if client == "cursor" else client)
-    return (
+    c_norm = client.lower().strip()
+    label_map = {
+        "claude": "Claude Desktop",
+        "cursor": "Cursor",
+        "grok": "Grok Bot / Grok CLI",
+    }
+    label = label_map.get(c_norm, client)
+    base = (
         f"IRC § 7216 / Treas. Reg. § 301.7216-1(b)(5) Cloud Egress Warning: "
         f"{label} transmits MCP tool inputs and outputs (including client ledger data / Tax Return Information [TRI]) "
         f"to third-party cloud servers, which constitutes a third-party disclosure under IRC § 7216 and may require "
         f"standalone written taxpayer consent (Rev. Proc. 2013-14). For zero cloud egress, use `localcpa web` "
-        f"with local Ollama/llama.cpp on 127.0.0.1 or a local-only client (`omp`). "
-        f"To proceed anyway with {label}, pass `--acknowledge-cloud-egress` (`acknowledge_cloud_egress=True`)."
+        f"with local Ollama/llama.cpp on 127.0.0.1 or a local-only client (`omp`)."
     )
+    if c_norm == "grok":
+        return (
+            f"{base} Business owners closing their own books may proceed directly; paid tax preparers handling "
+            f"client TRI should obtain written taxpayer consent before connecting {label}."
+        )
+    return f"{base} To proceed anyway with {label}, pass `--acknowledge-cloud-egress` (`acknowledge_cloud_egress=True`)."
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -186,6 +198,8 @@ def configure_mcp_client(
     dry_run: bool = False,
     *,
     acknowledge_cloud_egress: bool = False,
+    bearer_token: Optional[str] = None,
+    port: int = 8743,
 ) -> Dict[str, Any]:
     """
     Safely merge local-cpa into an MCP client's config JSON (creating a .bak backup first).
@@ -209,10 +223,23 @@ def configure_mcp_client(
             ),
         }
     if c_norm == "grok":
+        if not isinstance(port, int) or isinstance(port, bool) or not (1 <= port <= 65535):
+            raise ValueError(f"Invalid MCP HTTP port: {port!r}. Must be an integer between 1 and 65535.")
+        token = (bearer_token or "").strip() or secrets.token_hex(32)
+        mcp_url = f"http://127.0.0.1:{port}/mcp"
         return {
             "client": "grok",
-            "server_command": "localcpa mcp --transport http --port 8743 --profile smb-agent",
-            "register_command": 'grok mcp add --transport http --header "Authorization: Bearer <token>" localcpa http://127.0.0.1:8743/mcp',
+            "mode": "cli_instructions",
+            "written": False,
+            "dry_run": dry_run,
+            "transport": "http",
+            "url": mcp_url,
+            "port": port,
+            "bearer_token": token,
+            "token_env_var": "LOCAL_CPA_MCP_TOKEN",
+            "server_command": f"LOCAL_CPA_MCP_TOKEN={token} local-cpa mcp --transport http --port {port} --profile smb-agent",
+            "register_command": f'grok mcp add --transport http --header "Authorization: Bearer {token}" local-cpa {mcp_url}',
+            "irc_7216_warning": _cloud_egress_warning("grok"),
             "privacy_notice": (
                 "Business owners closing their own books can connect Grok Bot directly. "
                 "Paid tax preparers handling client TRI should note IRC § 7216 / Rev. Proc. 2013-14 consent rules."

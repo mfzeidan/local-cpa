@@ -606,7 +606,7 @@ def _extract_rows_from_table(
             eff_sign_convention = "positive_outflow"
 
     rows_out: List[Dict[str, Any]] = []
-    for raw_row in table[header_idx + 1 :]:
+    for table_row_idx, raw_row in enumerate(table[header_idx + 1 :], start=header_idx + 2):
         if not raw_row or col_date >= len(raw_row):
             continue
         date_cell = (raw_row[col_date] or "").strip()
@@ -657,6 +657,7 @@ def _extract_rows_from_table(
                     "raw_description": desc_cell,
                     "signed_cents": signed_cents,
                     "source_page": page_num,
+                    "source_row_index": table_row_idx,
                 }
             )
     return rows_out
@@ -685,7 +686,7 @@ def _extract_rows_from_text_lines(
     rows_out: List[Dict[str, Any]] = []
     cur_section = section_sign
 
-    for raw_line in (page_text or "").splitlines():
+    for line_idx, raw_line in enumerate((page_text or "").splitlines(), start=1):
         line = " ".join(raw_line.strip().split())
         if not line:
             continue
@@ -726,6 +727,7 @@ def _extract_rows_from_text_lines(
                 "raw_description": desc,
                 "signed_cents": signed_cents,
                 "source_page": page_num,
+                "source_row_index": line_idx,
             }
         )
     return rows_out, cur_section
@@ -810,6 +812,8 @@ def parse_bank_statement_pdf(
 
     for row_idx, r in enumerate(parsed_rows, start=1):
         r["row_num"] = row_idx
+        if r.get("source_row_index") is None:
+            r["source_row_index"] = row_idx
 
     return {
         "detected_bank": detected_bank,

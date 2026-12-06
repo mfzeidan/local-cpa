@@ -26,13 +26,20 @@ from .reports import (
     balance_sheet,
     cash_flow_direct,
     entity_lead_sheet,
+    format_source_citation,
+    general_ledger_detail,
     profit_and_loss,
     schedule_c_lead_sheet,
 )
-from .reconcile import list_reconciliations
+from .reconcile import adjusted_statement_closing_cents, list_reconciliations
 from .tax_1099 import compute_1099_nec_worksheet
-from .tax_tables import canonical_template_name
-from .workspaces import _chmod_0600, get_workspace, resolve_workspace_paths
+from .tax_tables import SUPPORTED_TAX_YEARS, canonical_template_name
+from .workspaces import (
+    _chmod_0600,
+    get_workspace,
+    get_workspace_fiscal_period,
+    resolve_workspace_paths,
+)
 
 # Strip XML 1.0 illegal control characters (0x00-0x08, 0x0B, 0x0C, 0x0E-0x1F)
 _ILLEGAL_XML_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
@@ -286,8 +293,9 @@ def render_workpapers_xlsx_bytes(
     cf: Dict[str, Any],
     ws_1099: Dict[str, Any],
     reconciliations: Sequence[Dict[str, Any]],
+    gl_lines: Optional[Sequence[Dict[str, Any]]] = None,
 ) -> bytes:
-    """Build the 6-tab live-formula CPA Workpaper `.xlsx` workbook from deterministic payloads."""
+    """Build the live-formula CPA Workpaper `.xlsx` workbook from deterministic payloads."""
     yr = int(tax_year)
     bridge = lead.get("book_to_tax_bridge") or {}
     tax_net_cents = int(
@@ -371,15 +379,13 @@ def render_workpapers_xlsx_bytes(
     inc_items = pnl.get("income") or []
     inc_start = len(pnl_rows) + 1
     for a in inc_items:
-        signed_book = -int(a["book_cents"]) if a.get("acct_type") == "CONTRA_REVENUE" else int(a["book_cents"])
-        signed_tax = -int(a["tax_deductible_cents"]) if a.get("acct_type") == "CONTRA_REVENUE" else int(a["tax_deductible_cents"])
         pnl_rows.append(
             [
                 str_cell(a["account_code"]),
                 str_cell("Income", neutralize_formula=False),
                 str_cell(a["account_name"]),
-                cents_cell(signed_book),
-                cents_cell(signed_tax),
+                cents_cell(int(a["book_cents"])),
+                cents_cell(int(a["tax_deductible_cents"])),
             ]
         )
     inc_end = len(pnl_rows)
@@ -472,7 +478,7 @@ def render_workpapers_xlsx_bytes(
     liab_eq_start = len(bs_rows) + 1
     for l in (bs.get("liabilities") or []):
         bs_rows.append([str_cell(l["account_code"]), str_cell("Liability", neutralize_formula=False), str_cell(l["account_name"]), cents_cell(int(l["balance_cents"]))])
-    for e in (bs.get("equity") or []):
+    for e in (bs.get("posted_equity") or bs.get("equity") or []):
         bs_rows.append([str_cell(e["account_code"]), str_cell("Equity", neutralize_formula=False), str_cell(e["account_name"]), cents_cell(int(e["balance_cents"]))])
     bs_rows.append(
         [
@@ -482,13 +488,19 @@ def render_workpapers_xlsx_bytes(
             cents_cell(int(bs.get("current_year_net_income_cents", 0))),
         ]
     )
-    if int(bs.get("prior_retained_earnings_cents", 0)) != 0:
+    prior_re_cents = int(
+        bs.get(
+            "prior_years_retained_earnings_cents",
+            bs.get("prior_retained_earnings_cents", 0),
+        )
+    )
+    if prior_re_cents != 0:
         bs_rows.append(
             [
                 str_cell("PY-RE", neutralize_formula=False),
                 str_cell("Equity", neutralize_formula=False),
                 str_cell("Prior Retained Earnings", neutralize_formula=False),
-                cents_cell(int(bs.get("prior_retained_earnings_cents", 0))),
+                cents_cell(prior_re_cents),
             ]
         )
     liab_eq_end = len(bs_rows)
@@ -557,11 +569,32 @@ def render_workpapers_xlsx_bytes(
             str_cell("Status", style=STYLE_HEADER, neutralize_formula=False),
             str_cell("Opening", style=STYLE_HEADER, neutralize_formula=False),
             str_cell("Statement Closing", style=STYLE_HEADER, neutralize_formula=False),
+            str_cell("Deposits in Transit", style=STYLE_HEADER, neutralize_formula=False),
+            str_cell("Outstanding Checks", style=STYLE_HEADER, neutralize_formula=False),
+            str_cell("Adjusted Bank Closing", style=STYLE_HEADER, neutralize_formula=False),
             str_cell("GL Closing", style=STYLE_HEADER, neutralize_formula=False),
             str_cell("Variance", style=STYLE_HEADER, neutralize_formula=False),
         ]
     ]
     for r in reconciliations:
+        kind = str(r.get("kind") or "")
+        closing_c = int(r.get("closing_cents", 0))
+        dit_c = int(r.get("deposits_in_transit_cents", 0))
+        oc_c = int(r.get("outstanding_checks_cents", 0))
+        gl_c = int(r.get("gl_closing_cents", 0))
+        adj_c = int(
+            r.get(
+                "adjusted_bank_closing_cents",
+                adjusted_statement_closing_cents(kind, closing_c, dit_c, oc_c),
+            )
+        )
+        var_c = int(r.get("variance_cents", adj_c - gl_c))
+        row_num = len(rec_rows) + 1
+        adj_formula = (
+            f"F{row_num}-G{row_num}+H{row_num}"
+            if kind.lower() == "credit_card"
+            else f"F{row_num}+G{row_num}-H{row_num}"
+        )
         rec_rows.append(
             [
                 str_cell(r.get("account_code", "")),
@@ -569,31 +602,95 @@ def render_workpapers_xlsx_bytes(
                 str_cell(r.get("period_end", "")),
                 str_cell(r.get("status", "")),
                 cents_cell(int(r.get("opening_cents", 0))),
-                cents_cell(int(r.get("closing_cents", 0))),
-                cents_cell(int(r.get("gl_closing_cents", 0))),
-                cents_cell(int(r.get("variance_cents", 0))),
+                cents_cell(closing_c),
+                cents_cell(dit_c),
+                cents_cell(oc_c),
+                formula_cents_cell(adj_formula, adj_c, bold=False),
+                cents_cell(gl_c),
+                formula_cents_cell(f"I{row_num}-J{row_num}", var_c, bold=False),
             ]
         )
     rec_rows.extend(
         [
             [blank_cell()],
             [str_cell("ASC 230 Direct Cash Flow Summary", style=STYLE_HEADER, neutralize_formula=False), str_cell("Amount", style=STYLE_HEADER, neutralize_formula=False)],
-            [str_cell("Net Operating Cash Flow", neutralize_formula=False), cents_cell(int(cf.get("net_operating_cash_cents", 0)))],
-            [str_cell("Net Investing Cash Flow", neutralize_formula=False), cents_cell(int(cf.get("net_investing_cash_cents", 0)))],
-            [str_cell("Net Financing Cash Flow", neutralize_formula=False), cents_cell(int(cf.get("net_financing_cash_cents", 0)))],
+            [str_cell("Net Operating Cash Flow", neutralize_formula=False), cents_cell(int(cf.get("net_cash_operating_cents", cf.get("net_operating_cash_cents", 0))))],
+            [str_cell("Net Investing Cash Flow", neutralize_formula=False), cents_cell(int(cf.get("net_cash_investing_cents", cf.get("net_investing_cash_cents", 0))))],
+            [str_cell("Net Financing Cash Flow", neutralize_formula=False), cents_cell(int(cf.get("net_cash_financing_cents", cf.get("net_financing_cash_cents", 0))))],
             [str_cell("Ending Cash Balance", style=STYLE_BOLD, neutralize_formula=False), cents_cell(int(cf.get("ending_cash_cents", 0)), bold=True)],
         ]
     )
 
+    sheet_defs: List[Tuple[str, Sequence[Sequence[XlsxCell]], Optional[Sequence[int]]]] = [
+        ("Cover_TieOut", cover_rows, [38, 44]),
+        ("Tax_Lead_Sheet", lead_rows, [12, 18, 42, 18, 18, 18]),
+        ("PnL_Book_vs_Tax", pnl_rows, [12, 16, 40, 18, 18]),
+        ("Balance_Sheet", bs_rows, [12, 16, 42, 18]),
+        ("1099_NEC", nec_rows, [32, 22, 14, 20, 20, 16]),
+        ("Recon_CashFlow", rec_rows, [14, 14, 14, 14, 16, 18, 18, 18, 20, 16, 14]),
+    ]
+
+    if gl_lines is not None:
+        gl_rows: List[List[XlsxCell]] = [
+            [
+                str_cell("Date", style=STYLE_HEADER, neutralize_formula=False),
+                str_cell("Entry #", style=STYLE_HEADER, neutralize_formula=False),
+                str_cell("Account", style=STYLE_HEADER, neutralize_formula=False),
+                str_cell("Account Name", style=STYLE_HEADER, neutralize_formula=False),
+                str_cell("Description", style=STYLE_HEADER, neutralize_formula=False),
+                str_cell("Vendor", style=STYLE_HEADER, neutralize_formula=False),
+                str_cell("Debit", style=STYLE_HEADER, neutralize_formula=False),
+                str_cell("Credit", style=STYLE_HEADER, neutralize_formula=False),
+                str_cell("Source Citation", style=STYLE_HEADER, neutralize_formula=False),
+            ]
+        ]
+        gl_start = len(gl_rows) + 1
+        tot_dr_cents = 0
+        tot_cr_cents = 0
+        for ln in gl_lines:
+            dr_c = int(ln.get("debit_cents", 0))
+            cr_c = int(ln.get("credit_cents", 0))
+            tot_dr_cents += dr_c
+            tot_cr_cents += cr_c
+            cit = ln.get("source_citation") or format_source_citation(
+                ln.get("source_file") or ln.get("source_filename"),
+                ln.get("source_page"),
+                ln.get("source_row_index"),
+            ) or ""
+            gl_rows.append(
+                [
+                    str_cell(ln.get("entry_date", "")),
+                    int_cell(int(ln.get("entry_id", 0))),
+                    str_cell(ln.get("account_code", "")),
+                    str_cell(ln.get("account_name", "")),
+                    str_cell(ln.get("description", "")),
+                    str_cell(ln.get("vendor_name") or ""),
+                    cents_cell(dr_c),
+                    cents_cell(cr_c),
+                    str_cell(cit),
+                ]
+            )
+        gl_end = len(gl_rows)
+        if gl_lines:
+            gl_rows.append(
+                [
+                    str_cell("TOTAL", style=STYLE_BOLD, neutralize_formula=False),
+                    blank_cell(),
+                    blank_cell(),
+                    blank_cell(),
+                    blank_cell(),
+                    blank_cell(),
+                    formula_cents_cell(f"SUM(G{gl_start}:G{gl_end})", tot_dr_cents),
+                    formula_cents_cell(f"SUM(H{gl_start}:H{gl_end})", tot_cr_cents),
+                    blank_cell(),
+                ]
+            )
+        sheet_defs.append(
+            ("General_Ledger", gl_rows, [12, 10, 10, 28, 36, 24, 16, 16, 28])
+        )
+
     return build_xlsx_bytes(
-        [
-            ("Cover_TieOut", cover_rows, [38, 44]),
-            ("Tax_Lead_Sheet", lead_rows, [12, 18, 42, 18, 18, 18]),
-            ("PnL_Book_vs_Tax", pnl_rows, [12, 16, 40, 18, 18]),
-            ("Balance_Sheet", bs_rows, [12, 16, 42, 18]),
-            ("1099_NEC", nec_rows, [32, 22, 14, 20, 20, 16]),
-            ("Recon_CashFlow", rec_rows, [14, 14, 14, 14, 16, 18, 16, 14]),
-        ],
+        sheet_defs,
         fixed_dt=(yr, 12, 31, 0, 0, 0),
     )
 
@@ -612,8 +709,7 @@ def export_workpapers_xlsx(
     paths = resolve_workspace_paths(slug, data_dir=data_dir)
     ws = get_workspace(paths.slug, data_dir=data_dir)
     ws_tpl = canonical_template_name(ws.get("template") or "schedule-c-cash")
-    start_date = f"{yr}-01-01"
-    end_date = f"{yr}-12-31"
+    start_date, end_date = get_workspace_fiscal_period(ws, tax_year=yr)
 
     readiness = get_close_readiness(paths.slug, tax_year=yr, data_dir=data_dir)
     chain = verify_chain(paths.books_db)
@@ -625,8 +721,20 @@ def export_workpapers_xlsx(
     pnl = profit_and_loss(paths.slug, start_date=start_date, end_date=end_date, data_dir=data_dir)
     bs = balance_sheet(paths.slug, as_of=end_date, fiscal_year_start=start_date, data_dir=data_dir)
     cf = cash_flow_direct(paths.slug, start_date=start_date, end_date=end_date, data_dir=data_dir)
-    ws_1099 = compute_1099_nec_worksheet(paths.slug, tax_year=yr, data_dir=data_dir)
-    recons = list_reconciliations(paths.slug, data_dir=data_dir)
+    effective_1099_year = (
+        yr
+        if yr in SUPPORTED_TAX_YEARS
+        else (min(SUPPORTED_TAX_YEARS) if yr < min(SUPPORTED_TAX_YEARS) else max(SUPPORTED_TAX_YEARS))
+    )
+    ws_1099 = compute_1099_nec_worksheet(paths.slug, tax_year=effective_1099_year, data_dir=data_dir)
+    all_recons = list_reconciliations(paths.slug, data_dir=data_dir)
+    recons = [
+        r
+        for r in all_recons
+        if str(r.get("period_end") or "") >= start_date
+        and str(r.get("period_start") or "") <= end_date
+    ]
+    gl = general_ledger_detail(paths.slug, start_date=start_date, end_date=end_date, data_dir=data_dir)
 
     raw_xlsx = render_workpapers_xlsx_bytes(
         ws=ws,
@@ -640,6 +748,7 @@ def export_workpapers_xlsx(
         cf=cf,
         ws_1099=ws_1099,
         reconciliations=recons,
+        gl_lines=gl["lines"],
     )
 
     dest = (
@@ -668,7 +777,7 @@ def export_workpapers_xlsx(
         "slug": paths.slug,
         "tax_year": yr,
         "format": "xlsx",
-        "sheet_count": 6,
+        "sheet_count": 7,
         "output_path": str(dest),
         "workbook_path": str(dest),
         "byte_size": len(raw_xlsx),

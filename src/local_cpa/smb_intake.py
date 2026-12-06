@@ -31,7 +31,13 @@ from .csv_formats import (
     preprocess_bank_csv,
     resolve_type_indicator_sign,
 )
-from .guardrails import detect_guardrails, has_transfer_signal, lookup_merchant_pack, normalize_payee
+from .guardrails import (
+    detect_guardrails,
+    evaluate_personal_card_batch,
+    has_transfer_signal,
+    lookup_merchant_pack,
+    normalize_payee,
+)
 from .intake import _find_col, _parse_any_date, _parse_money_cell
 from .ledger import _safe_rollback, _utc_now_iso, validate_iso_date
 from .primitives import strict_int
@@ -388,6 +394,7 @@ def _parse_csv_rows(
             parsed.append(
                 {
                     "row_num": row_num,
+                    "source_row_index": row_num,
                     "iso_date": dt.isoformat(),
                     "raw_description": raw_desc,
                     "signed_cents": signed_cents,
@@ -739,13 +746,13 @@ def apply_waterfall_suggestions(
                     counts["guardrail"] += 1
                     reason = guard["explanation"]
                 else:
-                    # Tier 4b: Open US Merchant Pack translated to active entity template
-                    mp = lookup_merchant_pack(norm_payee)
-                    mp_code = (
-                        _translate_sched_c_code(mp["account_code"], ws_template, valid_accounts)
-                        if mp is not None
-                        else None
+                    # Tier 4b: Open US Merchant Pack resolved for active entity template
+                    mp = lookup_merchant_pack(
+                        norm_payee,
+                        template=ws_template,
+                        valid_accounts=valid_accounts,
                     )
+                    mp_code = mp["account_code"] if mp is not None else None
                     if mp is not None and mp_code is not None:
                         target_acct = mp_code
                         source = "merchant_pack"
@@ -1149,12 +1156,22 @@ def _ingest_parsed_statement_rows(
             within_batch_repeats += 1
         fp = compute_txn_fingerprint(acct_id, iso_date, signed_cents, norm_raw, ordinal)
         norm_payee = normalize_payee(raw_desc)
+        row_num_val = strict_int(r["row_num"], "row_num")
         src_page = r.get("source_page")
         if src_page is not None:
             src_page = strict_int(src_page, "source_page")
+            if src_page < 1:
+                raise ValueError(f"source_page must be >= 1, got {src_page}")
+        src_row_index = r.get("source_row_index")
+        if src_row_index is not None:
+            src_row_index = strict_int(src_row_index, "source_row_index")
+            if src_row_index < 1:
+                raise ValueError(f"source_row_index must be >= 1, got {src_row_index}")
+        else:
+            src_row_index = row_num_val
         enriched_rows.append(
             {
-                "row_num": strict_int(r["row_num"], "row_num"),
+                "row_num": row_num_val,
                 "iso_date": iso_date,
                 "raw_description": raw_desc,
                 "norm_payee": norm_payee,
@@ -1163,6 +1180,7 @@ def _ingest_parsed_statement_rows(
                 "within_batch_repeat": is_repeat,
                 "fingerprint": fp,
                 "source_page": src_page,
+                "source_row_index": src_row_index,
             }
         )
 
@@ -1285,8 +1303,8 @@ def _ingest_parsed_statement_rows(
                 INSERT INTO bank_txns(
                     batch_id, bank_account_id, row_num, txn_date, raw_description,
                     norm_payee, signed_cents, duplicate_ordinal, within_batch_repeat,
-                    fingerprint, source_page, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    fingerprint, source_page, source_row_index, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     batch_id,
@@ -1300,6 +1318,7 @@ def _ingest_parsed_statement_rows(
                     r["within_batch_repeat"],
                     r["fingerprint"],
                     r["source_page"],
+                    r["source_row_index"],
                     now,
                 ),
             )
@@ -1333,6 +1352,10 @@ def _ingest_parsed_statement_rows(
     if run_transfer_pairing:
         pairing_result = pair_transfers(slug, data_dir=data_dir)
 
+    personal_card_warning: Optional[Dict[str, Any]] = (
+        evaluate_personal_card_batch(enriched_rows) if kind == "credit_card" else None
+    )
+
     return {
         "batch_id": batch_id,
         "bank_account_id": acct_id,
@@ -1363,6 +1386,7 @@ def _ingest_parsed_statement_rows(
         "parser_version": parser_version,
         "waterfall": waterfall_counts,
         "transfer_pairing": pairing_result,
+        "personal_card_warning": personal_card_warning,
         "created_at": now,
     }
 
@@ -1592,14 +1616,16 @@ def import_bank_feed_json(
                 f"Row {row_num}: missing monetary amount (provide 'signed_cents', 'amount_cents', or 'amount')."
             )
 
-        parsed_rows.append(
-            {
-                "row_num": row_num,
-                "iso_date": iso_date,
-                "raw_description": clean_desc,
-                "signed_cents": signed_cents,
-            }
-        )
+        feed_row_dict: Dict[str, Any] = {
+            "row_num": row_num,
+            "source_row_index": row.get("source_row_index", row_num),
+            "iso_date": iso_date,
+            "raw_description": clean_desc,
+            "signed_cents": signed_cents,
+        }
+        if row.get("source_page") is not None:
+            feed_row_dict["source_page"] = row["source_page"]
+        parsed_rows.append(feed_row_dict)
         normalized_payload.append(
             {
                 "row_num": row_num,

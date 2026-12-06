@@ -1186,6 +1186,7 @@ class TestYearEndCpaPacket(unittest.TestCase):
             "08_OPEN_CLIENT_QUESTIONS.md",
             "09_LEDGER.beancount",
             "10_WORKPAPERS.xlsx",
+            "POSITIONS.md",
             "MANIFEST.json",
         ]
 

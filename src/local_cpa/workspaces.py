@@ -15,6 +15,8 @@ and verified with `Path.relative_to()` confinement under `books/`.
 """
 from __future__ import annotations
 
+import calendar
+import datetime
 import hashlib
 import os
 import re
@@ -22,7 +24,7 @@ import sqlite3
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from . import get_books_dir, get_firm_db_path
 from .ledger import (
@@ -77,6 +79,8 @@ FIRM_DDL_STATEMENTS = (
         filing_status TEXT NOT NULL DEFAULT 'single',
         industry TEXT NOT NULL DEFAULT '',
         ein_last4 TEXT NOT NULL DEFAULT '',
+        fiscal_year_start TEXT,
+        fiscal_year_end TEXT,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
     )
@@ -198,6 +202,11 @@ def open_firm_db(firm_db_path: Optional[Path] = None) -> sqlite3.Connection:
             con.execute(
                 "ALTER TABLE firm_rules ADD COLUMN template TEXT NOT NULL DEFAULT 'schedule-c-cash'"
             )
+        wcols = {r[1] for r in con.execute("PRAGMA table_info(workspaces_registry)").fetchall()}
+        if "fiscal_year_start" not in wcols:
+            con.execute("ALTER TABLE workspaces_registry ADD COLUMN fiscal_year_start TEXT")
+        if "fiscal_year_end" not in wcols:
+            con.execute("ALTER TABLE workspaces_registry ADD COLUMN fiscal_year_end TEXT")
         con.execute(
             "INSERT OR IGNORE INTO firm_meta(key, value) VALUES ('firm_schema_version', ?)",
             (FIRM_SCHEMA_VERSION,),
@@ -214,6 +223,72 @@ def open_firm_db(firm_db_path: Optional[Path] = None) -> sqlite3.Connection:
     return con
 
 
+def _shift_iso_date_years(
+    iso_date: str,
+    years: int,
+    *,
+    preserve_month_end: bool = False,
+) -> str:
+    """
+    Shift a validated YYYY-MM-DD date by `years`, clamping Feb 29 to Feb 28 on non-leap years.
+    When `preserve_month_end=True` and `iso_date` is the last day of its month (e.g. Feb 28
+    in a non-leap year or Feb 29 in a leap year), preserve month-end in the target year
+    (e.g. `2026-02-28` + 2 years -> `2028-02-29`).
+    """
+    d = datetime.date.fromisoformat(iso_date)
+    target_year = d.year + years
+    last_day_src = calendar.monthrange(d.year, d.month)[1]
+    last_day_tgt = calendar.monthrange(target_year, d.month)[1]
+    if preserve_month_end and d.day == last_day_src:
+        return datetime.date(target_year, d.month, last_day_tgt).isoformat()
+    return datetime.date(target_year, d.month, min(d.day, last_day_tgt)).isoformat()
+
+
+def get_workspace_fiscal_period(
+    ws: Dict[str, Any],
+    tax_year: Optional[int] = None,
+) -> Tuple[str, str]:
+    """
+    Return `(start_date, end_date)` for a workspace, respecting custom non-calendar
+    fiscal years (e.g. `2025-05-01` .. `2026-04-30`) and defaulting cleanly to calendar
+    year `{ty}-01-01` .. `{ty}-12-31` when omitted.
+
+    If `tax_year` is explicitly provided and differs from `ws['tax_year']`, custom
+    fiscal-year bounds are shifted by `(tax_year - ws['tax_year'])` years.
+    """
+    raw_ws_ty = ws.get("tax_year") if isinstance(ws, dict) else None
+    ws_ty: Optional[int] = None
+    if isinstance(raw_ws_ty, int) and not isinstance(raw_ws_ty, bool):
+        ws_ty = raw_ws_ty
+    elif isinstance(raw_ws_ty, str) and raw_ws_ty.strip().isdigit():
+        ws_ty = int(raw_ws_ty.strip())
+
+    if tax_year is not None:
+        if isinstance(tax_year, bool) or not isinstance(tax_year, int) or not (2000 <= tax_year <= 2100):
+            raise ValueError(f"Invalid tax_year: {tax_year!r}")
+        eff_ty = tax_year
+    else:
+        eff_ty = ws_ty if ws_ty is not None else 2026
+
+    raw_start = str(ws.get("fiscal_year_start") or "").strip() if isinstance(ws, dict) else ""
+    raw_end = str(ws.get("fiscal_year_end") or "").strip() if isinstance(ws, dict) else ""
+
+    if raw_start and raw_end:
+        sdate = validate_iso_date(raw_start, "fiscal_year_start")
+        edate = validate_iso_date(raw_end, "fiscal_year_end")
+        if sdate >= edate:
+            raise ValueError(f"fiscal_year_start ({sdate}) must be strictly before fiscal_year_end ({edate}).")
+        if tax_year is not None and ws_ty is not None and tax_year != ws_ty:
+            delta = tax_year - ws_ty
+            return (
+                _shift_iso_date_years(sdate, delta),
+                _shift_iso_date_years(edate, delta, preserve_month_end=True),
+            )
+        return sdate, edate
+
+    return f"{eff_ty}-01-01", f"{eff_ty}-12-31"
+
+
 def create_workspace(
     slug: str,
     display_name: str,
@@ -223,6 +298,8 @@ def create_workspace(
     filing_status: str = "single",
     industry: str = "",
     ein_last4: str = "",
+    fiscal_year_start: Optional[str] = None,
+    fiscal_year_end: Optional[str] = None,
     data_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """
@@ -244,6 +321,24 @@ def create_workspace(
     if ein_clean and not re.fullmatch(r"\d{4}", ein_clean):
         raise ValueError("ein_last4 must be empty or exactly 4 digits (never store full EIN/SSN).")
     industry_clean = str(industry).strip()
+
+    fy_start_raw = str(fiscal_year_start).strip() if fiscal_year_start is not None else ""
+    fy_end_raw = str(fiscal_year_end).strip() if fiscal_year_end is not None else ""
+    if bool(fy_start_raw) != bool(fy_end_raw):
+        raise ValueError(
+            "Both fiscal_year_start and fiscal_year_end must be provided together (or omit both for calendar year)."
+        )
+    if fy_start_raw and fy_end_raw:
+        fy_start = validate_iso_date(fy_start_raw, "fiscal_year_start")
+        fy_end = validate_iso_date(fy_end_raw, "fiscal_year_end")
+        if fy_start >= fy_end:
+            raise ValueError(
+                f"fiscal_year_start ({fy_start}) must be strictly before fiscal_year_end ({fy_end})."
+            )
+    else:
+        fy_start = f"{tax_year}-01-01"
+        fy_end = f"{tax_year}-12-31"
+
     canon_tpl = canonical_template_name(template)
     entity_type = get_entity_type_for_template(canon_tpl)
     is_cash_smb = canon_tpl in {
@@ -274,6 +369,9 @@ def create_workspace(
             ("client_slug", clean_slug),
             ("display_name", name_clean),
             ("template", canon_tpl),
+            ("tax_year", str(tax_year)),
+            ("fiscal_year_start", fy_start),
+            ("fiscal_year_end", fy_end),
             ("industry", industry_clean),
             ("ein_last4", ein_clean),
             ("created_at", now),
@@ -316,8 +414,9 @@ def create_workspace(
             """
             INSERT OR REPLACE INTO workspaces_registry(
                 slug, display_name, template, tax_year, filing_status,
-                industry, ein_last4, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                industry, ein_last4, fiscal_year_start, fiscal_year_end,
+                created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 clean_slug,
@@ -327,6 +426,8 @@ def create_workspace(
                 status_clean,
                 industry_clean,
                 ein_clean,
+                fy_start,
+                fy_end,
                 now,
                 now,
             ),
@@ -345,6 +446,8 @@ def create_workspace(
         "template": canon_tpl,
         "entity_type": entity_type,
         "tax_year": tax_year,
+        "fiscal_year_start": fy_start,
+        "fiscal_year_end": fy_end,
         "filing_status": status_clean,
         "industry": industry_clean,
         "ein_last4": ein_clean,
@@ -365,7 +468,8 @@ def list_workspaces(data_dir: Optional[Path] = None) -> List[Dict[str, Any]]:
         rows = fcon.execute(
             """
             SELECT slug, display_name, template, tax_year, filing_status,
-                   industry, ein_last4, created_at, updated_at
+                   industry, ein_last4, fiscal_year_start, fiscal_year_end,
+                   created_at, updated_at
             FROM workspaces_registry
             ORDER BY slug ASC
             """
@@ -376,12 +480,21 @@ def list_workspaces(data_dir: Optional[Path] = None) -> List[Dict[str, Any]]:
     out: List[Dict[str, Any]] = []
     for r in rows:
         paths = resolve_workspace_paths(r["slug"], data_dir=data_dir)
+        fy_start, fy_end = get_workspace_fiscal_period(
+            {
+                "tax_year": r["tax_year"],
+                "fiscal_year_start": r["fiscal_year_start"],
+                "fiscal_year_end": r["fiscal_year_end"],
+            }
+        )
         out.append(
             {
                 "slug": r["slug"],
                 "display_name": r["display_name"],
                 "template": r["template"],
                 "tax_year": r["tax_year"],
+                "fiscal_year_start": fy_start,
+                "fiscal_year_end": fy_end,
                 "filing_status": r["filing_status"],
                 "industry": r["industry"],
                 "ein_last4": r["ein_last4"],
@@ -402,7 +515,8 @@ def get_workspace(slug: str, data_dir: Optional[Path] = None) -> Dict[str, Any]:
         reg = fcon.execute(
             """
             SELECT slug, display_name, template, tax_year, filing_status,
-                   industry, ein_last4, created_at, updated_at
+                   industry, ein_last4, fiscal_year_start, fiscal_year_end,
+                   created_at, updated_at
             FROM workspaces_registry
             WHERE slug = ?
             """,
@@ -426,11 +540,24 @@ def get_workspace(slug: str, data_dir: Optional[Path] = None) -> Dict[str, Any]:
         finally:
             con.close()
 
+    ty = reg["tax_year"] if reg else (int(ext_meta["tax_year"]) if ext_meta.get("tax_year", "").isdigit() else None)
+    raw_fy_start = (reg["fiscal_year_start"] if reg and reg["fiscal_year_start"] else None) or ext_meta.get("fiscal_year_start")
+    raw_fy_end = (reg["fiscal_year_end"] if reg and reg["fiscal_year_end"] else None) or ext_meta.get("fiscal_year_end")
+    fy_start, fy_end = get_workspace_fiscal_period(
+        {
+            "tax_year": ty,
+            "fiscal_year_start": raw_fy_start,
+            "fiscal_year_end": raw_fy_end,
+        }
+    )
+
     return {
         "slug": paths.slug,
         "display_name": reg["display_name"] if reg else ext_meta.get("display_name", paths.slug),
         "template": reg["template"] if reg else ext_meta.get("template", ""),
-        "tax_year": reg["tax_year"] if reg else None,
+        "tax_year": ty,
+        "fiscal_year_start": fy_start,
+        "fiscal_year_end": fy_end,
         "filing_status": reg["filing_status"] if reg else "single",
         "industry": reg["industry"] if reg else ext_meta.get("industry", ""),
         "ein_last4": reg["ein_last4"] if reg else ext_meta.get("ein_last4", ""),
