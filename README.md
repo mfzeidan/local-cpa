@@ -14,11 +14,9 @@
 
 <br />
 
-<a href="./docs/assets/local-cpa-demo.mp4">
-  <img src="./docs/assets/local-cpa-demo.gif" alt="LocalCPA v0.5 Extreme Demo — 100% Local CPA Write-Up Workbench" width="840" />
-</a>
+<img src="./docs/assets/local-cpa-demo.gif" alt="LocalCPA v0.5 Demo — 100% Local CPA Write-Up Workbench" width="840" />
 
-<sub><b>▶ <a href="./docs/assets/local-cpa-demo.mp4">Watch the full narrated HD demo (with sound)</a></b> · Zero cloud egress · Exact integer-cent math · <code>12/12 (100%)</code> local benchmark</sub>
+<sub>Zero cloud egress · Exact integer-cent math · <code>12/12 (100%)</code> local benchmark</sub>
 
 <br />
 
