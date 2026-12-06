@@ -12,13 +12,13 @@
 
 *Turn messy client bank & card statements into reconciled, tied-out, tax-mapped workpaper binders on `127.0.0.1` — with zero cloud disclosure, zero third-party dependencies, and zero per-client SaaS fees.*
 
-<br />
+</div>
 
-<a href="./docs/assets/local-cpa-vox-explainer.mp4">
-  <img src="./docs/assets/vox-explainer-poster.png" alt="Watch the 72-second LocalCPA explainer video — IRC § 7216, Qwen4-35B-A3B benchmarks, and Zero-Screen Grok Bot MCP" width="840" />
-</a>
+https://github.com/user-attachments/assets/1db9a295-6a3f-4f98-b338-925d6d9dde69
 
-<sub>▶ <a href="./docs/assets/local-cpa-vox-explainer.mp4"><b>Watch 72-Second Explainer Video (1080p · with audio)</b></a> · Zero cloud egress · Exact integer-cent math · <code>12/12 (100%)</code> local Qwen4 benchmark</sub>
+<div align="center">
+
+<sub><b>72-Second Explainer (with audio)</b> · Zero cloud egress · Exact integer-cent math · <code>12/12 (100%)</code> local Qwen4 benchmark · Zero-Screen Grok Bot MCP</sub>
 
 <br />
 
