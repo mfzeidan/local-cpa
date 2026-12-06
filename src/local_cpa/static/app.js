@@ -365,6 +365,10 @@
 
   function updateClientVisibility() {
     const hasClient = Boolean(STATE.activeSlug);
+    const agEmpty = $("agent-empty-state");
+    const agBody = $("agent-active-body");
+    if (agEmpty) agEmpty.classList.toggle("hidden", hasClient);
+    if (agBody) agBody.classList.toggle("hidden", !hasClient);
     $("active-client-home").classList.toggle("hidden", !hasClient);
     $("review-no-client").classList.toggle("hidden", hasClient);
     $("review-workspace-content").classList.toggle("hidden", !hasClient);
@@ -436,6 +440,7 @@
       if (STATE.activeTab === "reconcile") await loadReconcileTab();
       if (STATE.activeTab === "reports") await runActiveReport();
       if (STATE.activeTab === "tax") await loadTaxTab();
+      await refreshAgentWorkspace();
     } catch (err) {
       showBanner("Failed to load workspace: " + err.message, "err");
     }
@@ -2734,6 +2739,501 @@
       } catch (err) {
         $("rag-results").innerHTML = '<span class="badge-err">' + esc(err.message) + "</span>";
       }
+    });
+
+    bindAgentEvents();
+  }
+
+  /* ==========================================================================
+     v0.6 Agent-First 2-Pane Controller (Warm Paper & Bold Ink)
+     ========================================================================== */
+  let AGENT_REPORT = "schedule-c";
+  let AGENT_VIEW_MODE = "agent";
+
+  function setViewMode(mode) {
+    AGENT_VIEW_MODE = mode === "classic" ? "classic" : "agent";
+    const isAgent = AGENT_VIEW_MODE === "agent";
+    $("agent-shell").classList.toggle("hidden", !isAgent);
+    $("classic-nav").classList.toggle("hidden", isAgent);
+    $("classic-main").classList.toggle("hidden", isAgent);
+    $("btn-toggle-view-mode").textContent = isAgent ? "Classic View" : "Agent View";
+    if (isAgent && STATE.activeSlug) {
+      refreshAgentWorkspace();
+    }
+  }
+
+  function plainGuardrailTitle(g) {
+    const flags = g.guardrail_flags || [];
+    const joined = flags.join(" ").toLowerCase();
+    if (joined.includes("de_minimis")) return "Over $2,500 — Capitalize as Equipment or Expense?";
+    if (joined.includes("1099_k") || joined.includes("net_processor")) return "Card Processor Payout — Check Merchant Fees";
+    if (joined.includes("transfer") || joined.includes("card_payment")) return "Matched Account Transfer / Card Payment";
+    if (joined.includes("owner_draw") || joined.includes("commingled")) return "Looks Like Personal Spend (Owner Draw)";
+    if (joined.includes("split")) return "Mixed Payee — Review or Split Before Posting";
+    return "Needs a Quick Category Check";
+  }
+
+  async function refreshAgentReport() {
+    if (!STATE.activeSlug) return;
+    const canvas = $("ag-report-canvas");
+    if (!canvas) return;
+    const ty = $("ag-report-year").value || "2026";
+    $("report-year").value = ty;
+    $("report-start").value = ty + "-01-01";
+    $("report-end").value = ty + "-12-31";
+    $("tax-1099-year").value = ty === "2025" ? "2025" : "2026";
+
+    canvas.innerHTML = '<p class="hint">Updating exact integer-cent report...</p>';
+    try {
+      if (AGENT_REPORT === "1099") {
+        await load1099Worksheet();
+        canvas.innerHTML = $("tax-1099-output").innerHTML;
+      } else {
+        STATE.activeReport = AGENT_REPORT;
+        await runActiveReport();
+        canvas.innerHTML = $("report-output-container").innerHTML;
+      }
+    } catch (err) {
+      canvas.innerHTML = '<div class="banner banner-err">' + esc(err.message) + "</div>";
+    }
+  }
+
+  function renderAgentDecisions(qData) {
+    const list = $("ag-decision-list");
+    if (!list) return;
+    const counts = (qData && qData.counts_by_status) || {};
+    const needs = counts.needs_review || 0;
+    const ready = counts.ready || 0;
+    $("ag-needs-pill").textContent = needs + " left";
+    $("ag-needs-pill").className = "paper-pill " + (needs === 0 ? "ok" : "warn");
+    $("ag-ready-count").textContent = String(ready);
+    $("ag-step-2-sub").textContent = needs === 0 ? "All reviewed" : needs + " items left";
+    $("ag-step-2").className = "agent-step " + (needs === 0 ? "done" : "active");
+
+    const groups = (qData && qData.groups) || [];
+    if (!groups.length) {
+      list.innerHTML = '<div class="banner banner-ok">All caught up! No transactions waiting for review.</div>';
+      return;
+    }
+
+    const acctNameMap = {};
+    ((STATE.workspaceDetail && STATE.workspaceDetail.accounts) || []).forEach((a) => {
+      acctNameMap[a.code] = a.name;
+    });
+
+    list.innerHTML = groups.slice(0, 8).map((g, idx) => {
+      const txns = g.transactions || [];
+      const amtStr = fmtCents(g.net_cents);
+      const title = plainGuardrailTitle(g);
+      const flagsJoined = (g.guardrail_flags || []).join(" ").toLowerCase();
+      let suggested = g.suggested_account_code || "";
+      let primaryBtn = '<button type="button" class="btn-pop" data-ag-act="approve">Approve</button>';
+
+      if (g.has_de_minimis_flag || flagsJoined.includes("de_minimis")) {
+        if (!suggested && acctNameMap["1500"]) suggested = "1500";
+        primaryBtn = '<button type="button" class="btn-pop" data-ag-act="approve">Recommended: Capitalize (' + esc(suggested || "1500") + ")</button>";
+      } else if (g.paired_count > 0 || flagsJoined.includes("transfer") || flagsJoined.includes("card_payment")) {
+        primaryBtn = '<button type="button" class="btn-pop" data-ag-act="transfer">Recommended: Mark Transfer</button>';
+      } else if (flagsJoined.includes("owner_draw") || flagsJoined.includes("commingled")) {
+        primaryBtn = '<button type="button" class="btn-pop" data-ag-act="draw">Recommended: Owner Draw</button>';
+      } else if (suggested) {
+        const shortName = acctNameMap[suggested] ? (" · " + acctNameMap[suggested]) : "";
+        primaryBtn = '<button type="button" class="btn-pop" data-ag-act="approve">Approve ' + esc(suggested + shortName) + "</button>";
+      }
+
+      const note = g.reason || g.guardrail_reason || (txns.length + " transaction" + (txns.length === 1 ? "" : "s") + " grouped under this payee.");
+      return (
+        '<div class="decision-card" data-ag-idx="' + idx + '">' +
+          '<div class="decision-top">' +
+            '<span class="decision-payee">' + esc(g.norm_payee || "(Unnamed Payee)") + "</span>" +
+            '<span class="decision-amt">' + esc(amtStr) + "</span>" +
+          "</div>" +
+          '<div><span class="paper-pill warn">' + esc(title) + "</span></div>" +
+          '<div class="decision-reason">' + esc(note) + "</div>" +
+          '<div class="decision-controls">' +
+            '<select class="ag-acct-select" aria-label="Category">' + accountOptionsHtml(suggested) + "</select>" +
+            primaryBtn +
+            (flagsJoined.includes("owner_draw") ? "" : '<button type="button" class="btn-pop-sec" data-ag-act="draw">Owner Draw</button>') +
+            (flagsJoined.includes("transfer") || flagsJoined.includes("card_payment") ? "" : '<button type="button" class="btn-pop-sec" data-ag-act="transfer">Transfer</button>') +
+            '<button type="button" class="btn-pop-sec" data-ag-act="ask">Ask Client</button>' +
+          "</div>" +
+        "</div>"
+      );
+    }).join("");
+  }
+
+  async function refreshAgentWorkspace() {
+    if (!STATE.activeSlug || !STATE.workspaceDetail) return;
+    const d = STATE.workspaceDetail;
+    const w = d.workspace || {};
+    const c = d.counts || {};
+    const bas = d.bank_accounts || [];
+
+    // Populate agent bank account dropdown
+    const sel = $("ag-bank-account");
+    if (sel) {
+      sel.innerHTML = bas.length
+        ? bas.map((b) => '<option value="' + esc(b.id) + '">' + esc(b.account_code + " · " + b.institution + (b.last4 ? " (••" + b.last4 + ")" : "")) + "</option>").join("")
+        : '<option value="">No bank accounts configured</option>';
+    }
+
+    const ty = String(w.tax_year || 2026);
+    $("ag-report-year").value = ty === "2025" ? "2025" : "2026";
+    $("ag-report-heading").textContent = (w.display_name || STATE.activeSlug) + " — Live Reports";
+
+    // Update 4-step progress strip
+    const firmRow = STATE.workspaces.find((x) => x.slug === STATE.activeSlug) || {};
+    const batches = (d.batches || []).length;
+    const needs = firmRow.needs_review_count || 0;
+    const unrec = firmRow.unreconciled_batches_count || 0;
+    const w9Miss = firmRow.missing_w9_1099_count || 0;
+
+    $("ag-step-1").className = "agent-step " + (batches > 0 ? "done" : "active");
+    $("ag-step-1-sub").textContent = batches > 0 ? batches + " statements tied out" : "Drop CSV or PDF";
+    // Auto-show import card only for brand-new workspaces with 0 statements
+    const impCard = $("agent-import-card");
+    if (impCard && batches === 0) impCard.classList.remove("hidden");
+    $("ag-step-2").className = "agent-step " + (needs === 0 && batches > 0 ? "done" : (needs > 0 ? "active" : ""));
+    $("ag-step-2-sub").textContent = needs === 0 ? "All reviewed" : needs + " items left";
+    $("ag-step-3").className = "agent-step " + (unrec === 0 && batches > 0 ? "done" : "");
+    $("ag-step-3-sub").textContent = unrec === 0 ? "Reconciled" : unrec + " batches open";
+    $("ag-step-4").className = "agent-step " + (needs === 0 && unrec === 0 && batches > 0 ? "done" : "");
+    $("ag-step-4-sub").textContent = w9Miss > 0 ? w9Miss + " W-9 missing" : "Ready to export";
+    $("ag-w9-pill").textContent = w9Miss > 0 ? w9Miss + " Missing W-9" : "W-9s Complete";
+    $("ag-w9-pill").className = "paper-pill " + (w9Miss > 0 ? "warn" : "ok");
+
+    // Fetch needs_review queue for plain-English decision cards
+    try {
+      const qData = await api("/api/smb/review-queue?slug=" + encodeURIComponent(STATE.activeSlug) + "&status=needs_review");
+      STATE.queueData = qData;
+      renderAgentDecisions(qData);
+    } catch (_err) {
+      // Non-fatal
+    }
+    await refreshAgentReport();
+  }
+
+  function applyTheme(theme) {
+    const isDark = theme === "dark";
+    document.body.classList.toggle("theme-dark", isDark);
+    const tbtn = $("btn-toggle-theme");
+    if (tbtn) tbtn.textContent = isDark ? "Light Mode" : "Dark Mode";
+    try {
+      localStorage.setItem("local_cpa_theme", isDark ? "dark" : "light");
+    } catch (_e) {
+      // Ignore storage errors
+    }
+  }
+
+  function bindAgentEvents() {
+    let savedTheme = "light";
+    try {
+      savedTheme = localStorage.getItem("local_cpa_theme") || "light";
+    } catch (_e) {
+      savedTheme = "light";
+    }
+    applyTheme(savedTheme);
+    const themeBtn = $("btn-toggle-theme");
+    if (themeBtn) {
+      themeBtn.addEventListener("click", () => {
+        applyTheme(document.body.classList.contains("theme-dark") ? "light" : "dark");
+      });
+    }
+
+    const toggleBtn = $("btn-toggle-view-mode");
+    if (toggleBtn) {
+      toggleBtn.addEventListener("click", () => {
+        setViewMode(AGENT_VIEW_MODE === "agent" ? "classic" : "agent");
+      });
+    }
+    const newClientBtn = $("agent-btn-new-client");
+    if (newClientBtn) {
+      newClientBtn.addEventListener("click", () => openModal("modal-new-client"));
+    }
+    const toggleImpBtn = $("ag-btn-toggle-import");
+    const closeImpBtn = $("ag-btn-close-import");
+    const impCardEl = $("agent-import-card");
+    if (toggleImpBtn && impCardEl) {
+      toggleImpBtn.addEventListener("click", () => impCardEl.classList.toggle("hidden"));
+    }
+    if (closeImpBtn && impCardEl) {
+      closeImpBtn.addEventListener("click", () => impCardEl.classList.add("hidden"));
+    }
+
+    // Dropzone click & file selection
+    const dz = $("ag-dropzone");
+    const fi = $("ag-file-input");
+    if (dz && fi) {
+      dz.addEventListener("click", () => fi.click());
+      fi.addEventListener("change", () => {
+        const f = fi.files && fi.files[0];
+        $("ag-file-label").textContent = f ? "Selected: " + f.name : "Click or drop a Chase, BofA, Amex, Wells Fargo CSV or PDF";
+      });
+    }
+
+    // Agent CSV/PDF import submit
+    const impForm = $("agent-import-form");
+    if (impForm) {
+      impForm.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        if (!STATE.activeSlug) return;
+        const f = fi && fi.files && fi.files[0];
+        const resBox = $("ag-import-result");
+        if (!f) {
+          resBox.className = "mt-10 banner banner-err";
+          resBox.textContent = "Please choose a CSV or digital PDF statement file first.";
+          return;
+        }
+        const baId = $("ag-bank-account").value;
+        const opening = $("ag-opening").value.trim();
+        const closing = $("ag-closing").value.trim();
+        const isPdf = f.name.toLowerCase().endsWith(".pdf");
+        const qs = new URLSearchParams({ slug: STATE.activeSlug, bank_account_id: baId, filename: f.name });
+        const oCents = opening ? parseDollarsToCents(opening) : null;
+        const cCents = closing ? parseDollarsToCents(closing) : null;
+        if (oCents != null) qs.set("opening_cents", String(oCents));
+        if (cCents != null) qs.set("closing_cents", String(cCents));
+
+        resBox.className = "mt-10 banner banner-info";
+        resBox.textContent = "Importing and verifying exact integer-cent tie-out...";
+        try {
+          const buf = await f.arrayBuffer();
+          const resp = await fetch((isPdf ? "/api/smb/import-pdf?" : "/api/smb/import-csv?") + qs.toString(), {
+            method: "POST",
+            headers: {
+              "X-LocalCPA-Token": SESSION_TOKEN,
+              "Content-Type": isPdf ? "application/pdf" : "text/csv",
+            },
+            body: buf,
+          });
+          const data = await resp.json();
+          if (!resp.ok) throw new Error(data.error || ("HTTP " + resp.status));
+          const tied = data.reconciled_tie_out ? "$0.00 TIED" : ("Variance: " + fmtCents(data.variance_cents));
+          resBox.className = "mt-10 banner " + (data.reconciled_tie_out ? "banner-ok" : "banner-warn");
+          resBox.textContent = "Imported " + data.rows_inserted + " transactions · Tie-Out: " + tied + " · Continuity: " + (data.continuity_status || "ok");
+          await selectWorkspace(STATE.activeSlug);
+        } catch (err) {
+          resBox.className = "mt-10 banner banner-err";
+          resBox.textContent = err.message;
+        }
+      });
+    }
+
+    // Decision card 1-click actions
+    const decList = $("ag-decision-list");
+    if (decList) {
+      decList.addEventListener("click", async (e) => {
+        const btn = e.target.closest("button[data-ag-act]");
+        if (!btn) return;
+        const card = btn.closest(".decision-card");
+        const idx = Number(card && card.dataset.agIdx);
+        const groups = (STATE.queueData && STATE.queueData.groups) || [];
+        const g = groups[idx];
+        if (!g) return;
+        const act = btn.dataset.agAct;
+        const sel = card.querySelector(".ag-acct-select");
+        const chosenAcct = sel ? sel.value : "";
+        const tids = (g.transactions || []).map((t) => t.bank_txn_id);
+        const banner = $("ag-decision-banner");
+        try {
+          if (act === "approve") {
+            if (!chosenAcct) {
+              banner.className = "banner banner-err mb-10";
+              banner.textContent = "Pick a category from the dropdown first.";
+              return;
+            }
+            await api("/api/smb/review/approve", {
+              slug: STATE.activeSlug,
+              bank_txn_ids: tids,
+              target_account_code: chosenAcct,
+              actor: currentReviewActor(),
+            });
+            banner.className = "banner banner-ok mb-10";
+            banner.textContent = "Approved " + g.norm_payee + " (" + tids.length + " txn) — ready to post.";
+          } else if (act === "draw") {
+            await api("/api/smb/review/owner-draw", {
+              slug: STATE.activeSlug,
+              bank_txn_ids: tids,
+              actor: currentReviewActor(),
+            });
+            banner.className = "banner banner-ok mb-10";
+            banner.textContent = "Marked " + g.norm_payee + " as Owner Draw (0% tax impact).";
+          } else if (act === "transfer") {
+            for (const t of (g.transactions || [])) {
+              if (t.status === "posted") continue;
+              await api("/api/smb/review/transfer", {
+                slug: STATE.activeSlug,
+                bank_txn_id: t.bank_txn_id,
+                paired_bank_txn_id: t.paired_bank_txn_id || null,
+                actor: currentReviewActor(),
+              });
+            }
+            banner.className = "banner banner-ok mb-10";
+            banner.textContent = "Marked " + g.norm_payee + " as Account Transfer.";
+          } else if (act === "ask") {
+            openAskModal(tids, g.norm_payee);
+            return;
+          }
+          await selectWorkspace(STATE.activeSlug);
+        } catch (err) {
+          banner.className = "banner banner-err mb-10";
+          banner.textContent = err.message;
+        }
+      });
+    }
+
+    // Run Local AI Classifier button in Agent pane
+    const aiClsBtn = $("ag-btn-ai-classify");
+    if (aiClsBtn) {
+      aiClsBtn.addEventListener("click", async () => {
+        if (!STATE.activeSlug) return;
+        const banner = $("ag-decision-banner");
+        const orig = aiClsBtn.textContent;
+        aiClsBtn.disabled = true;
+        aiClsBtn.textContent = "Classifying...";
+        banner.className = "banner banner-info mb-10";
+        banner.textContent = "Running local AI classifier on uncovered payees (127.0.0.1)...";
+        try {
+          const res = await api("/api/smb/classify", {
+            slug: STATE.activeSlug,
+            base_url: ($("classify-llm-url").value || $("llm-url").value).trim(),
+            model: ($("classify-llm-model").value || $("llm-model").value).trim(),
+            allow_private_lan: $("classify-allow-lan").checked,
+          });
+          banner.className = "banner banner-ok mb-10";
+          banner.textContent = "Local AI suggested categories for " + (res.groups_processed || 0) + " payee group(s) (" + (res.rows_updated || 0) + " rows) — review and approve below.";
+          await selectWorkspace(STATE.activeSlug);
+        } catch (err) {
+          banner.className = "banner banner-err mb-10";
+          banner.textContent = "Local AI classifier error: " + err.message;
+        } finally {
+          aiClsBtn.disabled = false;
+          aiClsBtn.textContent = orig;
+        }
+      });
+    }
+
+    // Post Ready Entries button in Agent pane
+    const postBtn = $("ag-btn-post-ready");
+    if (postBtn) {
+      postBtn.addEventListener("click", async () => {
+        if (!STATE.activeSlug) return;
+        const banner = $("ag-decision-banner");
+        try {
+          const res = await api("/api/smb/post-ready", { slug: STATE.activeSlug });
+          banner.className = "banner banner-ok mb-10";
+          banner.textContent = "Posted " + res.posted_entries + " hash-chained journal entries (" + res.posted_txns + " bank lines) to the ledger.";
+          await selectWorkspace(STATE.activeSlug);
+        } catch (err) {
+          banner.className = "banner banner-err mb-10";
+          banner.textContent = err.message;
+        }
+      });
+    }
+
+    // Build & Download Year-End Binder in Agent pane
+    const buildBtn = $("ag-btn-build-packet");
+    const dlBtn = $("ag-btn-download-packet");
+    if (buildBtn) {
+      buildBtn.addEventListener("click", async () => {
+        if (!STATE.activeSlug) return;
+        const ty = Number($("ag-report-year").value || "2026");
+        const box = $("ag-packet-result");
+        box.className = "mt-10 banner banner-info";
+        box.textContent = "Building deterministic SHA-256 year-end binder...";
+        try {
+          const res = await api("/api/smb/packet", { slug: STATE.activeSlug, tax_year: ty });
+          $("packet-year").value = String(ty);
+          box.className = "mt-10 banner banner-ok";
+          box.textContent = "Built " + res.file_count + " workpapers (" + res.byte_size + " bytes) · SHA-256: " + String(res.packet_sha256 || "").slice(0, 16);
+          if (dlBtn) dlBtn.classList.remove("hidden");
+        } catch (err) {
+          box.className = "mt-10 banner banner-err";
+          box.textContent = err.message;
+        }
+      });
+    }
+    if (dlBtn) {
+      dlBtn.addEventListener("click", () => downloadPacket());
+    }
+
+    // Right-Pane Live Report Tabs
+    const rTabs = $("ag-report-tabs");
+    if (rTabs) {
+      rTabs.addEventListener("click", async (e) => {
+        const btn = e.target.closest("button[data-ag-report]");
+        if (!btn) return;
+        AGENT_REPORT = btn.dataset.agReport;
+        rTabs.querySelectorAll("button[data-ag-report]").forEach((b) => b.classList.toggle("active", b === btn));
+        await refreshAgentReport();
+      });
+    }
+    if ($("ag-report-year")) {
+      $("ag-report-year").addEventListener("change", refreshAgentReport);
+    }
+    if ($("ag-btn-refresh-report")) {
+      $("ag-btn-refresh-report").addEventListener("click", refreshAgentReport);
+    }
+    const collapseRepBtn = $("ag-btn-collapse-reports");
+    const expandRepBtn = $("ag-btn-expand-reports");
+    const agGridEl = $("agent-grid");
+    if (collapseRepBtn && expandRepBtn && agGridEl) {
+      collapseRepBtn.addEventListener("click", () => {
+        agGridEl.classList.add("reports-collapsed");
+        expandRepBtn.classList.remove("hidden");
+      });
+      expandRepBtn.addEventListener("click", () => {
+        agGridEl.classList.remove("reports-collapsed");
+        expandRepBtn.classList.add("hidden");
+      });
+    }
+    // Drill-down clicks inside Right-Pane report canvas
+    const rCanvas = $("ag-report-canvas");
+    if (rCanvas) {
+      rCanvas.addEventListener("click", (e) => {
+        const row = e.target.closest("tr[data-drill-account], tr[data-drill-line]");
+        if (!row) return;
+        openGlDrilldown({
+          account_code: row.dataset.drillAccount || null,
+          tax_line: row.dataset.drillLine || null,
+          title: row.dataset.drillTitle || "General Ledger Drill-Down",
+        });
+      });
+    }
+
+    // Mini Read-Only Local AI Ask box in Left Feed
+    const askForm = $("agent-ask-form");
+    const askOut = $("ag-ask-output");
+    async function runAgentAsk(question) {
+      if (!question || !STATE.activeSlug) return;
+      askOut.classList.remove("hidden");
+      askOut.innerHTML = '<p class="hint">Asking local assistant on 127.0.0.1...</p>';
+      try {
+        const res = await api("/api/chat", {
+          slug: STATE.activeSlug,
+          message: question,
+          base_url: $("llm-url").value.trim(),
+          model: $("llm-model").value.trim(),
+        });
+        askOut.innerHTML = renderMarkdownSafe(res.reply || "(No response)");
+      } catch (err) {
+        askOut.innerHTML = '<div class="banner banner-warn">Local AI offline — start Ollama on 127.0.0.1 to enable Q&amp;A (' + esc(err.message) + ")</div>";
+      }
+    }
+    if (askForm) {
+      askForm.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const q = $("ag-ask-input").value.trim();
+        if (!q) return;
+        await runAgentAsk(q);
+      });
+    }
+    document.querySelectorAll(".ag-chip").forEach((chip) => {
+      chip.addEventListener("click", async () => {
+        const q = chip.dataset.q || "";
+        $("ag-ask-input").value = q;
+        await runAgentAsk(q);
+      });
     });
   }
 

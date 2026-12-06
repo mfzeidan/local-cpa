@@ -615,8 +615,11 @@ def run_local_llm_chat(
                 "messages": messages,
                 "tools": tools,
                 "temperature": 0,
+                "dry_multiplier": 0.0,
                 "max_tokens": max_tokens,
             }
+            if no_think:
+                payload["chat_template_kwargs"] = {"enable_thinking": False}
             req = urllib.request.Request(
                 endpoint,
                 data=json.dumps(payload).encode("utf-8"),

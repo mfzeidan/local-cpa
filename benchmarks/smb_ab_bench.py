@@ -284,8 +284,9 @@ def _call_naked_llm(
     model: str,
     naked_context: str,
     question: str,
-    timeout_s: float = 120.0,
+    timeout_s: float = 180.0,
     allow_private_lan: bool = False,
+    naked_think: bool = False,
 ) -> Tuple[str, int]:
     """Call local LLM with raw CSV context and ZERO tools."""
     assert_allowed_llm_url(base_url, allow_private_lan=allow_private_lan)
@@ -312,9 +313,9 @@ def _call_naked_llm(
         payload = {
             "model": model,
             "messages": messages,
-            "think": False,
+            "think": bool(naked_think),
             "stream": False,
-            "options": {"temperature": 0, "num_ctx": 16384, "num_predict": 512},
+            "options": {"temperature": 0, "num_ctx": 16384, "num_predict": 4096 if naked_think else 2048},
         }
         req = urllib.request.Request(
             ollama_url,
@@ -332,8 +333,11 @@ def _call_naked_llm(
         "model": model,
         "messages": messages,
         "temperature": 0,
-        "max_tokens": 512,
+        "dry_multiplier": 0.0,
+        "max_tokens": 4096 if naked_think else 2048,
     }
+    if not naked_think:
+        payload["chat_template_kwargs"] = {"enable_thinking": False}
     req = urllib.request.Request(
         endpoint,
         data=json.dumps(payload).encode("utf-8"),
@@ -368,6 +372,7 @@ def run_benchmark(
     mode: str = "both",
     limit: Optional[int] = None,
     allow_private_lan: bool = False,
+    naked_think: bool = False,
 ) -> Dict[str, Any]:
     with tempfile.TemporaryDirectory() as td:
         data_dir = Path(td)
@@ -392,6 +397,7 @@ def run_benchmark(
                             naked_context=naked_context,
                             question=case["prompt"],
                             allow_private_lan=allow_private_lan,
+                            naked_think=naked_think,
                         )
                         tools_used: List[str] = []
                     else:
@@ -409,7 +415,7 @@ def run_benchmark(
                         reply = str(chat_res.get("reply") or "")
                         tools_used = [
                             str(tc.get("name") or tc.get("tool") or "")
-                            for tc in (chat_res.get("tool_calls") or [])
+                            for tc in (chat_res.get("tool_trace") or chat_res.get("tool_calls") or [])
                         ]
                     grade = _grade_case(case, reply)
                     err = ""
@@ -467,6 +473,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p.add_argument("--mode", choices=["naked", "tools", "both"], default="both")
     p.add_argument("--limit", type=int, default=None, help="Optional cap on number of cases for quick smoke tests")
     p.add_argument("--allow-private-lan", action="store_true")
+    p.add_argument("--naked-think", action="store_true", help="Allow reasoning/thinking tokens in the naked arm")
     p.add_argument("--out", type=Path, default=None, help="Optional JSON receipt output path")
     p.add_argument("--self-check", action="store_true", help="Verify dataset & ground truth without calling an LLM")
     args = p.parse_args(argv)
@@ -494,6 +501,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         mode=args.mode,
         limit=args.limit,
         allow_private_lan=args.allow_private_lan,
+        naked_think=args.naked_think,
     )
 
     print("\n=== SUMMARY ===")

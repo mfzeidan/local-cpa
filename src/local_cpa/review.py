@@ -27,6 +27,7 @@ from .schema_smb import (
     has_signoff_columns,
     has_smb_schema,
 )
+from .tax_tables import canonical_template_name
 from .workspaces import (
     _firm_db_for,
     open_firm_db,
@@ -1213,6 +1214,32 @@ def approve_transactions(
     }
 
 
+def _detect_workspace_template_tx(con: sqlite3.Connection) -> str:
+    row = con.execute("SELECT value FROM ext_meta WHERE key = 'template'").fetchone()
+    if row and row[0]:
+        return canonical_template_name(str(row[0]))
+    row2 = con.execute("SELECT value FROM ledger_meta WHERE key = 'template'").fetchone()
+    if row2 and row2[0]:
+        return canonical_template_name(str(row2[0]))
+    return "schedule-c-cash"
+
+
+def _equity_code_for_owner_flow(template: str, is_outflow: bool) -> Tuple[str, str]:
+    """Return `(account_code, reason)` for owner/shareholder/partner draws vs. contributions."""
+    canon = canonical_template_name(template)
+    if canon == "s-corp-1120s":
+        if is_outflow:
+            return ("3200", "Shareholder distribution (M-2 / AAA, 0% deductible)")
+        return ("3300", "Shareholder capital contribution (equity inflow, 3300)")
+    if canon == "partnership-1065":
+        if is_outflow:
+            return ("3200", "Partner distribution / draw (0% deductible)")
+        return ("3100", "Partner capital contribution (equity inflow)")
+    if is_outflow:
+        return ("3200", "Owner draw / personal spending (0% deductible)")
+    return ("3100", "Owner contribution (equity inflow)")
+
+
 def mark_owner_draw(
     slug: str,
     bank_txn_ids: List[int],
@@ -1221,8 +1248,9 @@ def mark_owner_draw(
     data_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """
-    Mark commingled personal transactions as Owner Draw (`3200` for outflows `signed_cents < 0`)
-    or Owner Contribution (`3100` for inflows `signed_cents > 0`), clearing any splits/pairs.
+    Mark commingled personal/equity transactions as Draw/Distribution (`3200` for outflows)
+    or Capital Contribution (`3300` on `s-corp-1120s`, `3100` on Schedule C / 1065 / Schedule E
+    for inflows), clearing any splits/pairs.
     """
     ids = _normalize_id_list(bank_txn_ids)
     actor_clean = _clean_actor(actor)
@@ -1233,6 +1261,7 @@ def mark_owner_draw(
         con.execute("BEGIN IMMEDIATE")
         in_tx = True
         ensure_smb_schema(con)
+        ws_template = _detect_workspace_template_tx(con)
 
         rows = [_fetch_txn_and_review(con, bid) for bid in ids]
         for r in rows:
@@ -1242,7 +1271,10 @@ def mark_owner_draw(
                     f"bank_txn #{r['bank_txn_id']} has signed_cents=0 and cannot be marked as owner draw/contribution."
                 )
 
-        needed_accts = {("3200" if int(r["signed_cents"]) < 0 else "3100") for r in rows}
+        needed_accts = {
+            _equity_code_for_owner_flow(ws_template, int(r["signed_cents"]) < 0)[0]
+            for r in rows
+        }
         for code in needed_accts:
             _ensure_account_exists(con, code)
 
@@ -1253,12 +1285,7 @@ def mark_owner_draw(
             _unpair_counterpart_if_needed(con, r, actor=actor_clean, now=now, skip_ids=id_set)
             before = _review_snapshot(r)
             is_outflow = int(r["signed_cents"]) < 0
-            acct_code = "3200" if is_outflow else "3100"
-            reason = (
-                "Owner draw / personal spending (0% deductible)"
-                if is_outflow
-                else "Owner contribution (equity inflow)"
-            )
+            acct_code, reason = _equity_code_for_owner_flow(ws_template, is_outflow)
             con.execute(
                 """
                 UPDATE txn_review

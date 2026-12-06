@@ -29,44 +29,52 @@ from .ledger import (
     verify_chain,
 )
 from .mcp_server import load_system_prompt, main as mcp_main
-from .packet import build_year_end_packet
+from .packet import build_year_end_packet, get_close_readiness
 from .rag import ingest_path, rag_stats, search_index
 from .reconcile import (
     compute_reconciliation,
     finalize_reconciliation,
+    list_reconciliations,
     save_draft_reconciliation,
     signoff_reconciliation,
 )
 from .reports import (
+    balance_sheet,
     cash_flow_direct,
     entity_lead_sheet,
     estimate_1040_es_safe_harbor,
     firm_overview_dashboard,
+    profit_and_loss,
     schedule_c_lead_sheet,
 )
 from .review import (
     approve_transactions,
+    exclude_duplicate,
     flag_ask_client,
     get_review_queue,
     list_vendors,
     mark_owner_draw,
     mark_transfer,
     post_ready_transactions,
+    resolve_client_answer,
     signoff_review_transactions,
     split_transaction,
     upsert_vendor,
 )
-from .schema_smb import set_period_lock, set_workspace_policy
+from .schema_smb import get_active_period_lock, set_period_lock, set_workspace_policy
 from .setup_wizard import configure_mcp_client, run_doctor
 from .pdf_intake import PdfIntakeDependencyError, import_bank_pdf
 from .receipt_ocr import DEFAULT_OLLAMA_URL, ocr_receipt
 from .receipts import attach_receipt, list_receipts, match_receipts
-from .smb_intake import import_bank_csv
+from .smb_chat_tools import seed_demo_workspace
+from .smb_intake import import_bank_csv, import_bank_feed_json, list_import_batches
 from .tax_1099 import compute_1099_nec_worksheet, export_ask_client_sheet
 from .web import serve_web
 from .workspaces import (
     add_bank_account,
     create_workspace,
+    get_workspace,
+    list_bank_accounts,
     list_workspace_accounts,
     list_workspaces,
     resolve_workspace_paths,
@@ -113,12 +121,39 @@ def main(argv: Optional[List[str]] = None) -> None:
     )
 
     # --- mcp ---
-    sp_mcp = sub.add_parser("mcp", help="Run the stdio JSON-RPC MCP server (read-only ledger writes by default)")
+    sp_mcp = sub.add_parser(
+        "mcp",
+        help="Run the JSON-RPC MCP server (stdio or Streamable HTTP; opt-in --profile smb-agent for zero-screen close)",
+    )
     sp_mcp.add_argument(
         "--allow-direct-post",
         action="store_true",
-        help="Explicitly allow direct ledger write tools via MCP",
+        help="Explicitly allow direct ledger write / finalization tools via MCP",
     )
+    sp_mcp.add_argument(
+        "--enable-smb",
+        action="store_true",
+        help="Enable opt-in Zero-Screen SMB Agent tools alongside the 38 core tools",
+    )
+    sp_mcp.add_argument(
+        "--profile",
+        choices=["core", "smb-agent", "full"],
+        default=None,
+        help="MCP tool profile: core (default 38), smb-agent (22 zero-screen SMB tools), or full (all 60)",
+    )
+    sp_mcp.add_argument(
+        "--transport",
+        choices=["stdio", "http"],
+        default="stdio",
+        help="MCP transport: stdio (default) or http (Streamable HTTP for Grok Bot / remote-style clients)",
+    )
+    sp_mcp.add_argument("--host", default="127.0.0.1", help="Bind host for --transport http (default: 127.0.0.1)")
+    sp_mcp.add_argument("--port", type=int, default=8743, help="Bind port for --transport http (default: 8743)")
+    sp_mcp.add_argument("--allow-lan", action="store_true", help="Allow non-loopback HTTP bind (requires Bearer token)")
+    sp_mcp.add_argument("--bearer-token", default=None, help="Bearer token for --transport http")
+    sp_mcp.add_argument("--generate-token", action="store_true", help="Auto-generate a random Bearer token for --transport http")
+    sp_mcp.add_argument("--inbox-dir", type=Path, default=None, help="Confined folder for SMB agent file-path imports")
+    sp_mcp.add_argument("--data-dir", type=Path, default=None, help="Override LOCAL_CPA_HOME directory for SMB workspaces")
 
     # --- prompt ---
     sub.add_parser("prompt", help="Print the battle-tested LocalCPA system prompt")
@@ -375,6 +410,11 @@ def main(argv: Optional[List[str]] = None) -> None:
     sp.add_argument("--slug", required=True)
     sp.add_argument("--tax-year", type=int, default=2026)
     sp.add_argument("--out", type=Path, default=None)
+    sp.add_argument(
+        "--require-ready",
+        action="store_true",
+        help="Refuse to emit packet if readiness_verdict is EXCEPTIONS_OPEN",
+    )
 
     sp = smb_sub.add_parser("attach-receipt", help="Upload and/or attach a receipt (PDF/PNG/JPG) to a bank transaction or journal entry")
     sp.add_argument("--slug", required=True)
@@ -404,6 +444,83 @@ def main(argv: Optional[List[str]] = None) -> None:
     sp.add_argument("--model", default=None, help="Optional Ollama vision model name (auto-discovers if omitted)")
     sp.add_argument("--url", default=DEFAULT_OLLAMA_URL, help="Loopback Ollama base URL (default: http://127.0.0.1:11434)")
     sp.add_argument("--window-days", type=int, default=7, help="Date window for immediate exact-cent matching (default: 7)")
+
+    smb_sub.add_parser("list-workspaces", help="Alias for list-clients: list all client workspaces")
+
+    sp = smb_sub.add_parser("seed-demo", help="Load built-in 12-month Apex Plumbing & Drain LLC sample workspace")
+    sp.add_argument("--overwrite", action="store_true", help="Overwrite existing demo workspace if present")
+
+    for status_alias in ("status", "workspace"):
+        sp = smb_sub.add_parser(
+            status_alias,
+            help="Show JSON workspace status, bank accounts, import batches, close readiness, and hash-chain integrity",
+        )
+        sp.add_argument("--slug", required=True)
+        sp.add_argument("--tax-year", type=int, default=2026)
+
+    sp = smb_sub.add_parser(
+        "import-json",
+        help="Import structured JSON bank/payment feed transactions (file path or '-' for stdin) with exact $0.00 tie-out",
+    )
+    sp.add_argument("--slug", required=True)
+    sp.add_argument("--account-id", type=int, required=True)
+    sp.add_argument("json_file", help="Path to JSON feed file (list of txns or {'transactions': [...]}) or '-' for stdin")
+    sp.add_argument("--opening", default=None, help="Opening balance in dollars")
+    sp.add_argument("--closing", default=None, help="Closing balance in dollars")
+    sp.add_argument("--period-start", default=None, help="Statement period start YYYY-MM-DD")
+    sp.add_argument("--period-end", default=None, help="Statement period end YYYY-MM-DD")
+    sp.add_argument("--source-name", default=None, help="Logical feed source name (e.g. plaid-chase.json)")
+    sp.add_argument("--no-pair", action="store_true", help="Skip automatic cross-account transfer pairing")
+
+    sp = smb_sub.add_parser("pnl", help="Generate Book vs. Tax Profit & Loss statement")
+    sp.add_argument("--slug", required=True)
+    sp.add_argument("--start-date", "--start", dest="start_date", required=True, help="Start date YYYY-MM-DD")
+    sp.add_argument("--end-date", "--end", dest="end_date", required=True, help="End date YYYY-MM-DD")
+    sp.add_argument("--fund", default=None)
+
+    sp = smb_sub.add_parser("balance-sheet", help="Generate virtual-close Balance Sheet as of a date")
+    sp.add_argument("--slug", required=True)
+    sp.add_argument("--as-of", required=True, help="As-of date YYYY-MM-DD")
+    sp.add_argument("--fund", default=None)
+
+    sp = smb_sub.add_parser("report", help="Unified read-only report command (lead-sheet, pnl, balance-sheet, cash-flow, trial-balance)")
+    sp.add_argument("--slug", required=True)
+    sp.add_argument("--type", required=True, dest="report_type", choices=["lead-sheet", "pnl", "balance-sheet", "cash-flow", "trial-balance"])
+    sp.add_argument("--tax-year", type=int, default=2026)
+    sp.add_argument("--start-date", default=None)
+    sp.add_argument("--end-date", default=None)
+    sp.add_argument("--as-of", default=None)
+    sp.add_argument("--fund", default=None)
+
+    sp = smb_sub.add_parser("list-bank-accounts", help="List configured bank & credit card accounts for a workspace")
+    sp.add_argument("--slug", required=True)
+
+    sp = smb_sub.add_parser("list-batches", help="List imported statement/feed batches for a workspace")
+    sp.add_argument("--slug", required=True)
+    sp.add_argument("--account-id", type=int, default=None)
+
+    sp = smb_sub.add_parser("list-receipts", help="List uploaded receipt attachments for a workspace")
+    sp.add_argument("--slug", required=True)
+    sp.add_argument("--txn-id", type=int, default=None)
+    sp.add_argument("--unmatched-only", action="store_true")
+
+    sp = smb_sub.add_parser("list-reconciliations", help="List draft & finalized reconciliations for a workspace")
+    sp.add_argument("--slug", required=True)
+    sp.add_argument("--account-id", type=int, default=None)
+
+    sp = smb_sub.add_parser("resolve-answer", help="Record a client's answer on an ask_client transaction")
+    sp.add_argument("--slug", required=True)
+    sp.add_argument("--txn-id", type=int, required=True)
+    sp.add_argument("--answer", required=True)
+    sp.add_argument("--account", default=None, help="Optional GL account code to immediately mark ready")
+    sp.add_argument("--vendor-id", type=int, default=None)
+    sp.add_argument("--actor", default="cpa")
+
+    sp = smb_sub.add_parser("exclude-dup", help="Exclude duplicate bank transactions with an audit reason")
+    sp.add_argument("--slug", required=True)
+    sp.add_argument("--txn-ids", required=True, help="Comma-separated bank_txn IDs")
+    sp.add_argument("--reason", required=True)
+    sp.add_argument("--actor", default="cpa")
 
     # --- calc ---
     p_calc = sub.add_parser("calc", help="Run any deterministic Decimal calculator")
@@ -564,7 +681,29 @@ def main(argv: Optional[List[str]] = None) -> None:
         return
 
     if args.group == "mcp":
-        mcp_argv = ["--allow-direct-post"] if args.allow_direct_post else []
+        mcp_argv: List[str] = []
+        if args.allow_direct_post:
+            mcp_argv.append("--allow-direct-post")
+        if args.enable_smb:
+            mcp_argv.append("--enable-smb")
+        if args.profile is not None:
+            mcp_argv.extend(["--profile", args.profile])
+        if args.transport != "stdio":
+            mcp_argv.extend(["--transport", args.transport])
+        if args.host != "127.0.0.1":
+            mcp_argv.extend(["--host", args.host])
+        if args.port != 8743:
+            mcp_argv.extend(["--port", str(args.port)])
+        if args.allow_lan:
+            mcp_argv.append("--allow-lan")
+        if args.bearer_token:
+            mcp_argv.extend(["--bearer-token", args.bearer_token])
+        if args.generate_token:
+            mcp_argv.append("--generate-token")
+        if args.inbox_dir is not None:
+            mcp_argv.extend(["--inbox-dir", str(args.inbox_dir)])
+        if args.data_dir is not None:
+            mcp_argv.extend(["--data-dir", str(args.data_dir)])
         mcp_main(mcp_argv)
         return
 
@@ -588,8 +727,108 @@ def main(argv: Optional[List[str]] = None) -> None:
                 ein_last4=args.ein_last4,
                 data_dir=ddir,
             )
-        elif sc == "list-clients":
+        elif sc in ("list-clients", "list-workspaces"):
             res = list_workspaces(data_dir=ddir)
+        elif sc == "seed-demo":
+            res = seed_demo_workspace(overwrite=bool(args.overwrite), data_dir=ddir)
+        elif sc in ("status", "workspace"):
+            ws = get_workspace(args.slug, data_dir=ddir)
+            paths = resolve_workspace_paths(args.slug, data_dir=ddir)
+            ty = int(args.tax_year or ws.get("tax_year") or 2026)
+            readiness = get_close_readiness(args.slug, tax_year=ty, data_dir=ddir)
+            res = {
+                "workspace": ws,
+                "bank_accounts": list_bank_accounts(args.slug, data_dir=ddir),
+                "import_batches": list_import_batches(args.slug, data_dir=ddir),
+                "close_readiness": readiness,
+                "chain": verify_chain(paths.books_db),
+            }
+        elif sc == "import-json":
+            if args.json_file == "-":
+                raw_json = sys.stdin.read()
+                src_name = args.source_name or "stdin_feed.json"
+            else:
+                jpath = Path(args.json_file).expanduser()
+                raw_json = jpath.read_text(encoding="utf-8")
+                src_name = args.source_name or jpath.name
+            parsed_json = json.loads(raw_json)
+            if isinstance(parsed_json, dict) and isinstance(parsed_json.get("transactions"), list):
+                txns = parsed_json["transactions"]
+            elif isinstance(parsed_json, list):
+                txns = parsed_json
+            else:
+                raise ValueError("JSON feed must be a list of transaction objects or an object with a 'transactions' list.")
+            res = import_bank_feed_json(
+                args.slug,
+                args.account_id,
+                txns,
+                source_name=src_name,
+                opening_balance_cents=to_cents(args.opening) if args.opening is not None else None,
+                closing_balance_cents=to_cents(args.closing) if args.closing is not None else None,
+                period_start=args.period_start,
+                period_end=args.period_end,
+                run_transfer_pairing=not args.no_pair,
+                data_dir=ddir,
+            )
+        elif sc == "pnl":
+            res = profit_and_loss(
+                args.slug,
+                start_date=args.start_date,
+                end_date=args.end_date,
+                fund_code=args.fund,
+                data_dir=ddir,
+            )
+        elif sc == "balance-sheet":
+            res = balance_sheet(
+                args.slug,
+                as_of=args.as_of,
+                fund_code=args.fund,
+                data_dir=ddir,
+            )
+        elif sc == "report":
+            ty = int(args.tax_year)
+            sdate = args.start_date or f"{ty}-01-01"
+            edate = args.end_date or f"{ty}-12-31"
+            as_of = args.as_of or edate
+            if args.report_type == "lead-sheet":
+                res = entity_lead_sheet(args.slug, tax_year=ty, fund_code=args.fund, data_dir=ddir)
+            elif args.report_type == "pnl":
+                res = profit_and_loss(args.slug, start_date=sdate, end_date=edate, fund_code=args.fund, data_dir=ddir)
+            elif args.report_type == "balance-sheet":
+                res = balance_sheet(args.slug, as_of=as_of, fund_code=args.fund, data_dir=ddir)
+            elif args.report_type == "cash-flow":
+                res = cash_flow_direct(args.slug, sdate, edate, fund_code=args.fund, data_dir=ddir)
+            elif args.report_type == "trial-balance":
+                paths = resolve_workspace_paths(args.slug, data_dir=ddir)
+                res = trial_balance(paths.books_db, fund_code=args.fund, as_of=as_of)
+            else:
+                sys.exit(2)
+        elif sc == "list-bank-accounts":
+            res = list_bank_accounts(args.slug, data_dir=ddir)
+        elif sc == "list-batches":
+            res = list_import_batches(args.slug, bank_account_id=args.account_id, data_dir=ddir)
+        elif sc == "list-receipts":
+            res = list_receipts(args.slug, bank_txn_id=args.txn_id, unmatched_only=bool(args.unmatched_only), data_dir=ddir)
+        elif sc == "list-reconciliations":
+            res = list_reconciliations(args.slug, bank_account_id=args.account_id, data_dir=ddir)
+        elif sc == "resolve-answer":
+            res = resolve_client_answer(
+                args.slug,
+                args.txn_id,
+                args.answer,
+                target_account_code=args.account,
+                vendor_id=args.vendor_id,
+                actor=args.actor,
+                data_dir=ddir,
+            )
+        elif sc == "exclude-dup":
+            res = exclude_duplicate(
+                args.slug,
+                _parse_id_csv(args.txn_ids),
+                args.reason,
+                actor=args.actor,
+                data_dir=ddir,
+            )
         elif sc == "add-account":
             res = add_bank_account(
                 args.slug,
@@ -844,6 +1083,7 @@ def main(argv: Optional[List[str]] = None) -> None:
                 args.slug,
                 tax_year=args.tax_year,
                 output_path=args.out,
+                require_ready=bool(getattr(args, "require_ready", False)),
                 data_dir=ddir,
             )
         elif sc == "attach-receipt":

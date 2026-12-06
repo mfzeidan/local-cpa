@@ -29,7 +29,7 @@ from .ledger import (
     from_cents,
     verify_chain,
 )
-from .primitives import fmt_money
+from .primitives import fmt_money, strict_int
 from .reports import (
     balance_sheet,
     cash_flow_direct,
@@ -63,6 +63,301 @@ def _md_escape(val: Any) -> str:
     return s.replace("\r\n", " ").replace("\n", " ").replace("\r", " ").replace("|", "\\|").strip()
 
 
+def _evaluate_packet_readiness(
+    chain: Dict[str, Any],
+    bs: Dict[str, Any],
+    lead: Dict[str, Any],
+    blockers: Dict[str, Any],
+) -> Tuple[str, List[str]]:
+    """
+    Deterministically evaluate whether a Year-End CPA Workpaper Packet is `READY`
+    or `EXCEPTIONS_OPEN`, returning `(verdict, reasons)`.
+    """
+    bridge = lead["book_to_tax_bridge"]
+    reasons: List[str] = []
+    if not chain.get("valid"):
+        reasons.append("hash_chain_invalid")
+    if not bs.get("balanced"):
+        reasons.append("balance_sheet_out_of_balance")
+    if not bridge.get("reconciles"):
+        reasons.append("m1_bridge_discrepancy")
+    if int(blockers.get("needs_review_count", 0)) > 0:
+        reasons.append(f"needs_review_txns:{blockers['needs_review_count']}")
+    if int(blockers.get("ready_unposted_count", 0)) > 0:
+        reasons.append(f"ready_unposted_txns:{blockers['ready_unposted_count']}")
+    if int(blockers.get("ask_client_count", 0)) > 0:
+        reasons.append(f"open_ask_client:{blockers['ask_client_count']}")
+    if int(blockers.get("unreconciled_batches_count", 0)) > 0:
+        reasons.append(f"unreconciled_batches:{blockers['unreconciled_batches_count']}")
+    if int(blockers.get("missing_w9_1099_count", 0)) > 0:
+        reasons.append(f"missing_w9_1099:{blockers['missing_w9_1099_count']}")
+    if int(blockers.get("unmapped_1099_action_count", 0)) > 0:
+        reasons.append(f"unmapped_1099_payees:{blockers['unmapped_1099_action_count']}")
+    if int(blockers.get("transfers_clearing_balance_cents", 0)) != 0:
+        reasons.append(
+            f"transfers_clearing_nonzero:{blockers.get('transfers_clearing_balance_formatted', '$0.00')}"
+        )
+    if int(blockers.get("unmapped_accounts_count", 0)) > 0:
+        reasons.append(f"unmapped_tax_accounts:{blockers['unmapped_accounts_count']}")
+    verdict = "READY" if not reasons else "EXCEPTIONS_OPEN"
+    return verdict, reasons
+
+
+def _next_steps_for_blockers(blockers: List[str]) -> List[str]:
+    """Derive concise, actionable deterministic next steps from readiness blocker codes."""
+    steps: List[str] = []
+    for item in blockers:
+        if item == "hash_chain_invalid":
+            steps.append(
+                "Verify ledger hash-chain integrity and resolve any tampered or invalid journal entries."
+            )
+        elif item == "balance_sheet_out_of_balance":
+            steps.append(
+                "Investigate and correct the out-of-balance Balance Sheet (Assets != Liabilities + Equity)."
+            )
+        elif item == "m1_bridge_discrepancy":
+            steps.append(
+                "Reconcile the Book-to-Tax M-1 bridge discrepancy on the tax lead sheet."
+            )
+        elif item.startswith("needs_review_txns:"):
+            cnt = item.split(":", 1)[1]
+            steps.append(f"Triage and categorize {cnt} transaction(s) in needs_review.")
+        elif item.startswith("ready_unposted_txns:"):
+            cnt = item.split(":", 1)[1]
+            steps.append(f"Post {cnt} ready draft transaction(s) to the general ledger.")
+        elif item.startswith("open_ask_client:"):
+            cnt = item.split(":", 1)[1]
+            steps.append(f"Resolve {cnt} open ask_client item(s) with the client.")
+        elif item.startswith("unreconciled_batches:"):
+            cnt = item.split(":", 1)[1]
+            steps.append(f"Finalize reconciliation for {cnt} unreconciled statement batch(es).")
+        elif item.startswith("missing_w9_1099:"):
+            cnt = item.split(":", 1)[1]
+            steps.append(f"Collect missing W-9 form(s) for {cnt} reportable 1099-NEC vendor(s).")
+        elif item.startswith("unmapped_1099_payees:"):
+            cnt = item.split(":", 1)[1]
+            steps.append(
+                f"Map {cnt} unmapped 1099-tracked payee(s) to vendor records with tax classification and W-9 status."
+            )
+        elif item.startswith("transfers_clearing_nonzero:"):
+            bal = item.split(":", 1)[1]
+            steps.append(
+                f"Clear the {bal} balance in account 1099 (Transfers Clearing) by matching or correcting transfer legs."
+            )
+        elif item.startswith("unmapped_tax_accounts:"):
+            cnt = item.split(":", 1)[1]
+            steps.append(f"Assign tax-line mappings to {cnt} unmapped P&L account(s).")
+        else:
+            steps.append(f"Resolve open readiness exception: {item}.")
+    return steps
+
+
+def _evaluate_workspace_close_readiness(
+    slug: str,
+    *,
+    tax_year: int = 2026,
+    data_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """
+    Shared strictly read-only evaluation of close/packet readiness for a workspace
+    and tax year. Used by both `get_close_readiness` and `build_year_end_packet`.
+    """
+    yr = strict_int(tax_year, "tax_year")
+    paths = resolve_workspace_paths(slug, data_dir=data_dir)
+    if not paths.books_db.is_file():
+        raise FileNotFoundError(f"Workspace '{paths.slug}' ledger not found: {paths.books_db}")
+
+    ws = get_workspace(paths.slug, data_dir=data_dir)
+    ws_1099 = compute_1099_nec_worksheet(paths.slug, tax_year=yr, data_dir=data_dir)
+    start_date = f"{yr}-01-01"
+    end_date = f"{yr}-12-31"
+
+    chain = verify_chain(paths.books_db)
+    ws_tpl = canonical_template_name(ws.get("template") or "schedule-c-cash")
+    if ws_tpl == "schedule-c-cash":
+        lead = schedule_c_lead_sheet(paths.slug, tax_year=yr, data_dir=data_dir)
+    else:
+        lead = entity_lead_sheet(paths.slug, tax_year=yr, template=ws_tpl, data_dir=data_dir)
+    bs = balance_sheet(
+        paths.slug,
+        as_of=end_date,
+        fiscal_year_start=start_date,
+        data_dir=data_dir,
+    )
+
+    con = open_workspace_ledger_ro(paths.slug, data_dir=data_dir)
+    try:
+        smb = has_smb_schema(con)
+        active_lock = get_active_period_lock(con) if smb else None
+
+        needs_review_count = 0
+        ready_unposted_count = 0
+        ask_client_count = 0
+        unreconciled_batches_count = 0
+        reconciled_statements_count = 0
+        transfers_clearing_balance_cents = int(
+            con.execute(
+                """
+                SELECT COALESCE(SUM(jl.debit_cents - jl.credit_cents), 0)
+                FROM journal_lines jl
+                JOIN journal_entries je ON je.id = jl.entry_id
+                WHERE jl.account_code = '1099'
+                  AND je.entry_date <= ?
+                """,
+                (end_date,),
+            ).fetchone()[0]
+        )
+
+        if smb:
+            needs_review_count = int(
+                con.execute(
+                    """
+                    SELECT COUNT(*)
+                    FROM txn_review tr
+                    JOIN bank_txns bt ON bt.id = tr.bank_txn_id
+                    WHERE tr.status = 'needs_review'
+                      AND bt.txn_date >= ?
+                      AND bt.txn_date <= ?
+                    """,
+                    (start_date, end_date),
+                ).fetchone()[0]
+            )
+            ready_unposted_count = int(
+                con.execute(
+                    """
+                    SELECT COUNT(*)
+                    FROM txn_review tr
+                    JOIN bank_txns bt ON bt.id = tr.bank_txn_id
+                    WHERE tr.status = 'ready'
+                      AND bt.txn_date >= ?
+                      AND bt.txn_date <= ?
+                    """,
+                    (start_date, end_date),
+                ).fetchone()[0]
+            )
+            ask_client_count = int(
+                con.execute(
+                    """
+                    SELECT COUNT(*)
+                    FROM txn_review tr
+                    JOIN bank_txns bt ON bt.id = tr.bank_txn_id
+                    WHERE tr.status = 'ask_client'
+                      AND bt.txn_date >= ?
+                      AND bt.txn_date <= ?
+                    """,
+                    (start_date, end_date),
+                ).fetchone()[0]
+            )
+            unreconciled_batches_count = int(
+                con.execute(
+                    """
+                    SELECT COUNT(*)
+                    FROM import_batches ib
+                    WHERE ib.period_end >= ?
+                      AND ib.period_start <= ?
+                      AND NOT EXISTS (
+                        SELECT 1 FROM recon_statements rs
+                        WHERE rs.status = 'reconciled'
+                          AND (
+                              rs.batch_id = ib.id
+                              OR (
+                                  rs.bank_account_id = ib.bank_account_id
+                                  AND rs.period_start = ib.period_start
+                                  AND rs.period_end = ib.period_end
+                              )
+                          )
+                    )
+                    """,
+                    (start_date, end_date),
+                ).fetchone()[0]
+            )
+            reconciled_statements_count = int(
+                con.execute(
+                    """
+                    SELECT COUNT(*)
+                    FROM recon_statements rs
+                    WHERE rs.status = 'reconciled'
+                      AND rs.period_end >= ?
+                      AND rs.period_start <= ?
+                    """,
+                    (start_date, end_date),
+                ).fetchone()[0]
+            )
+    finally:
+        con.close()
+
+    unmapped_1099_action_count = sum(
+        1
+        for u in (ws_1099.get("unmapped_payees") or [])
+        if u.get("exceeds_threshold") or u.get("approaching_threshold")
+    )
+    unmapped_accounts_count = len(lead.get("unmapped_accounts") or [])
+
+    counts: Dict[str, int] = {
+        "needs_review_count": needs_review_count,
+        "ready_unposted_count": ready_unposted_count,
+        "ask_client_count": ask_client_count,
+        "unreconciled_batches_count": unreconciled_batches_count,
+        "reconciled_statements_count": reconciled_statements_count,
+        "missing_w9_1099_count": len(ws_1099["w9_chase_list"]),
+        "unmapped_1099_payees_count": len(ws_1099["unmapped_payees"]),
+        "unmapped_1099_action_count": unmapped_1099_action_count,
+        "transfers_clearing_balance_cents": transfers_clearing_balance_cents,
+        "unmapped_accounts_count": unmapped_accounts_count,
+    }
+    blockers: Dict[str, Any] = {
+        **counts,
+        "transfers_clearing_balance_formatted": _fmt_cents(transfers_clearing_balance_cents),
+    }
+    readiness_verdict, readiness_reasons = _evaluate_packet_readiness(chain, bs, lead, blockers)
+    return {
+        "paths": paths,
+        "tax_year": yr,
+        "start_date": start_date,
+        "end_date": end_date,
+        "ws": ws,
+        "ws_tpl": ws_tpl,
+        "ws_1099": ws_1099,
+        "chain": chain,
+        "lead": lead,
+        "bs": bs,
+        "smb": smb,
+        "active_lock": active_lock,
+        "counts": counts,
+        "blockers": blockers,
+        "readiness_verdict": readiness_verdict,
+        "readiness_reasons": readiness_reasons,
+    }
+
+
+def get_close_readiness(
+    slug: str,
+    *,
+    tax_year: int = 2026,
+    data_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """
+    Evaluate year-end close and CPA workpaper packet readiness strictly read-only,
+    reusing the exact checks enforced by `build_year_end_packet` without writing
+    any files to disk.
+    """
+    ctx = _evaluate_workspace_close_readiness(slug, tax_year=tax_year, data_dir=data_dir)
+    reasons: List[str] = list(ctx["readiness_reasons"])
+    verdict: str = ctx["readiness_verdict"]
+    active_lock = ctx["active_lock"]
+    return {
+        "slug": ctx["paths"].slug,
+        "tax_year": int(ctx["tax_year"]),
+        "verdict": verdict,
+        "ready": verdict == "READY",
+        "blockers": reasons,
+        "counts": dict(ctx["counts"]),
+        "chain_valid": bool(ctx["chain"].get("valid")),
+        "active_period_lock": dict(active_lock) if active_lock is not None else None,
+        "next_steps": _next_steps_for_blockers(reasons),
+    }
+
+
 def _render_cover_md(
     ws: Dict[str, Any],
     tax_year: int,
@@ -72,6 +367,8 @@ def _render_cover_md(
     lead: Dict[str, Any],
     bs: Dict[str, Any],
     ws_1099: Dict[str, Any],
+    readiness_verdict: str = "EXCEPTIONS_OPEN",
+    readiness_reasons: Optional[List[str]] = None,
 ) -> str:
     display_name = ws.get("display_name") or ws.get("slug") or "Client"
     ein_last4 = ws.get("ein_last4") or "N/A"
@@ -96,21 +393,16 @@ def _render_cover_md(
         or {}
     )
 
-    open_blocker_total = (
-        blockers["needs_review_count"]
-        + blockers["ready_unposted_count"]
-        + blockers["ask_client_count"]
-        + blockers["unreconciled_batches_count"]
-        + blockers["missing_w9_1099_count"]
+    readiness = (
+        "READY FOR TAX PREP"
+        if readiness_verdict == "READY"
+        else "OPEN ITEMS REQUIRE CPA REVIEW"
     )
-    readiness = "READY FOR TAX PREP" if (
-        chain.get("valid") and bs["balanced"] and bridge["reconciles"] and open_blocker_total == 0
-    ) else "OPEN ITEMS REQUIRE CPA REVIEW"
 
     lines = [
         f"# Year-End CPA Workpaper Packet — {_md_escape(display_name)} (TY{tax_year})",
         "",
-        f"- **Packet Status:** `{readiness}`",
+        f"- **Packet Status:** `{readiness}` (`{readiness_verdict}`)",
         f"- **Workspace Slug:** `{ws.get('slug', '')}`",
         f"- **Tax Year:** `{tax_year}` (`{tax_year}-01-01` to `{tax_year}-12-31`)",
         f"- **Template / Filing Status:** `{template}` / `{filing_status}`",
@@ -138,9 +430,14 @@ def _render_cover_md(
         f"| Unreconciled Statement Batches | {blockers['unreconciled_batches_count']} |",
         f"| Reconciled Statements Signed Off | {blockers['reconciled_statements_count']} |",
         f"| 1099-NEC Vendors Missing W-9 (`w9_chase_list`) | {blockers['missing_w9_1099_count']} |",
-        f"| Unmapped Payees on 1099-Tracked Accounts | {blockers['unmapped_1099_payees_count']} |",
+        f"| Unmapped Payees on 1099-Tracked Accounts (Actionable / Total) | {blockers.get('unmapped_1099_action_count', 0)} / {blockers['unmapped_1099_payees_count']} |",
+        f"| Transfers Clearing (`1099`) Year-End Balance | {blockers.get('transfers_clearing_balance_formatted', '$0.00')} |",
+        f"| Unmapped P&L Accounts Missing Tax-Line Map | {blockers.get('unmapped_accounts_count', 0)} |",
         "",
     ]
+    if readiness_reasons:
+        lines.append(f"**Open Exception Reasons:** `{'`, `'.join(readiness_reasons)}`")
+        lines.append("")
     if tpl_canon == "s-corp-1120s":
         lines.extend(
             [
@@ -737,34 +1034,37 @@ def build_year_end_packet(
     *,
     tax_year: int = 2026,
     output_path: Optional[Path] = None,
+    require_ready: bool = False,
     data_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """
     Build a deterministic, audit-ready Year-End CPA Workpaper Packet (`.zip`)
     with `0600` permissions and a SHA-256 `MANIFEST.json`.
     """
-    paths = resolve_workspace_paths(slug, data_dir=data_dir)
-    if not paths.books_db.is_file():
-        raise FileNotFoundError(f"Workspace '{paths.slug}' ledger not found: {paths.books_db}")
+    ctx = _evaluate_workspace_close_readiness(slug, tax_year=tax_year, data_dir=data_dir)
+    paths = ctx["paths"]
+    yr = ctx["tax_year"]
+    start_date = ctx["start_date"]
+    end_date = ctx["end_date"]
+    ws = ctx["ws"]
+    ws_tpl = ctx["ws_tpl"]
+    ws_1099 = ctx["ws_1099"]
+    chain = ctx["chain"]
+    lead = ctx["lead"]
+    bs = ctx["bs"]
+    smb = ctx["smb"]
+    active_lock = ctx["active_lock"]
+    blockers = ctx["blockers"]
+    readiness_verdict = ctx["readiness_verdict"]
+    readiness_reasons = ctx["readiness_reasons"]
 
-    ws = get_workspace(paths.slug, data_dir=data_dir)
-    ws_1099 = compute_1099_nec_worksheet(paths.slug, tax_year=tax_year, data_dir=data_dir)
-    start_date = f"{tax_year}-01-01"
-    end_date = f"{tax_year}-12-31"
+    if require_ready and readiness_verdict != "READY":
+        raise ValueError(
+            f"Year-end packet for '{paths.slug}' TY{yr} is {readiness_verdict}: "
+            f"{', '.join(readiness_reasons)}"
+        )
 
-    chain = verify_chain(paths.books_db)
-    ws_tpl = canonical_template_name(ws.get("template") or "schedule-c-cash")
-    if ws_tpl == "schedule-c-cash":
-        lead = schedule_c_lead_sheet(paths.slug, tax_year=tax_year, data_dir=data_dir)
-    else:
-        lead = entity_lead_sheet(paths.slug, tax_year=tax_year, template=ws_tpl, data_dir=data_dir)
     pnl = profit_and_loss(paths.slug, start_date=start_date, end_date=end_date, data_dir=data_dir)
-    bs = balance_sheet(
-        paths.slug,
-        as_of=end_date,
-        fiscal_year_start=start_date,
-        data_dir=data_dir,
-    )
     cf = cash_flow_direct(
         paths.slug,
         start_date=start_date,
@@ -778,22 +1078,14 @@ def build_year_end_packet(
 
     con = open_workspace_ledger_ro(paths.slug, data_dir=data_dir)
     try:
-        smb = has_smb_schema(con)
-        active_lock = get_active_period_lock(con) if smb else None
         smb_schema_version = None
         recon_payload: Dict[str, Any] = {
             "slug": paths.slug,
-            "tax_year": tax_year,
+            "tax_year": yr,
             "has_smb_schema": smb,
             "reconciliations": [],
             "import_batches": [],
         }
-
-        needs_review_count = 0
-        ready_unposted_count = 0
-        ask_client_count = 0
-        unreconciled_batches_count = 0
-        reconciled_statements_count = 0
 
         if smb:
             ver_row = con.execute(
@@ -801,47 +1093,6 @@ def build_year_end_packet(
             ).fetchone()
             if ver_row:
                 smb_schema_version = ver_row["value"]
-
-            needs_review_count = int(
-                con.execute(
-                    "SELECT COUNT(*) FROM txn_review WHERE status = 'needs_review'"
-                ).fetchone()[0]
-            )
-            ready_unposted_count = int(
-                con.execute(
-                    "SELECT COUNT(*) FROM txn_review WHERE status = 'ready'"
-                ).fetchone()[0]
-            )
-            ask_client_count = int(
-                con.execute(
-                    "SELECT COUNT(*) FROM txn_review WHERE status = 'ask_client'"
-                ).fetchone()[0]
-            )
-            unreconciled_batches_count = int(
-                con.execute(
-                    """
-                    SELECT COUNT(*)
-                    FROM import_batches ib
-                    WHERE NOT EXISTS (
-                        SELECT 1 FROM recon_statements rs
-                        WHERE rs.status = 'reconciled'
-                          AND (
-                              rs.batch_id = ib.id
-                              OR (
-                                  rs.bank_account_id = ib.bank_account_id
-                                  AND rs.period_start = ib.period_start
-                                  AND rs.period_end = ib.period_end
-                              )
-                          )
-                    )
-                    """
-                ).fetchone()[0]
-            )
-            reconciled_statements_count = int(
-                con.execute(
-                    "SELECT COUNT(*) FROM recon_statements WHERE status = 'reconciled'"
-                ).fetchone()[0]
-            )
 
             recon_rows = con.execute(
                 """
@@ -974,21 +1225,22 @@ def build_year_end_packet(
     finally:
         con.close()
 
-    blockers = {
-        "needs_review_count": needs_review_count,
-        "ready_unposted_count": ready_unposted_count,
-        "ask_client_count": ask_client_count,
-        "unreconciled_batches_count": unreconciled_batches_count,
-        "reconciled_statements_count": reconciled_statements_count,
-        "missing_w9_1099_count": len(ws_1099["w9_chase_list"]),
-        "unmapped_1099_payees_count": len(ws_1099["unmapped_payees"]),
-    }
-
     lead_md_name, lead_csv_name = _lead_sheet_filenames(ws_tpl)
     workpaper_files: List[Tuple[str, bytes]] = [
         (
             "00_COVER_AND_INTEGRITY.md",
-            _render_cover_md(ws, tax_year, chain, active_lock, blockers, lead, bs, ws_1099).encode("utf-8"),
+            _render_cover_md(
+                ws,
+                yr,
+                chain,
+                active_lock,
+                blockers,
+                lead,
+                bs,
+                ws_1099,
+                readiness_verdict=readiness_verdict,
+                readiness_reasons=readiness_reasons,
+            ).encode("utf-8"),
         ),
         (lead_md_name, _render_entity_lead_sheet_md(lead).encode("utf-8")),
         (lead_csv_name, _render_entity_lead_sheet_csv(lead).encode("utf-8")),
@@ -1013,7 +1265,7 @@ def build_year_end_packet(
                     json.dumps(
                         {
                             "slug": paths.slug,
-                            "tax_year": tax_year,
+                            "tax_year": yr,
                             "receipt_count": len(receipt_zip_entries),
                             "receipts": receipt_index_rows,
                         },
@@ -1039,13 +1291,16 @@ def build_year_end_packet(
 
     manifest: Dict[str, Any] = {
         "slug": paths.slug,
-        "tax_year": tax_year,
+        "tax_year": yr,
         "schema_version": chain.get("schema_version", 2),
         "smb_schema_version": smb_schema_version,
         "chain_mode": chain.get("mode", "sha256"),
         "chain_valid": bool(chain.get("valid")),
         "entries_verified": int(chain.get("entries_verified", 0)),
         "ledger_head_hash": str(chain.get("head_hash", "GENESIS")),
+        "readiness_verdict": readiness_verdict,
+        "readiness_reasons": readiness_reasons,
+        "blockers": blockers,
         "files": manifest_files,
     }
     manifest_bytes = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8")
@@ -1053,11 +1308,11 @@ def build_year_end_packet(
     dest_path = (
         Path(output_path)
         if output_path is not None
-        else paths.exports_dir / f"{paths.slug}_ty{tax_year}_cpa_packet.zip"
+        else paths.exports_dir / f"{paths.slug}_ty{yr}_cpa_packet.zip"
     )
     dest_path.parent.mkdir(parents=True, exist_ok=True)
 
-    fixed_dt = (tax_year, 12, 31, 0, 0, 0)
+    fixed_dt = (yr, 12, 31, 0, 0, 0)
     tmp_path: Optional[Path] = None
     try:
         with tempfile.NamedTemporaryFile(dir=dest_path.parent, suffix=".tmp", delete=False) as tf:
@@ -1082,13 +1337,15 @@ def build_year_end_packet(
     zip_bytes = dest_path.read_bytes()
     return {
         "slug": paths.slug,
-        "tax_year": tax_year,
+        "tax_year": yr,
         "output_path": str(dest_path),
         "packet_sha256": hashlib.sha256(zip_bytes).hexdigest(),
         "byte_size": len(zip_bytes),
         "file_count": len(workpaper_files) + 1,
         "chain_valid": bool(chain.get("valid")),
         "ledger_head_hash": str(chain.get("head_hash", "GENESIS")),
+        "readiness_verdict": readiness_verdict,
+        "readiness_reasons": readiness_reasons,
         "blockers": blockers,
         "manifest": manifest,
     }

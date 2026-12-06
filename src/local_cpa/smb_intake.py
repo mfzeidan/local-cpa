@@ -21,9 +21,9 @@ import io
 import json
 import re
 import sqlite3
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .csv_formats import (
     enrich_and_filter_row,
@@ -31,7 +31,7 @@ from .csv_formats import (
     preprocess_bank_csv,
     resolve_type_indicator_sign,
 )
-from .guardrails import detect_guardrails, lookup_merchant_pack, normalize_payee
+from .guardrails import detect_guardrails, has_transfer_signal, lookup_merchant_pack, normalize_payee
 from .intake import _find_col, _parse_any_date, _parse_money_cell
 from .ledger import _safe_rollback, _utc_now_iso, validate_iso_date
 from .primitives import strict_int
@@ -45,6 +45,7 @@ from .workspaces import (
 )
 
 PARSER_VERSION = "csv-v1"
+JSON_FEED_PARSER_VERSION = "json-feed-v1"
 
 
 def _dec_to_cents(val: Decimal) -> int:
@@ -810,6 +811,7 @@ def pair_transfers(
             """
             SELECT bt.id,
                    bt.bank_account_id,
+                   ba.kind AS bank_kind,
                    bt.txn_date,
                    bt.signed_cents,
                    bt.raw_description,
@@ -820,6 +822,7 @@ def pair_transfers(
                    tr.suggestion_source,
                    tr.reason
             FROM bank_txns bt
+            JOIN bank_accounts ba ON ba.id = bt.bank_account_id
             JOIN txn_review tr ON tr.bank_txn_id = bt.id
             WHERE tr.status NOT IN ('posted', 'excluded_dup')
               AND tr.paired_bank_txn_id IS NULL
@@ -833,23 +836,43 @@ def pair_transfers(
         for r in rows:
             item = dict(r)
             item["_dt"] = datetime.date.fromisoformat(item["txn_date"])
+            sig = has_transfer_signal(
+                str(item.get("raw_description") or ""),
+                str(item.get("norm_payee") or ""),
+                int(item["signed_cents"]),
+                bank_kind=str(item.get("bank_kind") or "checking"),
+            ) or (str(item.get("target_account_code") or "") == "1099")
+            item["_transfer_signal"] = sig
+            # Never clobber an already-ready non-transfer categorization (manual/auto-rule)
+            if (
+                item.get("status") == "ready"
+                and item.get("target_account_code") not in (None, "", "1099")
+                and not sig
+            ):
+                continue
             if int(item["signed_cents"]) < 0:
                 outflows.append(item)
             else:
                 inflows.append(item)
 
-        # Collect all valid opposite-sign cross-account candidate pairs within window_days
-        candidates: List[Tuple[int, str, int, int, Dict[str, Any], Dict[str, Any]]] = []
+        # Collect valid opposite-sign cross-account candidate pairs within window_days.
+        # Require at least one leg to carry an explicit transfer/card-payment signal so
+        # unrelated same-amount vendor purchases and customer deposits are never paired.
+        candidates: List[Tuple[int, int, str, int, int, Dict[str, Any], Dict[str, Any]]] = []
         for out_row in outflows:
             for in_row in inflows:
                 if out_row["bank_account_id"] == in_row["bank_account_id"]:
                     continue
                 if int(out_row["signed_cents"]) != -int(in_row["signed_cents"]):
                     continue
+                if not (out_row["_transfer_signal"] or in_row["_transfer_signal"]):
+                    continue
                 day_diff = abs((out_row["_dt"] - in_row["_dt"]).days)
                 if day_diff <= win:
+                    both_rank = 0 if (out_row["_transfer_signal"] and in_row["_transfer_signal"]) else 1
                     candidates.append(
                         (
+                            both_rank,
                             day_diff,
                             min(out_row["txn_date"], in_row["txn_date"]),
                             int(out_row["id"]),
@@ -859,14 +882,14 @@ def pair_transfers(
                         )
                     )
 
-        # Deterministic greedy closest-date matching
-        candidates.sort(key=lambda c: (c[0], c[1], c[2], c[3]))
+        # Deterministic greedy matching: prefer dual-signal pairs, then closest date
+        candidates.sort(key=lambda c: (c[0], c[1], c[2], c[3], c[4]))
 
         used_ids: set[int] = set()
         paired: List[Dict[str, Any]] = []
         now = _utc_now_iso()
 
-        for day_diff, _, out_id, in_id, out_row, in_row in candidates:
+        for _, day_diff, _, out_id, in_id, out_row, in_row in candidates:
             if out_id in used_ids or in_id in used_ids:
                 continue
             used_ids.add(out_id)
@@ -1410,6 +1433,186 @@ def import_bank_csv(
         effective_col_map=effective_col_map,
         save_column_map=save_column_map,
         format_meta=format_meta,
+        run_transfer_pairing=run_transfer_pairing,
+        data_dir=data_dir,
+    )
+
+
+def import_bank_feed_json(
+    slug: str,
+    bank_account_id: int,
+    transactions: Sequence[Dict[str, Any]],
+    *,
+    source_name: str = "agent_feed.json",
+    opening_balance_cents: Optional[int] = None,
+    closing_balance_cents: Optional[int] = None,
+    period_start: Optional[str] = None,
+    period_end: Optional[str] = None,
+    run_transfer_pairing: bool = True,
+    data_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """
+    Import a structured JSON bank/credit-card transaction feed into a client workspace with:
+      - Strict zero-float, zero-bool monetary validation before any DB mutation
+      - Canonical UTF-8 JSON content-addressed source storage (`source_documents`)
+      - Exact integer-cent tie-out over ALL feed rows (asset vs. credit-card liability)
+      - Prior-statement date & balance continuity detection
+      - Within-batch repeat tracking (`duplicate_ordinal`, `within_batch_repeat`) vs.
+        cross-batch duplicate fingerprint skipping
+      - Deterministic guardrail / rule / history / merchant-pack waterfall
+      - Optional cross-account transfer pairing (`±4` days)
+    """
+    acct_id = strict_int(bank_account_id, "bank_account_id")
+    if not isinstance(source_name, str) or not source_name.strip():
+        raise ValueError("source_name must be a non-empty string.")
+    clean_source_name = source_name.strip()
+
+    if opening_balance_cents is not None and (
+        isinstance(opening_balance_cents, bool) or not isinstance(opening_balance_cents, int)
+    ):
+        raise ValueError("opening_balance_cents must be an integer (exact cents).")
+    if closing_balance_cents is not None and (
+        isinstance(closing_balance_cents, bool) or not isinstance(closing_balance_cents, int)
+    ):
+        raise ValueError("closing_balance_cents must be an integer (exact cents).")
+    if (opening_balance_cents is None) != (closing_balance_cents is None):
+        raise ValueError("Provide both opening_balance_cents and closing_balance_cents together.")
+
+    p_start = validate_iso_date(period_start, "period_start") if period_start is not None else None
+    p_end = validate_iso_date(period_end, "period_end") if period_end is not None else None
+    if p_start is not None and p_end is not None and p_start > p_end:
+        raise ValueError(f"period_start ({p_start}) cannot be after period_end ({p_end}).")
+
+    if isinstance(transactions, (str, bytes, bytearray)) or not isinstance(transactions, Sequence):
+        raise ValueError("transactions must be a non-empty sequence of dicts.")
+    if len(transactions) == 0:
+        raise ValueError("transactions must be a non-empty sequence of dicts.")
+    for idx, item in enumerate(transactions, start=1):
+        if not isinstance(item, dict):
+            raise ValueError(f"Row {idx}: transaction must be a dict (got {type(item).__name__}).")
+
+    # Read bank account metadata first (strictly before any DB mutation or file storage)
+    ro_con = open_workspace_ledger_ro(slug, data_dir=data_dir)
+    try:
+        if not has_smb_schema(ro_con):
+            raise ValueError(f"Workspace '{slug}' does not have SMB sidecar schema initialized.")
+        bank_row = ro_con.execute(
+            """
+            SELECT id, account_code, institution, last4, kind, sign_convention, column_map_json
+            FROM bank_accounts
+            WHERE id = ?
+            """,
+            (acct_id,),
+        ).fetchone()
+        if bank_row is None:
+            raise ValueError(f"Bank account #{acct_id} not found in workspace '{slug}'.")
+        bank_acct = dict(bank_row)
+    finally:
+        ro_con.close()
+
+    sign_conv = bank_acct["sign_convention"]
+    parsed_rows: List[Dict[str, Any]] = []
+    normalized_payload: List[Dict[str, Any]] = []
+
+    for row_num, row in enumerate(transactions, start=1):
+        raw_date = row.get("iso_date") or row.get("date") or row.get("txn_date")
+        iso_date = validate_iso_date(raw_date, f"row {row_num} date")
+
+        raw_desc = row.get("raw_description") or row.get("description")
+        if not isinstance(raw_desc, str) or not raw_desc.strip():
+            raise ValueError(
+                f"Row {row_num}: raw_description/description must be a non-empty string."
+            )
+        clean_desc = raw_desc.strip()
+
+        if "signed_cents" in row and row["signed_cents"] is not None:
+            raw_sc = row["signed_cents"]
+            if isinstance(raw_sc, bool) or not isinstance(raw_sc, int):
+                raise ValueError(
+                    f"Row {row_num}: signed_cents must be an exact integer (got {type(raw_sc).__name__})."
+                )
+            signed_cents = raw_sc
+        elif "amount_cents" in row and row["amount_cents"] is not None:
+            raw_ac = row["amount_cents"]
+            if isinstance(raw_ac, bool) or not isinstance(raw_ac, int):
+                raise ValueError(
+                    f"Row {row_num}: amount_cents must be an exact integer (got {type(raw_ac).__name__})."
+                )
+            signed_cents = -raw_ac if sign_conv == "positive_outflow" else raw_ac
+        elif "amount" in row and row["amount"] is not None:
+            raw_amt = row["amount"]
+            if isinstance(raw_amt, (bool, float)):
+                raise ValueError(
+                    f"Row {row_num}: amount must be a decimal string or Decimal, not "
+                    f"{type(raw_amt).__name__} (exact math required)."
+                )
+            if isinstance(raw_amt, Decimal):
+                dec_amt = raw_amt
+            elif isinstance(raw_amt, str):
+                cleaned = raw_amt.replace("$", "").replace(",", "").strip()
+                if not cleaned:
+                    raise ValueError(f"Row {row_num}: amount string is empty.")
+                try:
+                    dec_amt = Decimal(cleaned)
+                except InvalidOperation as exc:
+                    raise ValueError(f"Row {row_num}: invalid decimal amount {raw_amt!r}.") from exc
+            else:
+                raise ValueError(
+                    f"Row {row_num}: amount must be a decimal string or Decimal "
+                    f"(got {type(raw_amt).__name__})."
+                )
+            if not dec_amt.is_finite():
+                raise ValueError(f"Row {row_num}: non-finite decimal amount {raw_amt!r}.")
+            amt_cents = int((dec_amt * Decimal("100")).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+            signed_cents = -amt_cents if sign_conv == "positive_outflow" else amt_cents
+        else:
+            raise ValueError(
+                f"Row {row_num}: missing monetary amount (provide 'signed_cents', 'amount_cents', or 'amount')."
+            )
+
+        parsed_rows.append(
+            {
+                "row_num": row_num,
+                "iso_date": iso_date,
+                "raw_description": clean_desc,
+                "signed_cents": signed_cents,
+            }
+        )
+        normalized_payload.append(
+            {
+                "row_num": row_num,
+                "iso_date": iso_date,
+                "raw_description": clean_desc,
+                "signed_cents": signed_cents,
+            }
+        )
+
+    raw_bytes = json.dumps(
+        {"source_name": clean_source_name, "transactions": normalized_payload},
+        sort_keys=True,
+        indent=2,
+    ).encode("utf-8")
+
+    return _ingest_parsed_statement_rows(
+        slug,
+        bank_acct,
+        parsed_rows,
+        raw_bytes,
+        clean_source_name,
+        mime_type="application/json",
+        parser_version=JSON_FEED_PARSER_VERSION,
+        opening_balance_cents=opening_balance_cents,
+        closing_balance_cents=closing_balance_cents,
+        period_start=p_start,
+        period_end=p_end,
+        effective_col_map=None,
+        save_column_map=False,
+        format_meta={
+            "effective_sign_convention": sign_conv,
+            "detected_format": "json_feed",
+            "preamble_lines_stripped": 0,
+            "skipped_non_posted_rows": 0,
+        },
         run_transfer_pairing=run_transfer_pairing,
         data_dir=data_dir,
     )

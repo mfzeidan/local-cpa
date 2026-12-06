@@ -68,7 +68,6 @@ _TRANSFER_PATTERNS: Tuple[re.Pattern[str], ...] = (
     re.compile(r"\bONLINE\s+TRANSFER\b"),
     re.compile(r"\bMOBILE\s+TRANSFER\b"),
     re.compile(r"\bINTERNAL\s+TRANSFER\b"),
-    re.compile(r"\bWIRE\s+TRANSFER\b"),
     re.compile(r"\bACH\s+TRANSFER\b"),
     re.compile(r"\bTRANSFER\s+(?:TO|FROM)\b"),
     re.compile(r"\bCREDIT\s+CRD\s+PMT\b"),
@@ -85,6 +84,14 @@ _CARD_PAYMENT_INFLOW_RE = re.compile(
     r"\b(?:PAYMENT|AUTOPAY|E-?PAYMENT|THANK\s+YOU|ONLINE\s+PMT|TRANSFER)\b"
 )
 _PERSONAL_TRANSFER_RE = re.compile(r"\bPERSONAL\b")
+
+_WIRE_PATTERNS: Tuple[re.Pattern[str], ...] = (
+    re.compile(r"\bWIRE\s+(?:TRANSFER|OUT|IN|DEBIT|CREDIT)\b"),
+    re.compile(r"\b(?:OUTGOING|INCOMING|DOMESTIC|INTL|INTERNATIONAL)\s+WIRE\b"),
+)
+_INTERNAL_WIRE_TARGET_RE = re.compile(
+    r"\b(?:CHECKING|SAVINGS|CHK|SAV|ACCT|ACCOUNT|X{2,6}\d{4}|\*{2,6}\d{4}|OWN|INTERNAL|RESERVE|MONEY\s+MARKET)\b"
+)
 
 _TAX_AUTHORITY_PATTERNS: Tuple[re.Pattern[str], ...] = (
     re.compile(r"\bIRS\b"),
@@ -224,10 +231,54 @@ def _is_p2p_check_atm(norm_upper: str, raw_upper: str) -> bool:
     return _matches_any(_P2P_CHECK_ATM_PATTERNS, norm_upper, raw_safe)
 
 
+def _classify_wire(norm_upper: str, raw_upper: str) -> Tuple[bool, bool]:
+    """Return `(is_wire, is_internal_wire)` so external vendor wires stay distinct from internal transfers."""
+    is_wire = _matches_any(_WIRE_PATTERNS, norm_upper, raw_upper)
+    if not is_wire:
+        return (False, False)
+    is_internal = bool(
+        _INTERNAL_WIRE_TARGET_RE.search(norm_upper)
+        or _INTERNAL_WIRE_TARGET_RE.search(raw_upper)
+        or _PERSONAL_TRANSFER_RE.search(norm_upper)
+        or _PERSONAL_TRANSFER_RE.search(raw_upper)
+    )
+    return (True, is_internal)
+
+
+def has_transfer_signal(
+    raw_description: str,
+    norm_payee: str = "",
+    signed_cents: int = 0,
+    bank_kind: str = "checking",
+) -> bool:
+    """
+    Return True when a statement line carries an explicit internal-transfer or credit-card
+    payment signal (excluding external third-party vendor wires).
+    """
+    raw_upper = " ".join((raw_description or "").upper().split())
+    norm_upper = " ".join((norm_payee or "").upper().split())
+    if not norm_upper and raw_upper:
+        norm_upper = normalize_payee(raw_upper)
+    kind = (bank_kind or "checking").strip().lower()
+
+    is_wire, is_internal_wire = _classify_wire(norm_upper, raw_upper)
+    if is_wire:
+        return is_internal_wire
+    if _matches_any(_TRANSFER_PATTERNS, norm_upper, raw_upper):
+        return True
+    if (
+        kind == "credit_card"
+        and signed_cents > 0
+        and bool(_CARD_PAYMENT_INFLOW_RE.search(norm_upper) or _CARD_PAYMENT_INFLOW_RE.search(raw_upper))
+    ):
+        return True
+    return False
+
+
 def is_auto_approve_blocked(norm_payee: str, raw_description: str = "") -> Tuple[bool, str]:
     """
     Return `(True, reason)` if the payee is on the CPA auto-approve blocklist
-    (transfers/card payments, tax authorities, payroll providers, loan servicers,
+    (transfers/card payments, external wires, tax authorities, payroll providers, loan servicers,
     net payment processors, multi-category retailers, or P2P/check/ATM),
     else `(False, "")`.
     """
@@ -236,7 +287,13 @@ def is_auto_approve_blocked(norm_payee: str, raw_description: str = "") -> Tuple
     if not norm_upper and raw_upper:
         norm_upper = normalize_payee(raw_upper)
 
-    if _matches_any(_TRANSFER_PATTERNS, norm_upper, raw_upper):
+    is_wire, is_internal_wire = _classify_wire(norm_upper, raw_upper)
+    if is_wire and not is_internal_wire:
+        return (
+            True,
+            "Wire transaction cannot be auto-approved; verify vendor purpose, 1099-NEC eligibility, or fixed-asset capitalization.",
+        )
+    if is_internal_wire or (not is_wire and _matches_any(_TRANSFER_PATTERNS, norm_upper, raw_upper)):
         return (
             True,
             "Transfer or credit-card payment cannot be auto-approved; pair across accounts or route via 1099 Transfers Clearing.",
@@ -303,12 +360,17 @@ def detect_guardrails(
 
     auto_approve_blocked, block_reason = is_auto_approve_blocked(norm_upper, raw_upper)
 
-    # 1. Transfer or credit-card payment
-    is_transfer = _matches_any(_TRANSFER_PATTERNS, norm_upper, raw_upper) or (
-        kind == "credit_card"
-        and signed_cents > 0
-        and bool(_CARD_PAYMENT_INFLOW_RE.search(norm_upper) or _CARD_PAYMENT_INFLOW_RE.search(raw_upper))
-    )
+    # 1. Transfer or credit-card payment (internal wires only; external vendor wires keep de minimis & 1099 checks)
+    is_wire, is_internal_wire = _classify_wire(norm_upper, raw_upper)
+    is_transfer = has_transfer_signal(raw_upper, norm_upper, signed_cents, bank_kind=kind)
+    if is_wire and not is_transfer:
+        flags.append("wire_review_required")
+        auto_approve_blocked = True
+        if not block_reason:
+            block_reason = "Wire transaction requires CPA review."
+        explanations.append(
+            "Wire transaction detected: verify vendor purpose, 1099-NEC eligibility, fixed-asset capitalization, or internal transfer status."
+        )
     if is_transfer:
         flags.append("transfer_or_card_payment")
         is_personal_xfer = bool(

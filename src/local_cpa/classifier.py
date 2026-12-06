@@ -33,6 +33,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 from .ledger import _safe_rollback, _utc_now_iso
 from .schema_smb import ensure_smb_schema, has_smb_schema
+from .tax_tables import canonical_template_name
 from .workspaces import open_workspace_ledger, open_workspace_ledger_ro
 
 PROMPT_VERSION = "smb-classify-v2"
@@ -217,6 +218,49 @@ def _extract_choice_code(raw_choice: str) -> str:
     return s
 
 
+def _template_trade_guidance(template: str) -> str:
+    canon = canonical_template_name(template)
+    if canon == "s-corp-1120s":
+        return (
+            "- Match trade vendors strictly using the Form 1120-S allowed enum codes below: "
+            "commercial rent -> 6110 Rents; officer pay -> 6070 Compensation of Officers; "
+            "employee wages -> 6080 Salaries and Wages; repairs/equipment service -> 6090 Repairs and Maintenance; "
+            "permits/licenses -> 6120 Taxes and Licenses; ads/listings -> 6160 Advertising; "
+            "subcontractors/testing -> 6191 Contract Labor; legal/accounting -> 6192 Legal & Professional; "
+            "insurance -> 6193 Business Insurance; supplies/office -> 6194 Office Expense & Supplies; "
+            "utilities -> 6195 Utilities & Telephone; travel/auto -> 6196 Travel; business meals -> 6197 Business Meals; "
+            "software/SaaS -> 6198 Software & Cloud; trade materials -> 5020 Materials and Supplies - COGS.\n"
+        )
+    if canon == "partnership-1065":
+        return (
+            "- Match trade vendors strictly using the Form 1065 allowed enum codes below: "
+            "employee wages -> 6090 Salaries and Wages; partner guaranteed payments -> 6100 Guaranteed Payments; "
+            "repairs -> 6110 Repairs and Maintenance; commercial rent -> 6130 Rent; "
+            "permits/licenses -> 6140 Taxes and Licenses; ads/listings -> 6201 Advertising; "
+            "subcontractors/testing -> 6202 Contract Labor; legal/accounting -> 6203 Legal & Professional; "
+            "insurance -> 6204 Business Insurance; supplies/office -> 6205 Office Expense & Supplies; "
+            "utilities -> 6206 Utilities; travel -> 6207 Travel; business meals -> 6208 Business Meals; "
+            "software/fees -> 6209 Software & Merchant Fees; trade materials -> 5020 Materials and Supplies - COGS.\n"
+        )
+    if canon == "schedule-e-rental":
+        return (
+            "- Match rental property vendors strictly using the Schedule E allowed enum codes below: "
+            "tenant ads -> 6050 Advertising; property travel -> 6060 Auto and Travel; "
+            "cleaning/yard/maintenance -> 6070 Cleaning and Maintenance; leasing commissions -> 6080 Commissions; "
+            "landlord insurance -> 6090 Insurance; legal/CPA -> 6100 Legal and Professional; "
+            "property manager -> 6110 Management Fees; mortgage interest -> 6120 Mortgage Interest; "
+            "repairs -> 6140 Repairs; supplies -> 6150 Supplies; property taxes -> 6160 Property Taxes; "
+            "utilities -> 6170 Utilities; HOA dues -> 6191 HOA / Condo Dues; software/fees -> 6192 Software & Bank Fees.\n"
+        )
+    return (
+        "- Match trade vendors carefully to the client's industry: commercial property rent -> 6202 Office & Property Rent; "
+        "employee payroll -> 6260 Wages; vehicle/diesel/truck service -> 6090 Car & Truck; "
+        "tool/equipment repair -> 6210 Repairs & Maintenance; testing/subcontractor services -> 6110 Contract Labor or 6210 Repairs; "
+        "trade materials/propane/consumables -> 5020 COGS Materials, 6220 Supplies, or 6250 Utilities; "
+        "municipal permits/licenses -> 6230 Taxes & Licenses; ads/listings -> 6080 Advertising.\n"
+    )
+
+
 def build_classification_prompts(
     *,
     payee_label: str,
@@ -225,6 +269,7 @@ def build_classification_prompts(
     approved_examples: Sequence[Dict[str, Any]] = (),
     industry: str = "",
     client_name: str = "",
+    template: str = "schedule-c-cash",
 ) -> Tuple[str, str, List[str]]:
     """
     Build concise (<1.8K token) stateless system and user prompts for a single payee group.
@@ -242,8 +287,8 @@ def build_classification_prompts(
         "- OWNER_DRAW: personal/commingled spending unrelated to business operations — including supermarkets/groceries (e.g., Whole Foods, Trader Joe's, Safeway), personal streaming/entertainment (Netflix, Spotify, Hulu), personal clothing, or owner cash draws/contributions.\n"
         "- TRANSFER: internal bank transfer or credit-card autopay/payment.\n"
         "- UNSURE: genuinely ambiguous or mixed-use payee with insufficient context.\n"
-        "- Match trade vendors carefully to the client's industry: commercial property rent -> 6202 Office & Property Rent; employee payroll -> 6260 Wages; vehicle/diesel/truck service -> 6090 Car & Truck; tool/equipment repair -> 6210 Repairs & Maintenance; testing/subcontractor services -> 6110 Contract Labor or 6210 Repairs; trade materials/propane/consumables -> 5020 COGS Materials, 6220 Supplies, or 6250 Utilities; municipal permits/licenses -> 6230 Taxes & Licenses; ads/listings -> 6080 Advertising.\n"
-        "Return STRICT JSON ONLY with keys \"reason\" first and \"choice\" second:\n"
+        + _template_trade_guidance(template)
+        + "Return STRICT JSON ONLY with keys \"reason\" first and \"choice\" second:\n"
         "{\"reason\": \"<concise 1-sentence reason <= 120 chars>\", \"choice\": \"<CODE> - <NAME>\"}"
     )
 
@@ -705,6 +750,7 @@ def classify_payee_group(
     approved_examples: Sequence[Dict[str, Any]] = (),
     industry: str = "",
     client_name: str = "",
+    template: str = "schedule-c-cash",
     allow_private_lan: bool = False,
     timeout_s: float = 45.0,
 ) -> Dict[str, Any]:
@@ -722,6 +768,7 @@ def classify_payee_group(
         approved_examples=approved_examples,
         industry=industry,
         client_name=client_name,
+        template=template,
     )
     input_hash = compute_input_hash(
         model=model,
@@ -748,11 +795,14 @@ def classify_payee_group(
     lp_conf = extract_logprob_confidence(resp1, choice1)
     if lp_conf is not None:
         latency_ms = max(0, int((time.monotonic() - t0) * 1000))
+        # Normalize UNSURE abstentions out of high-confidence bands (consistent with Path B)
+        eff_conf = TWO_PASS_DISAGREE_CONFIDENCE if choice1 == "UNSURE" else lp_conf
+        cal_method = "logprob_unsure" if choice1 == "UNSURE" else "logprob_margin"
         return {
             "choice": choice1,
             "reason": reason1,
-            "confidence": lp_conf,
-            "calibration_method": "logprob_margin",
+            "confidence": eff_conf,
+            "calibration_method": cal_method,
             "input_hash": input_hash,
             "latency_ms": latency_ms,
             "passes": 1,
@@ -769,6 +819,7 @@ def classify_payee_group(
         approved_examples=approved_examples,
         industry=industry,
         client_name=client_name,
+        template=template,
     )
     rev_schema_values = _format_labeled_enum(reversed_items)
     resp2 = _post_chat_completion(
@@ -817,10 +868,11 @@ def _map_choice_to_account_code(
     choice: str,
     signed_cents: int,
     valid_account_codes: set[str],
+    template: str = "schedule-c-cash",
 ) -> Optional[str]:
     """
     Map classifier enum choice to a GL account_code for a specific bank_txn row:
-      - OWNER_DRAW -> 3200 (outflows < 0) / 3100 (inflows > 0)
+      - OWNER_DRAW -> 3200 (outflows < 0) / 3300 (inflows > 0 on s-corp-1120s) or 3100 (other templates)
       - TRANSFER -> 1099
       - UNSURE -> None
       - Direct valid account_code -> account_code
@@ -828,7 +880,9 @@ def _map_choice_to_account_code(
     if choice == "UNSURE":
         return None
     if choice == "OWNER_DRAW":
-        target = "3100" if signed_cents > 0 else "3200"
+        canon = canonical_template_name(template)
+        inflow_code = "3300" if canon == "s-corp-1120s" else "3100"
+        target = inflow_code if signed_cents > 0 else "3200"
         return target if target in valid_account_codes else None
     if choice == "TRANSFER":
         return "1099" if "1099" in valid_account_codes else None
@@ -839,14 +893,19 @@ def _map_choice_to_account_code(
 
 def _load_workspace_classifier_context(
     con: sqlite3.Connection,
-) -> Tuple[str, str, List[Tuple[str, str]], set[str], List[Dict[str, Any]]]:
-    """Load display_name, industry, enum_items, all account codes, and up to 8 approved examples."""
+) -> Tuple[str, str, str, List[Tuple[str, str]], set[str], List[Dict[str, Any]]]:
+    """Load display_name, industry, template, enum_items, all account codes, and up to 8 approved examples."""
     meta = {
         r["key"]: r["value"]
         for r in con.execute("SELECT key, value FROM ext_meta").fetchall()
     }
     client_name = meta.get("display_name", "")
     industry = meta.get("industry", "")
+    raw_template = meta.get("template", "")
+    if not raw_template:
+        lm_row = con.execute("SELECT value FROM ledger_meta WHERE key = 'template'").fetchone()
+        raw_template = str(lm_row["value"]) if (lm_row and lm_row["value"]) else "schedule-c-cash"
+    template = canonical_template_name(raw_template)
 
     all_accounts = con.execute(
         "SELECT code, name, acct_type FROM accounts ORDER BY code ASC"
@@ -891,7 +950,7 @@ def _load_workspace_classifier_context(
         if len(approved_examples) >= MAX_APPROVED_EXAMPLES:
             break
 
-    return client_name, industry, enum_items, all_codes, approved_examples
+    return client_name, industry, template, enum_items, all_codes, approved_examples
 
 
 DEFAULT_LOCAL_LLM_BASE_URL = "http://127.0.0.1:11434/v1"
@@ -1001,7 +1060,7 @@ def classify_uncovered_payees(
             _safe_rollback(con, in_tx)
             raise
 
-        client_name, industry, enum_items, all_codes, approved_examples = _load_workspace_classifier_context(con)
+        client_name, industry, template, enum_items, all_codes, approved_examples = _load_workspace_classifier_context(con)
 
         uncovered_rows = con.execute(
             """
@@ -1047,6 +1106,7 @@ def classify_uncovered_payees(
                 approved_examples=approved_examples,
                 industry=industry,
                 client_name=client_name,
+                template=template,
             )
             input_hash = compute_input_hash(
                 model=model_clean,
@@ -1095,6 +1155,7 @@ def classify_uncovered_payees(
                     approved_examples=approved_examples,
                     industry=industry,
                     client_name=client_name,
+                    template=template,
                     allow_private_lan=allow_private_lan,
                     timeout_s=timeout_s,
                 )
@@ -1166,7 +1227,7 @@ def classify_uncovered_payees(
                         continue
 
                     target_code = _map_choice_to_account_code(
-                        choice, int(r["signed_cents"]), all_codes
+                        choice, int(r["signed_cents"]), all_codes, template=template
                     )
                     group_target_codes.append(target_code)
 
@@ -1288,10 +1349,13 @@ def calibration_report(
     buckets: Dict[str, Dict[str, Any]] = {
         b: {
             "total": 0,
+            "committed": 0,
             "accepted": 0,
             "overridden": 0,
             "abstained": 0,
             "accuracy": None,
+            "selective_accuracy": None,
+            "abstention_rate": None,
             "sufficient_sample": False,
         }
         for b in bucket_names
@@ -1304,10 +1368,15 @@ def calibration_report(
                 "slug": slug,
                 "min_decisions": min_decisions,
                 "total_decisions": 0,
+                "committed": 0,
                 "accepted": 0,
                 "overridden": 0,
                 "abstained": 0,
                 "overall_accuracy": None,
+                "selective_accuracy": None,
+                "abstention_rate": None,
+                "wrong_but_confident_count": 0,
+                "high_conf_override_rate": None,
                 "sufficient_sample": False,
                 "buckets": buckets,
             }
@@ -1333,6 +1402,7 @@ def calibration_report(
         ).fetchall()
 
         total_decisions = 0
+        total_committed = 0
         total_accepted = 0
         total_overridden = 0
         total_abstained = 0
@@ -1354,7 +1424,8 @@ def calibration_report(
 
             suggested_code = after.get("target_account_code")
             final_code = r["final_account_code"]
-            bname = _confidence_bucket(conf)
+            # Normalize UNSURE abstentions (suggested_code is None) out of high-confidence buckets
+            bname = "<0.5" if suggested_code is None else _confidence_bucket(conf)
             b = buckets[bname]
 
             total_decisions += 1
@@ -1363,17 +1434,24 @@ def calibration_report(
             if suggested_code is None:
                 total_abstained += 1
                 b["abstained"] += 1
-            elif final_code is not None and str(suggested_code) == str(final_code):
-                total_accepted += 1
-                b["accepted"] += 1
             else:
-                total_overridden += 1
-                b["overridden"] += 1
+                total_committed += 1
+                b["committed"] += 1
+                if final_code is not None and str(suggested_code) == str(final_code):
+                    total_accepted += 1
+                    b["accepted"] += 1
+                else:
+                    total_overridden += 1
+                    b["overridden"] += 1
 
         for b in buckets.values():
-            b["sufficient_sample"] = b["total"] >= min_decisions
-            if b["sufficient_sample"] and b["total"] > 0:
-                b["accuracy"] = round(b["accepted"] / b["total"], 4)
+            b["sufficient_sample"] = b["committed"] >= min_decisions
+            if b["total"] > 0:
+                b["abstention_rate"] = round(b["abstained"] / b["total"], 4)
+            if b["sufficient_sample"] and b["committed"] > 0:
+                sel_acc = round(b["accepted"] / b["committed"], 4)
+                b["accuracy"] = sel_acc
+                b["selective_accuracy"] = sel_acc
 
         overall_sufficient = total_decisions >= min_decisions
         overall_accuracy = (
@@ -1381,15 +1459,37 @@ def calibration_report(
             if (overall_sufficient and total_decisions > 0)
             else None
         )
+        selective_accuracy = (
+            round(total_accepted / total_committed, 4)
+            if (total_committed >= min_decisions and total_committed > 0)
+            else None
+        )
+        abstention_rate = (
+            round(total_abstained / total_decisions, 4)
+            if total_decisions > 0
+            else None
+        )
+        hc_bucket = buckets[">=0.75"]
+        wrong_but_confident_count = hc_bucket["overridden"]
+        high_conf_override_rate = (
+            round(hc_bucket["overridden"] / hc_bucket["committed"], 4)
+            if (hc_bucket["committed"] >= min_decisions and hc_bucket["committed"] > 0)
+            else None
+        )
 
         return {
             "slug": slug,
             "min_decisions": min_decisions,
             "total_decisions": total_decisions,
+            "committed": total_committed,
             "accepted": total_accepted,
             "overridden": total_overridden,
             "abstained": total_abstained,
             "overall_accuracy": overall_accuracy,
+            "selective_accuracy": selective_accuracy,
+            "abstention_rate": abstention_rate,
+            "wrong_but_confident_count": wrong_but_confident_count,
+            "high_conf_override_rate": high_conf_override_rate,
             "sufficient_sample": overall_sufficient,
             "buckets": buckets,
         }

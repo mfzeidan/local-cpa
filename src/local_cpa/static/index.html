@@ -25,10 +25,167 @@
     <span class="pill pill-ok">100% Local · IRC § 7216 Safe</span>
     <span class="pill pill-neutral" id="pill-ai-status">Tier 0: Deterministic</span>
     <span class="pill pill-neutral" id="pill-chain-status">Firm View</span>
+    <button type="button" class="btn-view-toggle" id="btn-toggle-theme">Dark Mode</button>
+    <button type="button" class="btn-view-toggle" id="btn-toggle-view-mode">Classic View</button>
   </div>
 </header>
 
-<nav class="primary-nav" aria-label="Workbench Sections">
+<!-- AGENT-FIRST 2-PANE WORKSPACE (DEFAULT VIEW) -->
+<section id="agent-shell" class="agent-shell">
+  <div id="agent-empty-state" class="agent-empty">
+    <h1>Your Private Local CPA Workbench</h1>
+    <p>Drop in messy bank statements, answer plain-English review cards on the left, and watch your tax-ready financials update live on the right. Zero cloud disclosure.</p>
+    <div class="btn-row btn-row-center">
+      <button type="button" class="btn-pop" id="agent-btn-seed-demo" data-action="seed-demo">Load Sample Client (Apex Plumbing Demo)</button>
+      <button type="button" class="btn-pop-sec" id="agent-btn-new-client">+ New Client Workspace</button>
+    </div>
+  </div>
+
+  <div id="agent-active-body" class="hidden">
+    <div class="agent-progress" id="agent-progress-bar">
+      <div class="agent-step" id="ag-step-1">
+        <span class="agent-step-num">1</span>
+        <div class="grow">
+          <div class="agent-step-title">Statements</div>
+          <div class="agent-step-sub" id="ag-step-1-sub">Drop CSV or PDF</div>
+        </div>
+        <button type="button" class="btn-pop-sec" id="ag-btn-toggle-import">+ Import</button>
+      </div>
+      <div class="agent-step" id="ag-step-2">
+        <span class="agent-step-num">2</span>
+        <div>
+          <div class="agent-step-title">CPA Decisions</div>
+          <div class="agent-step-sub" id="ag-step-2-sub">0 items left</div>
+        </div>
+      </div>
+      <div class="agent-step" id="ag-step-3">
+        <span class="agent-step-num">3</span>
+        <div>
+          <div class="agent-step-title">Reconcile &amp; Lock</div>
+          <div class="agent-step-sub" id="ag-step-3-sub">0 unreconciled</div>
+        </div>
+      </div>
+      <div class="agent-step" id="ag-step-4">
+        <span class="agent-step-num">4</span>
+        <div class="grow">
+          <div class="agent-step-title">Year-End Binder</div>
+          <div class="agent-step-sub" id="ag-step-4-sub">Ready to export</div>
+        </div>
+        <button type="button" class="btn-pop-sec hidden" id="ag-btn-expand-reports">Show Reports</button>
+      </div>
+    </div>
+
+    <div class="agent-grid" id="agent-grid">
+      <!-- LEFT PANE: GUIDED CPA ASSISTANT FEED -->
+      <div class="agent-pane">
+        <div class="paper-card hidden" id="agent-import-card">
+          <div class="paper-card-head">
+            <h2>Import Bank or Card Statement</h2>
+            <div class="btn-row">
+              <span class="paper-pill ok" id="agent-tieout-pill">Exact $0.00 Tie-Out</span>
+              <button type="button" class="btn-pop-sec" id="ag-btn-close-import">Close</button>
+            </div>
+          </div>
+          <form id="agent-import-form" class="agent-import-grid">
+            <div class="span-2">
+              <label for="ag-bank-account">Account</label>
+              <select id="ag-bank-account" required></select>
+            </div>
+            <div>
+              <label for="ag-opening">Opening Balance ($)</label>
+              <input id="ag-opening" type="text" placeholder="104164.50" />
+            </div>
+            <div>
+              <label for="ag-closing">Closing Balance ($)</label>
+              <input id="ag-closing" type="text" placeholder="108459.00" />
+            </div>
+            <div class="span-2">
+              <div id="ag-dropzone" class="agent-dropzone" tabindex="0">
+                <input id="ag-file-input" type="file" accept=".csv,.pdf,text/csv,application/pdf" class="sr-only" />
+                <span id="ag-file-label">Click or drop a Chase, BofA, Amex, Wells Fargo CSV or PDF</span>
+              </div>
+            </div>
+            <div class="span-2 btn-row">
+              <button type="submit" class="btn-pop" id="ag-btn-import">Import &amp; Verify Tie-Out</button>
+            </div>
+          </form>
+          <div id="ag-import-result" class="mt-10 hidden"></div>
+        </div>
+
+        <div class="paper-card" id="agent-decisions-card">
+          <div class="paper-card-head">
+            <h2>Decisions Needing Your Call</h2>
+            <div class="btn-row">
+              <span class="paper-pill warn" id="ag-needs-pill">0 left</span>
+              <button type="button" class="btn-pop-sec" id="ag-btn-ai-classify">Suggest with Local AI</button>
+              <button type="button" class="btn-pop" id="ag-btn-post-ready">Post Ready (<span id="ag-ready-count">0</span>)</button>
+            </div>
+          </div>
+          <div id="ag-decision-banner" class="banner banner-ok hidden mb-10"></div>
+          <div id="ag-decision-list" class="decision-list"></div>
+        </div>
+
+        <div class="paper-card" id="agent-ask-card">
+          <div class="paper-card-head">
+            <h2>Ask Your Local Assistant</h2>
+            <span class="paper-pill ok">Read-Only · 127.0.0.1</span>
+          </div>
+          <form id="agent-ask-form" class="agent-ask-row">
+            <input id="ag-ask-input" type="text" placeholder="Ask about profit, 1099s, or flagged transactions..." />
+            <button type="submit" class="btn-pop" id="ag-ask-send">Ask</button>
+          </form>
+          <div class="agent-ask-chips">
+            <button type="button" class="btn-pop-sec ag-chip" data-q="What is our Schedule C net profit and largest expense categories?">Schedule C profit?</button>
+            <button type="button" class="btn-pop-sec ag-chip" data-q="Which vendors need a 1099-NEC or are missing a W-9?">Who needs a 1099?</button>
+            <button type="button" class="btn-pop-sec ag-chip" data-q="Summarize any flagged transactions or compliance items needing CPA review.">Any red flags?</button>
+          </div>
+          <div id="ag-ask-output" class="agent-ask-output hidden"></div>
+        </div>
+
+        <div class="paper-card" id="agent-binder-card">
+          <div class="paper-card-head">
+            <h2>Year-End Tax Binder (.zip)</h2>
+            <span class="paper-pill info" id="ag-w9-pill">W-9 Check</span>
+          </div>
+          <p class="hint mb-10">Exports Schedule C / 1120-S / 1065 Lead Sheet, P&amp;L, Balance Sheet, 1099-NEC Worksheet, and a SHA-256 verified manifest — ready to key into Drake, UltraTax, or Lacerte.</p>
+          <div class="btn-row">
+            <button type="button" class="btn-pop" id="ag-btn-build-packet">Build Year-End Binder (.zip)</button>
+            <button type="button" class="btn-pop-sec hidden" id="ag-btn-download-packet">Download .zip</button>
+          </div>
+          <div id="ag-packet-result" class="mt-10 hidden"></div>
+        </div>
+      </div>
+
+      <!-- RIGHT PANE: LIVE FINANCIAL & TAX REPORTS CANVAS -->
+      <div class="agent-pane" id="agent-right-pane">
+        <div class="paper-card" id="agent-reports-pane">
+          <div class="paper-card-head">
+            <h2 id="ag-report-heading">Live Financial &amp; Tax Reports</h2>
+            <div class="btn-row">
+              <select id="ag-report-year" aria-label="Report Tax Year">
+                <option value="2026">TY 2026</option>
+                <option value="2025">TY 2025</option>
+              </select>
+              <button type="button" class="btn-pop-sec" id="ag-btn-refresh-report">Refresh</button>
+              <button type="button" class="btn-pop-sec" id="ag-btn-collapse-reports">Hide</button>
+            </div>
+          </div>
+          <div class="report-tabs-bar" id="ag-report-tabs">
+            <button type="button" class="report-tab-btn active" data-ag-report="schedule-c">Tax Lead Sheet</button>
+            <button type="button" class="report-tab-btn" data-ag-report="pnl">Profit &amp; Loss</button>
+            <button type="button" class="report-tab-btn" data-ag-report="balance-sheet">Balance Sheet</button>
+            <button type="button" class="report-tab-btn" data-ag-report="cash-flow">Cash Flow</button>
+            <button type="button" class="report-tab-btn" data-ag-report="trial-balance">Trial Balance</button>
+            <button type="button" class="report-tab-btn" data-ag-report="1099">1099-NEC &amp; W-9s</button>
+          </div>
+          <div id="ag-report-canvas" class="agent-report-canvas"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<nav class="primary-nav hidden" id="classic-nav" aria-label="Workbench Sections">
   <button type="button" class="nav-btn active" data-tab="firm">1. Firm / Home</button>
   <button type="button" class="nav-btn" data-tab="review">2. Statements &amp; Review</button>
   <button type="button" class="nav-btn" data-tab="reconcile">3. Reconcile</button>
@@ -38,7 +195,7 @@
   <button type="button" class="nav-btn" data-tab="advanced">7. Institutional / Advanced</button>
 </nav>
 
-<main class="workbench">
+<main class="workbench hidden" id="classic-main">
   <div id="global-banner" class="banner hidden" role="status" aria-live="polite"></div>
   <div id="llm-onboarding-bar" class="onboarding-bar hidden" role="region" aria-label="Local AI Setup Helper">
     <div id="llm-onboarding-text"></div>

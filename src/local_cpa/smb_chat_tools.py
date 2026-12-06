@@ -30,6 +30,7 @@ from .reconcile import finalize_reconciliation, list_reconciliations
 from .reports import (
     balance_sheet,
     cash_flow_direct,
+    entity_lead_sheet,
     estimate_1040_es_safe_harbor,
     profit_and_loss,
     schedule_c_lead_sheet,
@@ -66,7 +67,7 @@ SMB_ASK_TOOLS: List[Dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "smb_schedule_c_lead_sheet",
-            "description": "Get Schedule C Part I/II/V lines, Line 31 net profit, M-1 book-to-tax bridge (50% meals IRC § 274(n)), and owner equity memo.",
+            "description": "Get the workspace's Tax-Line Lead Sheet (Schedule C, Form 1120-S, Form 1065, or Schedule E), net tax income, M-1 book-to-tax bridge (50% meals IRC § 274(n)), and equity memo.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -282,6 +283,129 @@ def _compact_schedule_c(raw: Dict[str, Any]) -> Dict[str, Any]:
             "owner_contributions": eq.get("owner_contributions_formatted"),
             "owner_draws": eq.get("owner_draws_formatted"),
             "owner_est_taxes_paid": eq.get("owner_est_taxes_paid_formatted"),
+            "note": eq.get("note"),
+        },
+    }
+
+
+def _compact_entity_lead_sheet(raw: Dict[str, Any]) -> Dict[str, Any]:
+    """Return a compact, exact-dollar summary for any entity lead sheet template."""
+    tpl = str(raw.get("template") or "schedule-c-cash").strip().lower()
+    if tpl in ("", "schedule-c-cash"):
+        return _compact_schedule_c(raw)
+
+    def _compact_lines(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        out = []
+        for ln in items:
+            if ln.get("book_cents", 0) == 0 and ln.get("tax_cents", 0) == 0:
+                continue
+            out.append(
+                {
+                    "line": ln.get("form_line"),
+                    "label": ln.get("label"),
+                    "book": ln.get("book_formatted"),
+                    "disallowed": ln.get("disallowed_formatted"),
+                    "tax": ln.get("tax_formatted"),
+                }
+            )
+        return out
+
+    bridge = raw.get("book_to_tax_bridge") or {}
+    compact_bridge = {
+        "book_net_income": bridge.get("book_net_income_formatted"),
+        "meals_50pct_disallowed": bridge.get("meals_50pct_disallowed_formatted"),
+        "nondeductible_penalties": bridge.get("nondeductible_penalties_formatted"),
+        "other_disallowed": bridge.get("other_disallowed_formatted"),
+        "total_addbacks": bridge.get("total_addbacks_formatted"),
+        "tax_net_income": raw.get("tax_net_income_formatted"),
+        "reconciles": bridge.get("reconciles"),
+        "authorities": bridge.get("authorities"),
+    }
+
+    if tpl == "s-corp-1120s":
+        eq = raw.get("shareholder_equity_memo") or {}
+        return {
+            "slug": raw.get("slug"),
+            "display_name": raw.get("display_name"),
+            "tax_year": raw.get("tax_year"),
+            "template": tpl,
+            "form": raw.get("form"),
+            "lines": _compact_lines(raw.get("lines") or []),
+            "line_1a_gross_receipts": raw.get("line_1a_gross_receipts_formatted"),
+            "line_2_cogs": raw.get("line_2_cogs_formatted"),
+            "line_6_total_income": raw.get("line_6_total_income_formatted"),
+            "line_7_officer_comp": raw.get("line_7_officer_comp_formatted"),
+            "line_20_total_deductions": raw.get("line_20_total_deductions_formatted"),
+            "line_21_ordinary_income": raw.get("line_21_ordinary_income_formatted"),
+            "line_21_ordinary_income_cents": raw.get("line_21_ordinary_income_cents"),
+            "book_to_tax_m1_bridge": compact_bridge,
+            "shareholder_equity_memo": {
+                "aaa_retained_earnings": eq.get("aaa_retained_earnings_formatted"),
+                "shareholder_distributions": eq.get("shareholder_distributions_formatted"),
+                "shareholder_contributions": eq.get("shareholder_contributions_formatted"),
+                "officer_compensation": eq.get("officer_compensation_formatted"),
+                "reasonable_compensation_review_flag": eq.get("reasonable_compensation_review_flag"),
+                "note": eq.get("note"),
+            },
+        }
+
+    if tpl == "partnership-1065":
+        eq = raw.get("partner_capital_memo") or {}
+        return {
+            "slug": raw.get("slug"),
+            "display_name": raw.get("display_name"),
+            "tax_year": raw.get("tax_year"),
+            "template": tpl,
+            "form": raw.get("form"),
+            "lines": _compact_lines(raw.get("lines") or []),
+            "line_1a_gross_receipts": raw.get("line_1a_gross_receipts_formatted"),
+            "line_2_cogs": raw.get("line_2_cogs_formatted"),
+            "line_8_total_income": raw.get("line_8_total_income_formatted"),
+            "line_10_guaranteed_payments": raw.get("line_10_guaranteed_payments_formatted"),
+            "line_21_total_deductions": raw.get("line_21_total_deductions_formatted"),
+            "line_22_ordinary_income": raw.get("line_22_ordinary_income_formatted"),
+            "line_22_ordinary_income_cents": raw.get("line_22_ordinary_income_cents"),
+            "book_to_tax_m1_bridge": compact_bridge,
+            "partner_capital_memo": {
+                "partner_contributions": eq.get("partner_contributions_formatted"),
+                "partner_distributions": eq.get("partner_distributions_formatted"),
+                "partner_tax_distributions": eq.get("partner_tax_distributions_formatted"),
+                "guaranteed_payments": eq.get("guaranteed_payments_formatted"),
+                "note": eq.get("note"),
+            },
+        }
+
+    # schedule-e-rental
+    eq = raw.get("owner_equity_memo") or {}
+    props = [
+        {
+            "fund_code": p.get("fund_code"),
+            "property_name": p.get("property_name"),
+            "rents_received": p.get("line_3_rents_received_formatted"),
+            "total_expenses": p.get("line_20_total_expenses_formatted"),
+            "net_rental_income": p.get("line_21_net_rental_income_formatted"),
+            "lines": _compact_lines(p.get("lines") or []),
+        }
+        for p in (raw.get("properties") or [])
+    ]
+    return {
+        "slug": raw.get("slug"),
+        "display_name": raw.get("display_name"),
+        "tax_year": raw.get("tax_year"),
+        "template": tpl,
+        "form": raw.get("form"),
+        "properties": props,
+        "line_3_rents_received": raw.get("line_3_rents_received_formatted"),
+        "line_4_royalties_received": raw.get("line_4_royalties_received_formatted"),
+        "total_income": raw.get("total_income_formatted"),
+        "line_18_depreciation": raw.get("line_18_depreciation_formatted"),
+        "line_20_total_expenses": raw.get("line_20_total_expenses_formatted"),
+        "line_21_net_rental_income": raw.get("line_21_net_rental_income_formatted"),
+        "line_21_net_rental_income_cents": raw.get("line_21_net_rental_income_cents"),
+        "book_to_tax_m1_bridge": compact_bridge,
+        "owner_equity_memo": {
+            "owner_contributions": eq.get("owner_contributions_formatted"),
+            "owner_draws": eq.get("owner_draws_formatted"),
             "note": eq.get("note"),
         },
     }
@@ -541,8 +665,8 @@ def dispatch_smb_ask_tool(
 
     if name == "smb_schedule_c_lead_sheet":
         ty = _coerce_tax_year(safe_args.get("tax_year"), default_year)
-        raw = schedule_c_lead_sheet(clean_slug, tax_year=ty, data_dir=data_dir)
-        return _compact_schedule_c(raw)
+        raw = entity_lead_sheet(clean_slug, tax_year=ty, data_dir=data_dir)
+        return _compact_entity_lead_sheet(raw)
 
     if name == "smb_profit_and_loss":
         sdate = str(safe_args.get("start_date") or f"{default_year}-01-01").strip()

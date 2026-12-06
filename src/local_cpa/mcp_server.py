@@ -530,18 +530,123 @@ def main(argv: Optional[List[str]] = None) -> None:
 
     parser = argparse.ArgumentParser(
         prog="local-cpa-mcp",
-        description="LocalCPA stdio JSON-RPC 2.0 MCP server (read-only ledger writes by default).",
+        description=(
+            "LocalCPA JSON-RPC 2.0 MCP server (stdio or Streamable HTTP; "
+            "read-only ledger writes by default, opt-in zero-screen SMB agent mode)."
+        ),
     )
     parser.add_argument(
         "--allow-direct-post",
         action="store_true",
         default=False,
-        help="Explicitly allow direct ledger write tools (ledger_init, ledger_post, ledger_reverse, etc.).",
+        help="Explicitly allow direct ledger write / finalization tools via MCP.",
+    )
+    parser.add_argument(
+        "--enable-smb",
+        action="store_true",
+        default=False,
+        help="Enable opt-in Zero-Screen SMB Agent tools alongside the 38 core tools (sets profile=full).",
+    )
+    parser.add_argument(
+        "--profile",
+        choices=["core", "smb-agent", "full"],
+        default=None,
+        help="MCP tool profile: 'core' (default 38 tools), 'smb-agent' (22 zero-screen SMB tools), or 'full' (all 60).",
+    )
+    parser.add_argument(
+        "--transport",
+        choices=["stdio", "http"],
+        default="stdio",
+        help="MCP transport: 'stdio' (default) or 'http' (Streamable HTTP on 127.0.0.1 for Grok Bot / remote-style clients).",
+    )
+    parser.add_argument("--host", default="127.0.0.1", help="Bind host for --transport http (default: 127.0.0.1).")
+    parser.add_argument("--port", type=int, default=8743, help="Bind port for --transport http (default: 8743).")
+    parser.add_argument(
+        "--allow-lan",
+        action="store_true",
+        default=False,
+        help="Allow binding --transport http to a non-loopback interface (requires --bearer-token or --generate-token).",
+    )
+    parser.add_argument(
+        "--bearer-token",
+        default=None,
+        help="Optional Bearer token required in Authorization header for --transport http (or set LOCAL_CPA_MCP_TOKEN).",
+    )
+    parser.add_argument(
+        "--generate-token",
+        action="store_true",
+        default=False,
+        help="Auto-generate a random 256-bit Bearer token for --transport http and print it to stderr.",
+    )
+    parser.add_argument(
+        "--inbox-dir",
+        type=Path,
+        default=None,
+        help="Optional confined local directory from which SMB agent tools may import CSV/JSON/receipt files by path.",
+    )
+    parser.add_argument(
+        "--data-dir",
+        type=Path,
+        default=None,
+        help="Override LOCAL_CPA_HOME directory for SMB workspaces.",
     )
     parsed = parser.parse_args(raw_argv)
 
-    env_val = os.environ.get("LOCAL_CPA_MCP_ALLOW_WRITES", "").strip().lower()
-    allow_writes = bool(parsed.allow_direct_post) or env_val in ("1", "true", "yes")
+    env_writes = os.environ.get("LOCAL_CPA_MCP_ALLOW_WRITES", "").strip().lower()
+    allow_writes = bool(parsed.allow_direct_post) or env_writes in ("1", "true", "yes")
+
+    env_smb = os.environ.get("LOCAL_CPA_MCP_ENABLE_SMB", "").strip().lower()
+    env_profile = os.environ.get("LOCAL_CPA_MCP_PROFILE", "").strip().lower()
+    if parsed.profile is not None:
+        profile = parsed.profile
+    elif parsed.enable_smb or env_smb in ("1", "true", "yes"):
+        profile = "full"
+    elif env_profile in ("core", "smb-agent", "full"):
+        profile = env_profile
+    else:
+        profile = "core"
+
+    if parsed.transport == "http":
+        import secrets
+        from .agent_mcp import serve_mcp_http
+
+        token = parsed.bearer_token or os.environ.get("LOCAL_CPA_MCP_TOKEN", "").strip() or None
+        if parsed.generate_token and not token:
+            token = secrets.token_urlsafe(32)
+            print(f"Generated LocalCPA MCP Bearer token: {token}", file=sys.stderr, flush=True)
+        print(
+            f"Grok CLI / Bot setup: grok mcp add --transport http local-cpa http://{parsed.host}:{parsed.port}/mcp",
+            file=sys.stderr,
+            flush=True,
+        )
+        serve_mcp_http(
+            host=parsed.host,
+            port=parsed.port,
+            profile=profile,
+            allow_ledger_writes=allow_writes,
+            allow_lan=bool(parsed.allow_lan),
+            bearer_token=token,
+            data_dir=parsed.data_dir,
+            inbox_dir=parsed.inbox_dir,
+        )
+        return
+
+    if profile == "core" and parsed.data_dir is None and parsed.inbox_dir is None:
+        for line in sys.stdin:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                req = json.loads(line)
+            except json.JSONDecodeError:
+                _send({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}})
+                continue
+            resp = handle_jsonrpc_message(req, allow_ledger_writes=allow_writes)
+            if resp is not None:
+                _send(resp)
+        return
+
+    from .agent_mcp import handle_agent_jsonrpc_message
 
     for line in sys.stdin:
         line = line.strip()
@@ -552,7 +657,13 @@ def main(argv: Optional[List[str]] = None) -> None:
         except json.JSONDecodeError:
             _send({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}})
             continue
-        resp = handle_jsonrpc_message(req, allow_ledger_writes=allow_writes)
+        resp = handle_agent_jsonrpc_message(
+            req,
+            profile=profile,
+            allow_ledger_writes=allow_writes,
+            data_dir=parsed.data_dir,
+            inbox_dir=parsed.inbox_dir,
+        )
         if resp is not None:
             _send(resp)
 
