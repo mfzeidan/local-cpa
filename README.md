@@ -22,7 +22,7 @@
 
 <br />
 
-[30-Second Quickstart](#30-second-quickstart) · [How It Works](#how-it-works-statements-in--signed-workpaper-binder-out) · [Benchmarks](#reproducible-local-benchmarks) · [Hardware Tiers](#3-tier-local-hardware-model-no-gpu-gatekeeping) · [38 Tools](#38-deterministic-tools) · [Privacy & IRC § 7216](#privacy--security-architecture)
+[30-Second Quickstart](#30-second-quickstart) · [How It Works](#how-it-works-statements-in--signed-workpaper-binder-out) · [Hardware Tiers](#3-tier-local-hardware-model-no-gpu-gatekeeping) · [Benchmarks](#reproducible-local-benchmarks) · [38 Tools](#38-deterministic-tools) · [Privacy & IRC § 7216](#privacy--security-architecture)
 
 </div>
 
@@ -49,7 +49,7 @@ local-cpa web
 
 Opens **`http://127.0.0.1:8742`** offline (strict CSP, zero external CDNs). Click **Load Sample Client (Apex Plumbing Demo)** on first launch to explore a full 12-month tied-out Schedule C client in 1 second.
 
-> **Optional extras:** `.venv/bin/pip install -e '.[pdf]'` adds MIT-licensed `pdfplumber` for digital bank-statement PDF parsing and IRS PDF ingestion. Zero-bloat macOS/Windows desktop packaging specs live in [`docs/release-packaging.md`](./docs/release-packaging.md).
+> **Optional extras:** `.venv/bin/pip install -e '.[pdf-intake]'` adds MIT-licensed `pdfplumber` for digital bank-statement PDF parsing (`local-cpa smb import-pdf`). `.venv/bin/pip install -e '.[pdf]'` adds `pymupdf` (AGPL-3.0) for local IRS/standards PDF ingestion (`local-cpa rag`). macOS/Windows desktop packaging specs live in [`docs/release-packaging.md`](./docs/release-packaging.md).
 
 ---
 
@@ -68,10 +68,22 @@ flowchart LR
 
 | Stage | What LocalCPA Automates |
 |---|---|
-| **1. Multi-Client Intake & Tie-Out** | Isolated per-client SQLite vaults (`~/.local-cpa/books/<slug>/books.sqlite`) + Firm Overview Dashboard. Auto-detects **Chase, BofA, Amex, Wells Fargo, Capital One, Citibank, Mercury/Relay, and Stripe/PayPal** CSVs, parses digital bank PDFs (with account last-4 & entity mismatch guardrails), extracts scanned receipts via local Ollama Vision OCR, and verifies `Opening + Σ = Closing` to the exact cent. |
-| **2. CPA Guardrails & Keyboard Review** | Payee-grouped review queue (`/` picker, `Enter` approve, `r` save client/firm rule, `d` owner draw, `x` transfer, `s` split/gross-up, `q` ask client). Built-in detectors for **Transfer/CC Pairing (`±4d`)**, **Commingled Personal Draws (`0%` tax impact)**, **1099-K Net Processor Gross-Up** (Stripe/Square/Shopify/Toast/PayPal), **`$2,500` De Minimis Capitalization**, and a **Split-Required Auto-Approve Blocklist** (payroll, loans, Amazon/Costco/Venmo/Zelle). |
-| **3. Zero-Plug Reconciliations & Controls** | Finalizes per-account reconciliations only when `variance == $0.00`, zero unposted rows remain, and `verify_chain()` passes. Enforces SQLite `hard_lock` period locks and optional **Preparer → Reviewer two-step sign-off**. |
-| **4. Tax-Mapped Workpapers & `.zip` Binder** | **Tax-Line Lead Sheets** (`Schedule C`, `1120-S`, `1065`, `Schedule E`) with M-1 Book-to-Tax Bridge (`50%` meals `IRC § 274(n)`, `0%` penalties `IRC § 162(f)`) and click-to-drill-down GL; **Book vs. Tax P&L**, **Virtual-Close Balance Sheet**, **Direct Cash Flow (ASC 230)**, **1099-NEC Prep & W-9 Chase List** (`$600` TY25 / `$2,000` TY26 OBBBA, excluding `1099-K` card rails), **1040-ES Safe-Harbor Planner**, and an immutable **Year-End `.zip` Packet** with SHA-256 `MANIFEST.json`. |
+| **1. Multi-Client Intake & Tie-Out** | Isolated per-client SQLite vaults (`~/.local-cpa/books/<slug>/books.sqlite`) + Firm Overview Dashboard. Auto-detects Top-8 bank/card CSVs (Chase, BofA, Amex, Wells Fargo, Capital One, Citi, Mercury/Relay, Stripe/PayPal), parses digital bank PDFs with account & entity mismatch checks, reads scanned receipts via local Ollama Vision OCR, and verifies `Opening + Σ = Closing` to the exact cent. |
+| **2. CPA Guardrails & Keyboard Review** | Payee-grouped review queue with single-keystroke triage (`Enter` approve, `r` save rule, `d` owner draw, `x` transfer, `s` split, `q` ask client). Built-in detectors catch transfer/card-payment pairs (`±4d`), commingled personal draws, `1099-K` net processor gross-ups, `$2,500` de minimis capitalization, and split-required payees (payroll, loans, Amazon/Costco/Venmo/Zelle) blocked from auto-approve. |
+| **3. Zero-Plug Reconciliations & Controls** | Finalizes per-account reconciliations only when `variance == $0.00`, zero unposted rows remain, and the SHA-256 ledger hash chain verifies cleanly. Supports immutable `hard_lock` period locks and optional Preparer → Reviewer two-step sign-off. |
+| **4. Tax-Mapped Workpapers & `.zip` Binder** | Generates drill-down Tax-Line Lead Sheets (`Schedule C`, `1120-S`, `1065`, `Schedule E`) with M-1 Book-to-Tax bridges (`50%` meals, `0%` penalties), Book vs. Tax P&L, Balance Sheet, Direct Cash Flow (ASC 230), `1099-NEC` prep & W-9 chase lists (`$600` TY25 / `$2,000` TY26 OBBBA, excluding card rails), `1040-ES` safe-harbor planning, and a SHA-256-manifested Year-End `.zip` packet. |
+
+---
+
+## 3-Tier Local Hardware Model (No GPU Gatekeeping)
+
+**Tier 0 needs zero LLM and zero GPU** — every tie-out, guardrail, Merchant Pack rule, reconciliation, and tax lead sheet runs deterministically in milliseconds on any office computer:
+
+| Tier | Hardware | What Runs | Speed *(1,200 txns / ~150 payees)* |
+|---|---|---|---|
+| **Tier 0: Deterministic** | Any 8 GB Windows/Mac office PC *(no LLM)* | Exact cent tie-outs, transfer pairing, guardrails, Open US Merchant Pack, firm/client rules, keyboard review, Lead Sheets, 1099-NEC & `.zip` packet | **Instant (`<1s`)** |
+| **Tier 1: Laptop Local AI** | Standard 16 GB laptop + Ollama (`Qwen3-4B` / `8B`) | Tier 0 + stateless loopback payee classifier (`thinking=off`, `temperature=0`, `llm_runs` cache; **never auto-posts**) | **~40s–2 min** |
+| **Tier 2: Office "CPA Box"** | 24–64 GB Mac Mini / Studio or GPU workstation | Tier 1 + `Qwen3-14B` / `Qwen3.6-35B` multi-turn read-only `Ask`, Vision receipt OCR & deep GAAP/GASB/Tax reasoning | **Seconds** |
 
 ---
 
@@ -89,8 +101,8 @@ Same 12-month checking + credit-card dataset (`Apex Plumbing & Drain LLC`) acros
 | **`qwen3.6:27b`** | Local 27B Dense (`127.0.0.1`) | `0/12` *(timeout)* | **`12/12` (`100.0%`)** · `653s` | — | [`json`](./benchmarks/results/smb_ab_qwen3.6_27b.json) |
 | **`gpt-oss:20b`** | Local 20B (`127.0.0.1`) | `0/12` (`0.0%`) · `388s` | **`11/12` (`91.7%`)** · `181s` | **`2.1×`** | [`json`](./benchmarks/results/smb_ab_gpt-oss_20b.json) |
 | **`qwen3:8b`** | Local 8B *(Laptop, `127.0.0.1`)* | `2/12` (`16.7%`) · `336s` | **`10/12` (`83.3%`)** · **`96s`** | **`3.5×`** | [`json`](./benchmarks/results/smb_ab_qwen3_8b.json) |
-| **Frontier Gemini 4 Neon** | Cloud Frontier *(Synthetic Ref.)*† | `5/12` (`41.7%`) | **`12/12` (`100.0%`)** | — | [`naked`](./benchmarks/results/smb_ab_neon_naked.json) · [`tools`](./benchmarks/results/smb_ab_neon_tools.json) |
-| **Frontier Flash** | Cloud Fast *(Synthetic Ref.)*† | `4/12` (`33.3%`) | **`12/12` (`100.0%`)** | — | [`naked`](./benchmarks/results/smb_ab_flash_naked.json) · [`tools`](./benchmarks/results/smb_ab_flash_tools.json) |
+| **Frontier Cloud (Flagship)** | Cloud Frontier *(Synthetic Ref.)*† | `5/12` (`41.7%`) | **`12/12` (`100.0%`)** | — | [`naked`](./benchmarks/results/smb_ab_neon_naked.json) · [`tools`](./benchmarks/results/smb_ab_neon_tools.json) |
+| **Frontier Cloud (Fast)** | Cloud Fast *(Synthetic Ref.)*† | `4/12` (`33.3%`) | **`12/12` (`100.0%`)** | — | [`naked`](./benchmarks/results/smb_ab_flash_naked.json) · [`tools`](./benchmarks/results/smb_ab_flash_tools.json) |
 
 <sub>†Cloud rows ran on synthetic demo data via read-only CLI tools for reference only; LocalCPA's built-in <code>Ask</code> loop enforces <code>127.0.0.1</code>-only connections.</sub>
 
@@ -136,25 +148,15 @@ Before building LocalCPA, we tested our own domain fine-tunes (`14B SFT + GRPO`)
 
 ---
 
-## 3-Tier Local Hardware Model (No GPU Gatekeeping)
-
-**Tier 0 needs zero LLM and zero GPU** — every tie-out, guardrail, Merchant Pack rule, reconciliation, and tax lead sheet runs deterministically in milliseconds:
-
-| Tier | Hardware | What Runs | Speed *(1,200 txns / ~150 payees)* |
-|---|---|---|---|
-| **Tier 0: Deterministic** | Any 8 GB Windows/Mac office PC *(no LLM)* | Exact cent tie-outs, transfer pairing, Guardrails, Open US Merchant Pack, firm/client rules, keyboard review, Lead Sheets, 1099-NEC & `.zip` packet | **Instant (`<1s`)** |
-| **Tier 1: Laptop Local AI** | Standard 16 GB laptop + Ollama (`Qwen3-4B` / `8B`) | Tier 0 + stateless loopback payee classifier (`thinking=off`, `temperature=0`, `llm_runs` cache; **never auto-posts**) | **~40s–2 min** |
-| **Tier 2: Office "CPA Box"** | 24–64 GB Mac Mini / Studio or GPU workstation | Tier 1 + `Qwen3-14B` / `Qwen3.6-35B` multi-turn read-only `Ask`, Vision receipt OCR & deep GAAP/GASB/Tax reasoning | **Seconds** |
-
----
-
 ## Three Ways to Run LocalCPA
 
 | Interface | Command | Best For |
 |---|---|---|
-| **1. Offline Browser Workbench** | `local-cpa web` | CPAs & staff — 7-tab offline UI on `http://127.0.0.1:8742` (Firm Dashboard, Statements & Review, Reconcile, Workpapers, 1099s & Tax Planner, Read-Only `Ask`, Institutional Calculators). |
-| **2. Scriptable CLI** | `local-cpa smb ...` / `local-cpa calc ...` | Batch catch-up automation, CI/audit scripts, GASB fund ledgers, and deterministic workpaper generation. |
-| **3. Hardened MCP Server** | `local-cpa setup --client omp` | Connecting local AI agents (`omp`, local OpenAI-compatible tools) to all 38 typed tools (direct ledger writes blocked by default unless `--allow-direct-post` is passed). |
+| **1. Offline Browser Workbench** | `local-cpa web` | CPAs & staff — 7-tab offline UI on `http://127.0.0.1:8742` for the full multi-client SMB write-up workflow, read-only `Ask` (7-tool `SMB_ASK_TOOLS`), and institutional calculators. |
+| **2. Scriptable CLI** | `local-cpa smb ...` / `local-cpa calc ...` | Batch SMB catch-up automation (`local-cpa smb`), GASB fund ledgers (`local-cpa ledger`), standards RAG (`local-cpa rag`), and CI/audit scripts. |
+| **3. Hardened MCP Server** | `local-cpa setup --client omp` | Connecting local AI agents (`omp`, local OpenAI-compatible clients) to the **38 deterministic GAAP, GASB, Single Audit, Tax, Ledger, RAG & Audit tools** (`local-cpa-mcp`; ledger writes blocked unless `--allow-direct-post` is passed). |
+
+> **Tool-surface note for agents:** Multi-client SMB write-up commands (`init-client`, `import-csv`/`import-pdf`, `review-queue`, `lead-sheet`, `1099-nec`, `packet`) run via the `local-cpa smb` CLI and `local-cpa web` (which also binds 7 read-only `SMB_ASK_TOOLS` server-side); `local-cpa-mcp` exposes the 38 standalone calculator, ledger, RAG, and audit tools listed below.
 
 <details>
 <summary><b>View CLI &amp; MCP Command Examples</b></summary>
@@ -265,7 +267,7 @@ local-cpa doctor
 - [x] **v0.4:** Optional MIT `pdfplumber` digital bank-statement PDF intake, receipt matching, Direct Cash Flow (ASC 230), and improved 1040 tool routing.
 - [x] **v0.5:** S-Corp (`1120-S`), Partnership (`1065`), and Rental (`Schedule E`) Lead Sheets, Preparer → Reviewer two-step sign-off, loopback Ollama Vision receipt OCR, PDF statement header guardrails, and PyInstaller macOS/Windows desktop packaging specs.
 
-Have a feature request, bank CSV/PDF format, or merchant pack addition? Open a **GitHub Issue or Discussion** (see [CONTRIBUTING.md](./CONTRIBUTING.md)) — run tests with `PYTHONPATH=src python3 -m unittest discover -s tests -v`.
+Have a feature request, bank CSV/PDF format, or merchant pack addition? Open a **GitHub Issue or Discussion** (see [CONTRIBUTING.md](./CONTRIBUTING.md) and [AGENTS.md](./AGENTS.md)) — run tests with `PYTHONPATH=src python3 -m unittest discover -s tests -v`.
 
 ---
 
