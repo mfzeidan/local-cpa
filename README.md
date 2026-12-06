@@ -14,27 +14,15 @@
 
 <br />
 
-<img src="./docs/assets/local-cpa-demo.gif" alt="LocalCPA v0.5 Demo — 100% Local CPA Write-Up Workbench" width="840" />
-
-<sub>Zero cloud egress · Exact integer-cent math · <code>12/12 (100%)</code> local benchmark</sub>
-
-<br />
-
-[30-Second Quickstart](#30-second-quickstart) · [72s Explainer Video](#72-second-explainer-video) · [Zero-Screen Agent Mode (Grok Bot / MCP)](#zero-screen-agent-mode-grok-bot-claude-code--mcp) · [How It Works](#how-it-works-statements-in--signed-workpaper-binder-out) · [Benchmarks](#reproducible-local-benchmarks) · [38 Tools](#38-deterministic-tools) · [Privacy & IRC § 7216](#privacy--security-architecture)
-
-</div>
-
----
-
-## 72-Second Explainer Video
-
-<div align="center">
-
 <a href="./docs/assets/local-cpa-vox-explainer.mp4">
   <img src="./docs/assets/vox-explainer-poster.png" alt="Watch the 72-second LocalCPA explainer video — IRC § 7216, Qwen4-35B-A3B benchmarks, and Zero-Screen Grok Bot MCP" width="840" />
 </a>
 
-<sub>▶ <a href="./docs/assets/local-cpa-vox-explainer.mp4"><b>Watch / Download 1080p Explainer Video (1:12 · with audio)</b></a> — covers IRC § 7216 cloud risk, the real <code>-$11,212</code> Balance Sheet hallucination, <code>Qwen4-35B-A3B</code> hitting <code>12/12</code> in <code>19.6s</code>, and Zero-Screen Grok Bot MCP mode.</sub>
+<sub>▶ <a href="./docs/assets/local-cpa-vox-explainer.mp4"><b>Watch 72-Second Explainer Video (1080p · with audio)</b></a> · Zero cloud egress · Exact integer-cent math · <code>12/12 (100%)</code> local Qwen4 benchmark</sub>
+
+<br />
+
+[30-Second Quickstart](#30-second-quickstart) · [Zero-Screen Agent Mode (Grok Bot / MCP)](#zero-screen-agent-mode-grok-bot-claude-code--mcp) · [How It Works](#how-it-works-statements-in--signed-workpaper-binder-out) · [Benchmarks](#reproducible-local-benchmarks) · [38 Tools](#38-deterministic-tools) · [Privacy & IRC § 7216](#privacy--security-architecture)
 
 </div>
 
@@ -82,6 +70,12 @@ Full setup, Bearer auth, stdio JSON config, and headless CLI reference live in [
 ## How It Works: Statements In → Signed Workpaper Binder Out
 
 Built for the real catch-up and monthly write-up loop — ready to key into Drake, Lacerte, ProConnect, UltraTax, or open tax-filing engines:
+
+<div align="center">
+  <img src="./docs/assets/local-cpa-demo.gif" alt="LocalCPA Live Browser Workbench Walkthrough — Bank Tie-Out, Guardrails, Schedule C & Year-End Binder" width="840" />
+  <br />
+  <sub>Live offline browser workbench on <code>http://127.0.0.1:8742</code> — Chase CSV `$0.00` tie-out, CPA guardrails, Schedule C + M-1 bridge, and year-end binder.</sub>
+</div>
 
 ```mermaid
 flowchart LR
