@@ -1,4 +1,4 @@
-"""Unified CLI (`local-cpa`) for LocalCPA: Small Business CPA write-up workbench, local browser UI, setup wizard, doctor, calculators, immutable ledger, Hybrid RAG, and MCP server."""
+"""Unified CLI (`localcpa`) for LocalCPA: Small Business CPA write-up workbench, local browser UI, setup wizard, doctor, calculators, immutable ledger, Hybrid RAG, and MCP server."""
 from __future__ import annotations
 
 import argparse
@@ -52,6 +52,7 @@ from .review import (
     exclude_duplicate,
     flag_ask_client,
     get_review_queue,
+    import_ask_client_answers,
     list_vendors,
     mark_owner_draw,
     mark_transfer,
@@ -71,14 +72,19 @@ from .smb_intake import import_bank_csv, import_bank_feed_json, list_import_batc
 from .tax_1099 import compute_1099_nec_worksheet, export_ask_client_sheet
 from .web import serve_web
 from .workspaces import (
+    _UNSET,
     add_bank_account,
+    add_est_tax_payment,
     create_workspace,
+    get_tax_profile,
     get_workspace,
     list_bank_accounts,
     list_workspace_accounts,
     list_workspaces,
     resolve_workspace_paths,
+    upsert_tax_profile,
 )
+from .xlsx_export import export_workpapers_xlsx
 
 
 def _parse_id_csv(raw: str) -> List[int]:
@@ -90,10 +96,10 @@ def _parse_id_csv(raw: str) -> List[int]:
 
 def main(argv: Optional[List[str]] = None) -> None:
     p = argparse.ArgumentParser(
-        prog="local-cpa",
+        prog="localcpa",
         description="LocalCPA: 100% local deterministic Small Business CPA write-up, US GAAP, GASB, Single Audit & Tax workbench.",
     )
-    p.add_argument("--version", action="version", version=f"local-cpa {__version__}")
+    p.add_argument("--version", action="version", version=f"localcpa {__version__}")
     sub = p.add_subparsers(dest="group", required=True)
 
     # --- web ---
@@ -111,8 +117,8 @@ def main(argv: Optional[List[str]] = None) -> None:
     sp_doc.add_argument("--no-probe", action="store_true", help="Skip localhost LLM port probing")
 
     # --- setup ---
-    sp_set = sub.add_parser("setup", help="Auto-configure an MCP client (Claude Desktop, Cursor, omp) with LocalCPA")
-    sp_set.add_argument("--client", required=True, choices=["claude", "cursor", "omp", "print"])
+    sp_set = sub.add_parser("setup", help="Auto-configure an MCP client (Claude, Cursor, Grok Bot/CLI, Codex, omp) with LocalCPA")
+    sp_set.add_argument("--client", required=True, choices=["claude", "cursor", "grok", "codex", "omp", "print"])
     sp_set.add_argument("--dry-run", action="store_true", help="Preview changes without writing config file")
     sp_set.add_argument(
         "--acknowledge-cloud-egress",
@@ -151,7 +157,12 @@ def main(argv: Optional[List[str]] = None) -> None:
     sp_mcp.add_argument("--port", type=int, default=8743, help="Bind port for --transport http (default: 8743)")
     sp_mcp.add_argument("--allow-lan", action="store_true", help="Allow non-loopback HTTP bind (requires Bearer token)")
     sp_mcp.add_argument("--bearer-token", default=None, help="Bearer token for --transport http")
-    sp_mcp.add_argument("--generate-token", action="store_true", help="Auto-generate a random Bearer token for --transport http")
+    sp_mcp.add_argument("--generate-token", action="store_true", help="Auto-generate a random Bearer token for --transport http (default)")
+    sp_mcp.add_argument(
+        "--allow-unauthenticated-loopback",
+        action="store_true",
+        help="Disable automatic Bearer token generation on 127.0.0.1 for --transport http",
+    )
     sp_mcp.add_argument("--inbox-dir", type=Path, default=None, help="Confined folder for SMB agent file-path imports")
     sp_mcp.add_argument("--data-dir", type=Path, default=None, help="Override LOCAL_CPA_HOME directory for SMB workspaces")
 
@@ -522,6 +533,34 @@ def main(argv: Optional[List[str]] = None) -> None:
     sp.add_argument("--reason", required=True)
     sp.add_argument("--actor", default="cpa")
 
+    sp = smb_sub.add_parser("import-client-answers", help="Import answered client Q&A CSV sheet (or '-' for stdin)")
+    sp.add_argument("--slug", required=True)
+    sp.add_argument("csv_file", help="Path to answered client CSV sheet (or '-' for stdin)")
+    sp.add_argument("--actor", default="cpa")
+
+    sp = smb_sub.add_parser("export-xlsx", help="Export live-formula multi-tab CPA Workpapers .xlsx workbook")
+    sp.add_argument("--slug", required=True)
+    sp.add_argument("--tax-year", type=int, default=2026)
+    sp.add_argument("--out", type=Path, default=None)
+
+    sp = smb_sub.add_parser("tax-profile", help="Inspect or update workspace Form 1040-ES / § 199A tax_profile")
+    sp.add_argument("--slug", required=True)
+    sp.add_argument("--tax-year", type=int, default=2026)
+    sp.add_argument("--status", default=None, choices=["single", "mfj", "mfs", "hoh"])
+    sp.add_argument("--prior-tax", default=None, help="Prior-year federal tax in dollars (e.g. 24000.00)")
+    sp.add_argument("--prior-agi", default=None, help="Prior-year AGI in dollars (e.g. 165000.00)")
+    sp.add_argument("--w2-wages", default=None, help="External/officer Form W-2 wages in dollars")
+    sp.add_argument("--is-sstb", default=None, choices=["true", "false", "unknown"], help="IRC § 199A SSTB status")
+
+    sp = smb_sub.add_parser("add-est-payment", help="Record a quarterly Form 1040-ES / state estimated tax payment")
+    sp.add_argument("--slug", required=True)
+    sp.add_argument("--tax-year", type=int, default=2026)
+    sp.add_argument("--quarter", type=int, required=True, choices=[1, 2, 3, 4])
+    sp.add_argument("--date", required=True, help="YYYY-MM-DD")
+    sp.add_argument("--amount", required=True, help="Payment amount in dollars (e.g. 5000.00)")
+    sp.add_argument("--jurisdiction", default="federal")
+    sp.add_argument("--ref", default="")
+
     # --- calc ---
     p_calc = sub.add_parser("calc", help="Run any deterministic Decimal calculator")
     calc_sub = p_calc.add_subparsers(dest="calc_cmd", required=True)
@@ -700,6 +739,8 @@ def main(argv: Optional[List[str]] = None) -> None:
             mcp_argv.extend(["--bearer-token", args.bearer_token])
         if args.generate_token:
             mcp_argv.append("--generate-token")
+        if args.allow_unauthenticated_loopback:
+            mcp_argv.append("--allow-unauthenticated-loopback")
         if args.inbox_dir is not None:
             mcp_argv.extend(["--inbox-dir", str(args.inbox_dir)])
         if args.data_dir is not None:
@@ -1119,6 +1160,57 @@ def main(argv: Optional[List[str]] = None) -> None:
                 model=args.model,
                 base_url=args.url,
                 window_days=args.window_days,
+                data_dir=ddir,
+            )
+        elif sc == "import-client-answers":
+            csv_txt = (
+                sys.stdin.read()
+                if args.csv_file == "-"
+                else Path(args.csv_file).expanduser().read_text(encoding="utf-8-sig")
+            )
+            res = import_ask_client_answers(
+                args.slug,
+                csv_text=csv_txt,
+                actor=args.actor,
+                data_dir=ddir,
+            )
+        elif sc == "export-xlsx":
+            res = export_workpapers_xlsx(
+                args.slug,
+                tax_year=args.tax_year,
+                output_path=args.out,
+                data_dir=ddir,
+            )
+        elif sc == "tax-profile":
+            has_upd = any(
+                v is not None
+                for v in (args.status, args.prior_tax, args.prior_agi, args.w2_wages, args.is_sstb)
+            )
+            if not has_upd:
+                res = get_tax_profile(args.slug, tax_year=args.tax_year, data_dir=ddir)
+            else:
+                sstb_val: Any = _UNSET
+                if args.is_sstb is not None:
+                    sstb_val = None if args.is_sstb == "unknown" else (args.is_sstb == "true")
+                res = upsert_tax_profile(
+                    args.slug,
+                    tax_year=args.tax_year,
+                    filing_status=args.status,
+                    prior_year_tax_cents=to_cents(args.prior_tax) if args.prior_tax is not None else None,
+                    prior_year_agi_cents=to_cents(args.prior_agi) if args.prior_agi is not None else None,
+                    w2_wages_cents=to_cents(args.w2_wages) if args.w2_wages is not None else None,
+                    is_sstb=sstb_val,
+                    data_dir=ddir,
+                )
+        elif sc == "add-est-payment":
+            res = add_est_tax_payment(
+                args.slug,
+                tax_year=args.tax_year,
+                quarter=args.quarter,
+                paid_date=args.date,
+                amount_cents=to_cents(args.amount),
+                jurisdiction=args.jurisdiction,
+                reference=args.ref,
                 data_dir=ddir,
             )
         else:

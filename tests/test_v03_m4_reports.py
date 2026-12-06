@@ -1185,6 +1185,7 @@ class TestYearEndCpaPacket(unittest.TestCase):
             "07_1099_NEC_WORKSHEET.csv",
             "08_OPEN_CLIENT_QUESTIONS.md",
             "09_LEDGER.beancount",
+            "10_WORKPAPERS.xlsx",
             "MANIFEST.json",
         ]
 

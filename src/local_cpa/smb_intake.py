@@ -458,23 +458,33 @@ _SCHED_C_TO_TEMPLATE_MAP: Dict[str, Dict[str, str]] = {
 
 
 def _translate_sched_c_code(code: Optional[str], template: str, valid_accounts: set[str]) -> Optional[str]:
-    """Translate a Schedule C guardrail/merchant-pack code to the workspace's entity template."""
+    """Translate a Schedule C guardrail/merchant-pack code to the workspace's canonical entity template."""
+    from .tax_tables import canonical_template_name
+
     if not code:
         return None
-    tmap = _SCHED_C_TO_TEMPLATE_MAP.get(template)
-    if tmap is None:
+    canon_tpl = canonical_template_name(template or "schedule-c-cash")
+    if canon_tpl == "schedule-c-cash":
         return code if code in valid_accounts else None
-    mapped = tmap.get(code)
-    return mapped if (mapped and mapped in valid_accounts) else None
+    tmap = _SCHED_C_TO_TEMPLATE_MAP.get(canon_tpl)
+    if tmap is not None:
+        mapped = tmap.get(code)
+        return mapped if (mapped and mapped in valid_accounts) else None
+    # Non-SMB templates (commercial, gasb-municipal): never map Schedule C 4010/6xxx onto governmental/GAAP accounts
+    if code == "1099" and "1099" in valid_accounts:
+        return "1099"
+    return None
 
 
 def _detect_workspace_template(con: sqlite3.Connection) -> str:
+    from .tax_tables import canonical_template_name
+
     row = con.execute("SELECT value FROM ext_meta WHERE key = 'template'").fetchone()
     if row and row[0]:
-        return str(row[0]).strip().lower()
+        return canonical_template_name(str(row[0]).strip())
     row2 = con.execute("SELECT value FROM ledger_meta WHERE key = 'template'").fetchone()
     if row2 and row2[0]:
-        return str(row2[0]).strip().lower()
+        return canonical_template_name(str(row2[0]).strip())
     return "schedule-c-cash"
 
 
@@ -673,16 +683,27 @@ def apply_waterfall_suggestions(
                     (matched_client_rule["id"],),
                 )
             else:
-                # Tier 2b: Firm Rules
+                # Tier 2b: Firm Rules (scoped by canonical entity template; Schedule C rules translate cleanly)
+                from .tax_tables import canonical_template_name as _canon_tpl
+
                 matched_firm_rule: Optional[Dict[str, Any]] = None
+                matched_firm_acct: Optional[str] = None
                 for frule in active_firm_rules:
-                    acct = str(frule.get("target_account_code") or "").strip()
-                    if acct in valid_accounts and _rule_matches(frule, norm_payee, raw_desc):
+                    raw_acct = str(frule.get("target_account_code") or "").strip()
+                    rule_tpl = _canon_tpl(str(frule.get("template") or "schedule-c-cash"))
+                    if rule_tpl == ws_template:
+                        eff_acct = raw_acct if raw_acct in valid_accounts else None
+                    elif rule_tpl == "schedule-c-cash":
+                        eff_acct = _translate_sched_c_code(raw_acct, ws_template, valid_accounts)
+                    else:
+                        eff_acct = None
+                    if eff_acct and _rule_matches(frule, norm_payee, raw_desc):
                         matched_firm_rule = frule
+                        matched_firm_acct = eff_acct
                         break
 
-                if matched_firm_rule is not None:
-                    target_acct = str(matched_firm_rule["target_account_code"]).strip()
+                if matched_firm_rule is not None and matched_firm_acct is not None:
+                    target_acct = matched_firm_acct
                     source = "firm_rule"
                     confidence = 1.0
                     counts["firm_rule"] += 1
@@ -1177,8 +1198,9 @@ def _ingest_parsed_statement_rows(
             dict(r)
             for r in fcon.execute(
                 """
-                SELECT id, pattern, match_type, target_account_code, vendor_name,
-                       auto_approve, priority, active, hit_count
+                SELECT id, pattern, match_type, target_account_code,
+                       COALESCE(template, 'schedule-c-cash') AS template,
+                       vendor_name, auto_approve, priority, active, hit_count
                 FROM firm_rules
                 WHERE active = 1
                 ORDER BY priority ASC, id ASC

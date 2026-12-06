@@ -14,9 +14,10 @@ from __future__ import annotations
 
 import csv
 import io
+import json
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Union
+from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
 from .ledger import _csv_safe_cell, from_cents
 from .primitives import fmt_money
@@ -208,7 +209,7 @@ def compute_1099_nec_worksheet(
                 SELECT el.entry_id, el.bank_txn_id, el.vendor_id, el.link_type,
                        bt.norm_payee, bt.raw_description, bt.bank_account_id,
                        ba.kind AS bank_kind, ba.account_code AS bank_account_code,
-                       tr.vendor_id AS review_vendor_id
+                       tr.vendor_id AS review_vendor_id, tr.splits_json
                 FROM entry_links el
                 LEFT JOIN bank_txns bt ON bt.id = el.bank_txn_id
                 LEFT JOIN bank_accounts ba ON ba.id = bt.bank_account_id
@@ -253,6 +254,11 @@ def compute_1099_nec_worksheet(
         norm_payee = ""
         raw_desc = ""
         linked_bank_kinds: Set[str] = set()
+        is_reclass_entry = any(str(lk.get("link_type") or "") == "reclass" for lk in elinks) or str(
+            e["reference"] or ""
+        ).startswith("RECLASS:")
+        is_split_entry = any(str(lk.get("link_type") or "") == "bank_split" for lk in elinks)
+        raw_splits_json = ""
 
         for lk in elinks:
             if vendor_id is None and lk["vendor_id"] is not None:
@@ -265,13 +271,110 @@ def compute_1099_nec_worksheet(
                 raw_desc = str(lk["raw_description"]).strip()
             if lk["bank_kind"]:
                 linked_bank_kinds.add(str(lk["bank_kind"]))
+            if not raw_splits_json and lk.get("splits_json"):
+                raw_splits_json = str(lk["splits_json"])
 
         if vendor_id is None and norm_payee:
             vendor_id = alias_to_vendor.get(norm_payee.upper())
 
+        # Determine payment rail once per entry: credit card / TPSO vs. reportable checking/savings/cash
+        card_credit_cents = 0
+        non_card_credit_cents = 0
+        if not is_reclass_entry:
+            for ln in jlines:
+                cc = int(ln["credit_cents"])
+                if cc <= 0:
+                    continue
+                acode = ln["account_code"]
+                if _is_credit_card_account(acode, bank_kind_by_code, account_meta):
+                    card_credit_cents += cc
+                else:
+                    non_card_credit_cents += cc
+
+        def _allocate_rail(exp_cents: int, target_vid: Optional[int]) -> Tuple[int, int]:
+            v_is_tpso = (
+                target_vid is not None
+                and target_vid in vendors_by_id
+                and str(vendors_by_id[target_vid]["tax_classification"]).lower() == "tpso_card"
+            )
+            if v_is_tpso:
+                return exp_cents, 0
+            if "credit_card" in linked_bank_kinds and not (linked_bank_kinds - {"credit_card"}):
+                return exp_cents, 0
+            if card_credit_cents > 0 and non_card_credit_cents == 0:
+                return exp_cents, 0
+            if card_credit_cents > 0 and non_card_credit_cents > 0:
+                sign = 1 if exp_cents >= 0 else -1
+                abs_exp = abs(exp_cents)
+                card_share = min(abs_exp, card_credit_cents)
+                return sign * card_share, sign * (abs_exp - card_share)
+            return 0, exp_cents
+
+        def _record_bucket(target_vid: Optional[int], exp_cents: int, accts: Set[str]) -> None:
+            if exp_cents == 0:
+                return
+            c_cents, r_cents = _allocate_rail(exp_cents, target_vid)
+            if target_vid is not None and target_vid in vendors_by_id:
+                agg = vendor_aggs.setdefault(
+                    target_vid,
+                    {
+                        "reportable_rail_cents": 0,
+                        "excluded_card_or_tpso_cents": 0,
+                        "entry_ids": set(),
+                        "accounts": set(),
+                    },
+                )
+                agg["reportable_rail_cents"] += r_cents
+                agg["excluded_card_or_tpso_cents"] += c_cents
+                agg["entry_ids"].add(eid)
+                agg["accounts"].update(accts)
+            else:
+                payee_label = norm_payee or raw_desc or str(e["description"]).strip() or f"Entry #{eid}"
+                payee_key = payee_label.upper()
+                uagg = unmapped_aggs.setdefault(
+                    payee_key,
+                    {
+                        "payee": payee_label,
+                        "reportable_rail_cents": 0,
+                        "excluded_card_or_tpso_cents": 0,
+                        "entry_ids": set(),
+                        "accounts": set(),
+                    },
+                )
+                uagg["reportable_rail_cents"] += r_cents
+                uagg["excluded_card_or_tpso_cents"] += c_cents
+                uagg["entry_ids"].add(eid)
+                uagg["accounts"].update(accts)
+
+        # Multi-line split entries with structured `splits_json`: attribute each split line to its own vendor/account
+        if is_split_entry and raw_splits_json and raw_splits_json != "[]":
+            try:
+                parsed_splits = json.loads(raw_splits_json)
+            except (json.JSONDecodeError, TypeError, ValueError):
+                parsed_splits = None
+            if isinstance(parsed_splits, list) and parsed_splits:
+                any_line_vendor = any(sp.get("vendor_id") is not None for sp in parsed_splits if isinstance(sp, dict))
+                for sp in parsed_splits:
+                    if not isinstance(sp, dict):
+                        continue
+                    sp_acct = str(sp.get("account_code") or "")
+                    ameta = account_meta.get(sp_acct)
+                    if not ameta or ameta["acct_type"] not in _EXPENSE_TYPES:
+                        continue
+                    sp_vid = int(sp["vendor_id"]) if sp.get("vendor_id") is not None else (None if any_line_vendor else vendor_id)
+                    is_tracked = sp_acct in track_1099_accounts
+                    if not is_tracked and sp_vid is None:
+                        continue
+                    # In splits_json, signed_cents < 0 is a bank outflow (positive expense debit)
+                    sp_exp_cents = -int(sp.get("signed_cents") or 0)
+                    if sp_exp_cents != 0:
+                        _record_bucket(sp_vid, sp_exp_cents, {sp_acct})
+                continue
+
         # Select qualifying expense lines:
-        #   - Any expense line hitting a `track_1099 = 1` account, OR
-        #   - Any expense line when the entry is explicitly linked to a vendor
+        #   - On reclass entries (`DR to_acct / CR from_acct`), ONLY `track_1099 = 1` lines qualify
+        #     so reclassing between tracked (6110) and untracked (6220) accounts never cancels to $0!
+        #   - On normal payment entries, any `track_1099 = 1` line OR any expense line explicitly linked to a vendor.
         qualifying_expense_cents = 0
         qualifying_accounts: Set[str] = set()
         for ln in jlines:
@@ -280,7 +383,10 @@ def compute_1099_nec_worksheet(
             if not ameta or ameta["acct_type"] not in _EXPENSE_TYPES:
                 continue
             is_tracked = acode in track_1099_accounts
-            if not is_tracked and vendor_id is None:
+            if is_reclass_entry:
+                if not is_tracked:
+                    continue
+            elif not is_tracked and vendor_id is None:
                 continue
             net_exp = int(ln["debit_cents"]) - int(ln["credit_cents"])
             if net_exp != 0:
@@ -290,77 +396,7 @@ def compute_1099_nec_worksheet(
         if qualifying_expense_cents == 0:
             continue
 
-        # Determine payment rail: credit card / TPSO vs. reportable checking/savings/cash
-        card_credit_cents = 0
-        non_card_credit_cents = 0
-        for ln in jlines:
-            cc = int(ln["credit_cents"])
-            if cc <= 0:
-                continue
-            acode = ln["account_code"]
-            if _is_credit_card_account(acode, bank_kind_by_code, account_meta):
-                card_credit_cents += cc
-            else:
-                non_card_credit_cents += cc
-
-        vendor_is_tpso = (
-            vendor_id is not None
-            and vendor_id in vendors_by_id
-            and str(vendors_by_id[vendor_id]["tax_classification"]).lower() == "tpso_card"
-        )
-
-        if vendor_is_tpso:
-            card_cents = qualifying_expense_cents
-            reportable_cents = 0
-        elif "credit_card" in linked_bank_kinds and not (linked_bank_kinds - {"credit_card"}):
-            card_cents = qualifying_expense_cents
-            reportable_cents = 0
-        elif card_credit_cents > 0 and non_card_credit_cents == 0:
-            card_cents = qualifying_expense_cents
-            reportable_cents = 0
-        elif card_credit_cents > 0 and non_card_credit_cents > 0:
-            # Split funding rail within the same entry (exact integer cents)
-            sign = 1 if qualifying_expense_cents >= 0 else -1
-            abs_exp = abs(qualifying_expense_cents)
-            card_share = min(abs_exp, card_credit_cents)
-            card_cents = sign * card_share
-            reportable_cents = sign * (abs_exp - card_share)
-        else:
-            card_cents = 0
-            reportable_cents = qualifying_expense_cents
-
-        if vendor_id is not None and vendor_id in vendors_by_id:
-            agg = vendor_aggs.setdefault(
-                vendor_id,
-                {
-                    "reportable_rail_cents": 0,
-                    "excluded_card_or_tpso_cents": 0,
-                    "entry_ids": set(),
-                    "accounts": set(),
-                },
-            )
-            agg["reportable_rail_cents"] += reportable_cents
-            agg["excluded_card_or_tpso_cents"] += card_cents
-            agg["entry_ids"].add(eid)
-            agg["accounts"].update(qualifying_accounts)
-        else:
-            # Unmapped payee on track_1099=1 account
-            payee_label = norm_payee or raw_desc or str(e["description"]).strip() or f"Entry #{eid}"
-            payee_key = payee_label.upper()
-            uagg = unmapped_aggs.setdefault(
-                payee_key,
-                {
-                    "payee": payee_label,
-                    "reportable_rail_cents": 0,
-                    "excluded_card_or_tpso_cents": 0,
-                    "entry_ids": set(),
-                    "accounts": set(),
-                },
-            )
-            uagg["reportable_rail_cents"] += reportable_cents
-            uagg["excluded_card_or_tpso_cents"] += card_cents
-            uagg["entry_ids"].add(eid)
-            uagg["accounts"].update(qualifying_accounts)
+        _record_bucket(vendor_id, qualifying_expense_cents, qualifying_accounts)
 
     vendor_rows: List[Dict[str, Any]] = []
     w9_chase_list: List[Dict[str, Any]] = []

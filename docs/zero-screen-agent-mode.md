@@ -2,8 +2,8 @@
 
 LocalCPA ships with **two complementary interfaces** backed by the exact same deterministic double-entry SQLite ledger (`SCHEMA_VERSION = "2"`):
 
-1. **CPA Web Workbench (`local-cpa web`):** Browser UI on `http://127.0.0.1:8742` for CPA firms doing keyboard-driven review, multi-client firm oversight, and two-step sign-off.
-2. **Zero-Screen Agent Mode (`local-cpa mcp --profile smb-agent`):** Headless **MCP (stdio + Streamable HTTP)** and **JSON CLI** for AI-native founders and technical teams who don't want accounting screens — they want their agent (Grok Bot, Claude Code, Codex, OpenWorker, or a local Ollama agent) to pull bank/payment feeds, attach email receipts, resolve the handful of edge cases in chat, reconcile to `$0.00`, and hand a verifiable `.zip` binder to their CPA.
+1. **CPA Web Workbench (`localcpa web`):** Browser UI on `http://127.0.0.1:8742` for CPA firms doing keyboard-driven review, multi-client firm oversight, and two-step sign-off.
+2. **Zero-Screen Agent Mode (`localcpa mcp --profile smb-agent`):** Headless **MCP (stdio + Streamable HTTP)** and **JSON CLI** for AI-native founders and technical teams who don't want accounting screens — they want their agent (Grok Bot, Claude Code, Codex, OpenWorker, or a local Ollama agent) to pull bank/payment feeds, attach email receipts, resolve the handful of edge cases in chat, reconcile to `$0.00`, and hand a verifiable `.zip` binder to their CPA.
 
 ---
 
@@ -34,27 +34,28 @@ Grok Bot and Grok Build CLI connect natively to **Streamable HTTP MCP** servers 
 
 ### 1. Start LocalCPA Streamable HTTP MCP (strictly on `127.0.0.1`)
 ```bash
-# Safe Draft Mode (agent can ingest feeds, attach receipts, triage drafts, run reports & preview recon — CANNOT mutate GL):
-local-cpa mcp --transport http --port 8743 --profile smb-agent --generate-token
+# Safe Draft Mode (auto-generates a 256-bit Bearer token; agent can ingest feeds, attach receipts, triage drafts & preview recon — CANNOT post staged txns or finalize close):
+localcpa mcp --transport http --port 8743 --profile smb-agent
 
 # Full Close Mode (enables human-confirmed GL posting, final $0.00 recon, and period locks):
-local-cpa mcp --transport http --port 8743 --profile smb-agent --generate-token --allow-direct-post
+localcpa mcp --transport http --port 8743 --profile smb-agent --allow-direct-post
 ```
 
 > **Security defaults:**
-> - Refuses to bind to non-loopback addresses unless `--allow-lan` **and** a Bearer token (`--bearer-token` / `--generate-token` / `LOCAL_CPA_MCP_TOKEN`) are both provided.
-> - Rejects cross-site browser `Origin` headers (`403`).
-> - Confines file-path imports strictly to `--inbox-dir <path>` (or accepts direct JSON transaction arrays / CSV text / base64 receipts with zero host filesystem access).
+> - Auto-generates and requires an `Authorization: Bearer <token>` header by default even on `127.0.0.1` (override with `--bearer-token` / `LOCAL_CPA_MCP_TOKEN`).
+> - Refuses to bind to non-loopback addresses unless `--allow-lan` **and** a Bearer token are both provided.
+> - Validates `Host`, `Content-Type: application/json`, and `Content-Length`, and rejects cross-site or cross-port browser `Origin` headers (`403`).
+> - Confines file-path imports strictly to `--inbox-dir <path>` (CSV, JSON, and digital bank PDFs) or accepts direct JSON transaction arrays / CSV text / base64 receipts with zero host filesystem access.
 > - Serves the agent playbook directly as MCP Prompt `smb_zero_screen_close_prompt` and MCP Resource `localcpa://skills/zero-screen-close`.
 
 ### 2. Register with Grok Build CLI / Grok Bot
 ```bash
-grok mcp add --transport http local-cpa http://127.0.0.1:8743/mcp
-grok mcp list-tools local-cpa
+grok mcp add --transport http --header "Authorization: Bearer <token>" localcpa http://127.0.0.1:8743/mcp
+grok mcp list-tools localcpa
 ```
 Or in `~/.grok/config.toml`:
 ```toml
-[mcp_servers.local-cpa]
+[mcp_servers.localcpa]
 url = "http://127.0.0.1:8743/mcp"
 # Add Authorization: Bearer <token> header matching the startup token
 ```
@@ -69,15 +70,15 @@ url = "http://127.0.0.1:8743/mcp"
 ```json
 {
   "mcpServers": {
-    "local-cpa-agent": {
-      "command": "local-cpa",
+    "localcpa-agent": {
+      "command": "localcpa",
       "args": ["mcp", "--profile", "smb-agent"]
     }
   }
 }
 ```
 - Use `--enable-smb` instead of `--profile smb-agent` if you want **all 38 core GAAP/GASB/Tax/Ledger tools + the 22 SMB Agent tools** in a single server.
-- Default `local-cpa mcp` (with no flags) stays unchanged at the original **38 deterministic tools** for full backward compatibility.
+- Default `localcpa mcp` (with no flags) stays unchanged at the original **38 deterministic tools** for full backward compatibility.
 
 ---
 
@@ -87,21 +88,21 @@ Every step also works over pure JSON CLI with zero MCP setup:
 
 ```bash
 # 1. Seed sample client or create your own
-local-cpa smb seed-demo
-local-cpa smb status --slug apex-plumbing-demo
+localcpa smb seed-demo
+localcpa smb status --slug apex-plumbing-demo
 
 # 2. Import structured JSON feed (from Plaid/Mercury/Stripe script) or CSV
-local-cpa smb import-json --slug my-biz --account-id 1 feed.json --opening 25000.00 --closing 31420.50
+localcpa smb import-json --slug my-biz --account-id 1 feed.json --opening 25000.00 --closing 31420.50
 
 # 3. Attach & exact-cent match receipts
-local-cpa smb attach-receipt --slug my-biz receipt.pdf --amount 185.00 --date 2026-11-15 --vendor "Acme"
-local-cpa smb match-receipts --slug my-biz
+localcpa smb attach-receipt --slug my-biz receipt.pdf --amount 185.00 --date 2026-11-15 --vendor "Acme"
+localcpa smb match-receipts --slug my-biz
 
 # 4. Inspect exceptions, post after approval, reconcile & export CPA binder
-local-cpa smb review-queue --slug my-biz --status needs_review --compact
-local-cpa smb pnl --slug my-biz --start 2026-01-01 --end 2026-12-31
-local-cpa smb balance-sheet --slug my-biz --as-of 2026-12-31
-local-cpa smb packet --slug my-biz --tax-year 2026 --require-ready
+localcpa smb review-queue --slug my-biz --status needs_review --compact
+localcpa smb pnl --slug my-biz --start 2026-01-01 --end 2026-12-31
+localcpa smb balance-sheet --slug my-biz --as-of 2026-12-31
+localcpa smb packet --slug my-biz --tax-year 2026 --require-ready
 ```
 
 ---

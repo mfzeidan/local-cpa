@@ -44,7 +44,7 @@ class TestAgentOnboardingUXFixes(unittest.TestCase):
             check=False,
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn("local-cpa", proc.stdout.lower())
+        self.assertIn("localcpa", proc.stdout.lower())
 
     def test_normalize_payee_strips_reference_tokens_and_preserves_last4(self) -> None:
         self.assertEqual(

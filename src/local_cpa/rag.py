@@ -1,7 +1,7 @@
 """
 LocalCPA Local Hybrid Accounting Standards RAG Engine.
 - Pure Python stdlib (SQLite FTS5 + Sublinear Word(1,2)-gram TF-IDF + RRF)
-- Optional PDF extraction via PyMuPDF (`pip install local-cpa[pdf]`)
+- Optional PDF extraction via PyMuPDF (`pip install localcpa[pdf]`)
 - Preserves exact table line breaks and boosts authoritative citations (ASC, GASB, IRC, 2 CFR 200, AU-C, SAS, Pub.)
 - 100% local, zero cloud embeddings or API calls
 """
@@ -313,7 +313,7 @@ def read_file_pages(path: Path) -> List[Tuple[int, str]]:
             import pymupdf  # type: ignore
         except ImportError as exc:
             raise RuntimeError(
-                f"PDF ingestion requires PyMuPDF: pip install 'local-cpa[pdf]' (file: {path.name})"
+                f"PDF ingestion requires PyMuPDF: pip install 'localcpa[pdf]' (file: {path.name})"
             ) from exc
         doc = pymupdf.open(path)
         pages = []

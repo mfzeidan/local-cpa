@@ -2,7 +2,7 @@
 Optional Digital PDF Bank & Credit-Card Statement Intake for LocalCPA v0.4.0+.
 
 Zero third-party core dependencies: `pdfplumber` (MIT-licensed) is imported lazily
-only when digital PDF parsing is invoked (`pip install 'local-cpa[pdf-intake]'`).
+only when digital PDF parsing is invoked (`pip install 'localcpa[pdf-intake]'`).
 
 Extracts statement period, opening/closing balances, and transaction rows from
 digital text PDFs (Chase, Bank of America, American Express, Wells Fargo, and
@@ -57,7 +57,7 @@ def _require_pdfplumber() -> Any:
     except ImportError as exc:
         raise PdfIntakeDependencyError(
             "Digital PDF statement intake requires the optional MIT-licensed 'pdfplumber' extra. "
-            "Install it with: pip install 'local-cpa[pdf-intake]' (or pip install pdfplumber)."
+            "Install it with: pip install 'localcpa[pdf-intake]' (or pip install pdfplumber)."
         ) from exc
     return pdfplumber
 
@@ -579,6 +579,32 @@ def _extract_rows_from_table(
     if header_idx is None or col_date is None:
         return []
 
+    # Detect mixed unsigned-charge + explicit-negative-payment credit card PDF tables (e.g., Chase/Amex PDFs)
+    eff_sign_convention = sign_convention
+    if account_kind == "credit_card" and col_amt is not None and (col_inflow is None or col_outflow is None):
+        saw_unsigned_pos = False
+        saw_explicit_neg = False
+        saw_explicit_pos = False
+        for probe_row in table[header_idx + 1 :]:
+            if not probe_row or col_date >= len(probe_row) or col_amt >= len(probe_row):
+                continue
+            if _resolve_partial_date((probe_row[col_date] or "").strip(), period_start, period_end) is None:
+                continue
+            probe_txt = (probe_row[col_amt] or "").strip()
+            pval, pst = _parse_pdf_money(probe_txt)
+            if pval is None or pst != "ok" or _dec_to_cents(pval) == 0:
+                continue
+            is_neg = probe_txt.startswith("-") or probe_txt.endswith("-") or (probe_txt.startswith("(") and probe_txt.endswith(")"))
+            is_pos = probe_txt.startswith("+")
+            if is_neg:
+                saw_explicit_neg = True
+            elif is_pos:
+                saw_explicit_pos = True
+            else:
+                saw_unsigned_pos = True
+        if saw_unsigned_pos and saw_explicit_neg and not saw_explicit_pos:
+            eff_sign_convention = "positive_outflow"
+
     rows_out: List[Dict[str, Any]] = []
     for raw_row in table[header_idx + 1 :]:
         if not raw_row or col_date >= len(raw_row):
@@ -620,7 +646,7 @@ def _extract_rows_from_table(
                 amt_raw,
                 section_sign=None,
                 account_kind=account_kind,
-                sign_convention=sign_convention,
+                sign_convention=eff_sign_convention,
                 detected_bank=detected_bank,
             )
 

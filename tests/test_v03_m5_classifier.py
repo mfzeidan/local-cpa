@@ -760,7 +760,7 @@ class TestM5IRC7216AndMCPAndCorpusAndBench(unittest.TestCase):
 
         doc = run_doctor(probe_llms=False)
         tips_joined = "\n".join(doc["quick_tips"])
-        self.assertIn("local-cpa web", tips_joined)
+        self.assertIn("localcpa web", tips_joined)
         self.assertIn("omp", tips_joined)
         self.assertNotIn("--client claude", tips_joined)
 
@@ -770,7 +770,14 @@ class TestM5IRC7216AndMCPAndCorpusAndBench(unittest.TestCase):
         init_tool = next(t for t in MCP_TOOLS if t["name"] == "ledger_init")
         self.assertEqual(
             init_tool["inputSchema"]["properties"]["template"]["enum"],
-            ["gasb-municipal", "commercial", "schedule-c-cash"],
+            [
+                "gasb-municipal",
+                "commercial",
+                "schedule-c-cash",
+                "s-corp-1120s",
+                "partnership-1065",
+                "schedule-e-rental",
+            ],
         )
 
         # Direct Python calls keep default allow_ledger_writes=True

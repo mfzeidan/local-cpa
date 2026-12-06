@@ -25,18 +25,18 @@ Use this skill when a business owner or CPA wants a **zero-screen bookkeeping an
 ## Connecting to LocalCPA MCP (Zero-Screen Mode)
 
 ### Grok Bot / Grok Build CLI (Streamable HTTP on `127.0.0.1`)
-Start the local Streamable HTTP MCP server with a per-session Bearer token:
+Start the local Streamable HTTP MCP server (auto-generates a per-session 256-bit Bearer token by default):
 ```bash
-local-cpa mcp --transport http --port 8743 --profile smb-agent --generate-token
+localcpa mcp --transport http --port 8743 --profile smb-agent
 # Optional: add --allow-direct-post only when ready for human-confirmed GL posting/reconciliation
-# Optional: add --inbox-dir ~/AccountingInbox to allow importing local files from that confined folder
+# Optional: add --inbox-dir ~/AccountingInbox to allow importing local CSV/JSON/PDF/receipt files from that confined folder
 ```
-Register with Grok CLI (or add to `~/.grok/config.toml`):
+Register with Grok CLI using the printed Bearer token (or add to `~/.grok/config.toml`):
 ```bash
-grok mcp add --transport http local-cpa http://127.0.0.1:8743/mcp
+grok mcp add --transport http --header "Authorization: Bearer <token>" localcpa http://127.0.0.1:8743/mcp
 ```
 ```toml
-[mcp_servers.local-cpa]
+[mcp_servers.localcpa]
 url = "http://127.0.0.1:8743/mcp"
 # Pass the generated token in Authorization: Bearer <token>
 ```
@@ -45,8 +45,8 @@ url = "http://127.0.0.1:8743/mcp"
 ```json
 {
   "mcpServers": {
-    "local-cpa-agent": {
-      "command": "local-cpa",
+    "localcpa-agent": {
+      "command": "localcpa",
       "args": ["mcp", "--profile", "smb-agent"]
     }
   }

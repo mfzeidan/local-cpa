@@ -89,6 +89,8 @@ def _evaluate_packet_readiness(
         reasons.append(f"open_ask_client:{blockers['ask_client_count']}")
     if int(blockers.get("unreconciled_batches_count", 0)) > 0:
         reasons.append(f"unreconciled_batches:{blockers['unreconciled_batches_count']}")
+    if int(blockers.get("stale_reconciliations_count", 0)) > 0:
+        reasons.append(f"stale_reconciliations:{blockers['stale_reconciliations_count']}")
     if int(blockers.get("missing_w9_1099_count", 0)) > 0:
         reasons.append(f"missing_w9_1099:{blockers['missing_w9_1099_count']}")
     if int(blockers.get("unmapped_1099_action_count", 0)) > 0:
@@ -195,6 +197,7 @@ def _evaluate_workspace_close_readiness(
         ask_client_count = 0
         unreconciled_batches_count = 0
         reconciled_statements_count = 0
+        stale_reconciliations_count = 0
         transfers_clearing_balance_cents = int(
             con.execute(
                 """
@@ -283,6 +286,35 @@ def _evaluate_workspace_close_readiness(
                     (start_date, end_date),
                 ).fetchone()[0]
             )
+            recon_check_rows = con.execute(
+                """
+                SELECT rs.closing_cents, rs.period_end, ba.account_code, ba.kind
+                FROM recon_statements rs
+                JOIN bank_accounts ba ON ba.id = rs.bank_account_id
+                WHERE rs.status = 'reconciled'
+                  AND rs.period_end >= ?
+                  AND rs.period_start <= ?
+                """,
+                (start_date, end_date),
+            ).fetchall()
+            for rcr in recon_check_rows:
+                bal_row = con.execute(
+                    """
+                    SELECT COALESCE(SUM(jl.debit_cents), 0) AS dr,
+                           COALESCE(SUM(jl.credit_cents), 0) AS cr
+                    FROM journal_lines jl
+                    JOIN journal_entries je ON je.id = jl.entry_id
+                    WHERE jl.account_code = ? AND je.entry_date <= ?
+                    """,
+                    (rcr["account_code"], rcr["period_end"]),
+                ).fetchone()
+                live_gl = (
+                    int(bal_row["cr"]) - int(bal_row["dr"])
+                    if rcr["kind"] == "credit_card"
+                    else int(bal_row["dr"]) - int(bal_row["cr"])
+                )
+                if live_gl != int(rcr["closing_cents"]):
+                    stale_reconciliations_count += 1
     finally:
         con.close()
 
@@ -299,6 +331,7 @@ def _evaluate_workspace_close_readiness(
         "ask_client_count": ask_client_count,
         "unreconciled_batches_count": unreconciled_batches_count,
         "reconciled_statements_count": reconciled_statements_count,
+        "stale_reconciliations_count": stale_reconciliations_count,
         "missing_w9_1099_count": len(ws_1099["w9_chase_list"]),
         "unmapped_1099_payees_count": len(ws_1099["unmapped_payees"]),
         "unmapped_1099_action_count": unmapped_1099_action_count,
@@ -1226,6 +1259,21 @@ def build_year_end_packet(
         con.close()
 
     lead_md_name, lead_csv_name = _lead_sheet_filenames(ws_tpl)
+    from .xlsx_export import render_workpapers_xlsx_bytes
+
+    workpapers_xlsx = render_workpapers_xlsx_bytes(
+        ws=ws,
+        tax_year=yr,
+        chain=chain,
+        readiness_verdict=readiness_verdict,
+        readiness_reasons=readiness_reasons,
+        lead=lead,
+        pnl=pnl,
+        bs=bs,
+        cf=cf,
+        ws_1099=ws_1099,
+        reconciliations=recon_payload["reconciliations"],
+    )
     workpaper_files: List[Tuple[str, bytes]] = [
         (
             "00_COVER_AND_INTEGRITY.md",
@@ -1256,6 +1304,7 @@ def build_year_end_packet(
         ("07_1099_NEC_WORKSHEET.csv", _render_1099_csv(ws_1099).encode("utf-8")),
         ("08_OPEN_CLIENT_QUESTIONS.md", ask_client_md.encode("utf-8")),
         ("09_LEDGER.beancount", beancount_txt.encode("utf-8")),
+        ("10_WORKPAPERS.xlsx", workpapers_xlsx),
     ]
     if receipt_zip_entries:
         workpaper_files.append(

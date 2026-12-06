@@ -432,8 +432,16 @@ SMB_DDL_STATEMENTS: Tuple[str, ...] = (
     """
     CREATE TRIGGER IF NOT EXISTS enforce_hard_period_lock
     BEFORE INSERT ON journal_entries
-    WHEN (SELECT event_type FROM period_locks ORDER BY id DESC LIMIT 1) = 'hard_lock'
-      AND NEW.entry_date <= (SELECT lock_through_date FROM period_locks ORDER BY id DESC LIMIT 1)
+    WHEN (
+        SELECT event_type FROM period_locks
+        WHERE event_type IN ('hard_lock', 'reopen')
+        ORDER BY id DESC LIMIT 1
+    ) = 'hard_lock'
+      AND NEW.entry_date <= (
+        SELECT lock_through_date FROM period_locks
+        WHERE event_type IN ('hard_lock', 'reopen')
+        ORDER BY id DESC LIMIT 1
+      )
     BEGIN
         SELECT RAISE(ABORT, 'Period lock violation: cannot post journal entry on or before active hard_lock date.');
     END
@@ -461,7 +469,7 @@ SMB_DDL_STATEMENTS: Tuple[str, ...] = (
         prior_year_tax_cents INTEGER NOT NULL DEFAULT 0,
         prior_year_agi_cents INTEGER NOT NULL DEFAULT 0,
         w2_wages_cents INTEGER NOT NULL DEFAULT 0,
-        is_sstb INTEGER NOT NULL DEFAULT 0 CHECK (is_sstb IN (0, 1)),
+        is_sstb INTEGER DEFAULT 0 CHECK (is_sstb IS NULL OR is_sstb IN (0, 1)),
         updated_at TEXT NOT NULL
     )
     """,
@@ -545,6 +553,18 @@ SMB_DDL_STATEMENTS: Tuple[str, ...] = (
       )
     BEGIN
         SELECT RAISE(ABORT, 'NoCRUD violation: posted receipt_attachments cannot be deleted unless the linked journal entry has been reversed.');
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS prevent_posted_receipt_attachment_update
+    BEFORE UPDATE ON receipt_attachments
+    WHEN OLD.entry_id IS NOT NULL
+      AND NOT EXISTS (
+          SELECT 1 FROM journal_entries
+          WHERE reverses_entry_id = OLD.entry_id
+      )
+    BEGIN
+        SELECT RAISE(ABORT, 'NoCRUD violation: posted receipt_attachments cannot be modified unless the linked journal entry has been reversed.');
     END
     """,
 )
@@ -640,6 +660,32 @@ def ensure_smb_schema(
     """
     for stmt in SMB_DDL_STATEMENTS:
         con.execute(stmt)
+
+    # Upgrade legacy `enforce_hard_period_lock` trigger if it lacks `WHERE event_type IN ('hard_lock', 'reopen')`
+    trig_row = con.execute(
+        "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='enforce_hard_period_lock'"
+    ).fetchone()
+    if trig_row and trig_row[0] and "IN ('hard_lock', 'reopen')" not in str(trig_row[0]):
+        con.execute("DROP TRIGGER IF EXISTS enforce_hard_period_lock")
+        con.execute(
+            """
+            CREATE TRIGGER enforce_hard_period_lock
+            BEFORE INSERT ON journal_entries
+            WHEN (
+                SELECT event_type FROM period_locks
+                WHERE event_type IN ('hard_lock', 'reopen')
+                ORDER BY id DESC LIMIT 1
+            ) = 'hard_lock'
+              AND NEW.entry_date <= (
+                SELECT lock_through_date FROM period_locks
+                WHERE event_type IN ('hard_lock', 'reopen')
+                ORDER BY id DESC LIMIT 1
+              )
+            BEGIN
+                SELECT RAISE(ABORT, 'Period lock violation: cannot post journal entry on or before active hard_lock date.');
+            END
+            """
+        )
 
     # Additive v0.5.0 migration for existing v0.3/v0.4 workspaces (safe inside BEGIN IMMEDIATE)
     _ensure_column(con, "txn_review", "prepared_by", "TEXT NOT NULL DEFAULT ''")

@@ -88,6 +88,7 @@ FIRM_DDL_STATEMENTS = (
         match_type TEXT NOT NULL DEFAULT 'contains'
             CHECK (match_type IN ('exact', 'startswith', 'contains', 'regex')),
         target_account_code TEXT NOT NULL,
+        template TEXT NOT NULL DEFAULT 'schedule-c-cash',
         vendor_name TEXT NOT NULL DEFAULT '',
         auto_approve INTEGER NOT NULL DEFAULT 0 CHECK (auto_approve IN (0, 1)),
         priority INTEGER NOT NULL DEFAULT 100,
@@ -192,6 +193,11 @@ def open_firm_db(firm_db_path: Optional[Path] = None) -> sqlite3.Connection:
         in_tx = True
         for stmt in FIRM_DDL_STATEMENTS:
             con.execute(stmt)
+        fcols = {r[1] for r in con.execute("PRAGMA table_info(firm_rules)").fetchall()}
+        if "template" not in fcols:
+            con.execute(
+                "ALTER TABLE firm_rules ADD COLUMN template TEXT NOT NULL DEFAULT 'schedule-c-cash'"
+            )
         con.execute(
             "INSERT OR IGNORE INTO firm_meta(key, value) VALUES ('firm_schema_version', ?)",
             (FIRM_SCHEMA_VERSION,),
@@ -860,5 +866,214 @@ def list_workspace_accounts(
             }
             for r in rows
         ]
+    finally:
+        con.close()
+
+
+def get_tax_profile(
+    slug: str,
+    *,
+    tax_year: Optional[int] = None,
+    data_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Read `tax_profile` and federal `est_tax_payments` for a workspace (strictly read-only)."""
+    con = open_workspace_ledger_ro(slug, data_dir=data_dir)
+    try:
+        if not has_smb_schema(con):
+            return {"configured": False, "tax_profile": None, "est_tax_payments": []}
+        if tax_year is not None:
+            yr = int(tax_year)
+            prow = con.execute("SELECT * FROM tax_profile WHERE tax_year = ?", (yr,)).fetchone()
+        else:
+            prow = con.execute("SELECT * FROM tax_profile ORDER BY tax_year DESC LIMIT 1").fetchone()
+            yr = int(prow["tax_year"]) if prow is not None else 2026
+        payments = [
+            dict(r)
+            for r in con.execute(
+                """
+                SELECT id, tax_year, quarter, paid_date, amount_cents, jurisdiction, reference, created_at
+                FROM est_tax_payments
+                WHERE tax_year = ?
+                ORDER BY quarter ASC, paid_date ASC, id ASC
+                """,
+                (yr,),
+            ).fetchall()
+        ]
+        if prow is None:
+            return {"configured": False, "tax_year": yr, "tax_profile": None, "est_tax_payments": payments}
+        pdict = dict(prow)
+        pdict["is_sstb"] = None if pdict.get("is_sstb") is None else bool(pdict["is_sstb"])
+        return {"configured": True, "tax_year": yr, "tax_profile": pdict, "est_tax_payments": payments}
+    finally:
+        con.close()
+
+
+_UNSET = object()
+
+
+def upsert_tax_profile(
+    slug: str,
+    *,
+    tax_year: int = 2026,
+    filing_status: Optional[str] = None,
+    prior_year_tax_cents: Optional[int] = None,
+    prior_year_agi_cents: Optional[int] = None,
+    w2_wages_cents: Optional[int] = None,
+    is_sstb: Any = _UNSET,
+    data_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Create or update a client's `tax_profile` row (supports `is_sstb=None` for unknown SSTB)."""
+    if isinstance(tax_year, bool) or not isinstance(tax_year, int) or not (2000 <= tax_year <= 2100):
+        raise ValueError(f"Invalid tax_year: {tax_year!r}")
+
+    con = open_workspace_ledger(slug, data_dir=data_dir)
+    in_tx = False
+    try:
+        con.execute("BEGIN IMMEDIATE")
+        in_tx = True
+        ensure_smb_schema(con)
+        tpl_row = con.execute("SELECT value FROM ext_meta WHERE key = 'template'").fetchone()
+        canon_tpl = canonical_template_name(tpl_row[0] if tpl_row and tpl_row[0] else "schedule-c-cash")
+        default_entity = get_entity_type_for_template(canon_tpl)
+        existing = con.execute("SELECT * FROM tax_profile WHERE tax_year = ?", (tax_year,)).fetchone()
+        cur_dict = dict(existing) if existing is not None else {}
+
+        eff_status = (
+            str(filing_status).strip().lower()
+            if filing_status is not None
+            else str(cur_dict.get("filing_status") or "single").strip().lower()
+        )
+        if eff_status not in VALID_FILING_STATUSES:
+            raise ValueError(
+                f"Invalid filing_status {filing_status!r}. Choose from: {sorted(VALID_FILING_STATUSES)}"
+            )
+
+        def _chk_nonneg_int(val: Optional[int], default_val: int, fname: str) -> int:
+            if val is None:
+                return int(default_val)
+            if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+                raise ValueError(f"{fname} must be a non-negative integer (cents).")
+            return val
+
+        eff_py_tax = _chk_nonneg_int(
+            prior_year_tax_cents, int(cur_dict.get("prior_year_tax_cents") or 0), "prior_year_tax_cents"
+        )
+        eff_py_agi = _chk_nonneg_int(
+            prior_year_agi_cents, int(cur_dict.get("prior_year_agi_cents") or 0), "prior_year_agi_cents"
+        )
+        eff_w2 = _chk_nonneg_int(
+            w2_wages_cents, int(cur_dict.get("w2_wages_cents") or 0), "w2_wages_cents"
+        )
+
+        if is_sstb is _UNSET:
+            eff_sstb_db: Optional[int] = cur_dict.get("is_sstb", 0) if existing is not None else 0
+        elif is_sstb is None:
+            eff_sstb_db = None
+        elif isinstance(is_sstb, bool):
+            eff_sstb_db = 1 if is_sstb else 0
+        else:
+            raise ValueError("is_sstb must be True, False, or None.")
+
+        eff_entity = str(cur_dict.get("entity_type") or default_entity)
+        eff_basis = str(cur_dict.get("accounting_basis") or "cash")
+        now = _utc_now_iso()
+
+        con.execute(
+            """
+            INSERT OR REPLACE INTO tax_profile(
+                tax_year, entity_type, filing_status, accounting_basis,
+                prior_year_tax_cents, prior_year_agi_cents, w2_wages_cents,
+                is_sstb, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                tax_year,
+                eff_entity,
+                eff_status,
+                eff_basis,
+                eff_py_tax,
+                eff_py_agi,
+                eff_w2,
+                eff_sstb_db,
+                now,
+            ),
+        )
+        con.execute("COMMIT")
+        in_tx = False
+        return {
+            "slug": validate_workspace_slug(slug),
+            "tax_year": tax_year,
+            "entity_type": eff_entity,
+            "filing_status": eff_status,
+            "accounting_basis": eff_basis,
+            "prior_year_tax_cents": eff_py_tax,
+            "prior_year_agi_cents": eff_py_agi,
+            "w2_wages_cents": eff_w2,
+            "is_sstb": None if eff_sstb_db is None else bool(eff_sstb_db),
+            "updated_at": now,
+        }
+    except Exception:
+        _safe_rollback(con, in_tx)
+        raise
+    finally:
+        con.close()
+
+
+def add_est_tax_payment(
+    slug: str,
+    *,
+    tax_year: int,
+    quarter: int,
+    paid_date: str,
+    amount_cents: int,
+    jurisdiction: str = "federal",
+    reference: str = "",
+    data_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Record a quarterly Form 1040-ES / state estimated tax payment in `est_tax_payments`."""
+    from .ledger import validate_iso_date
+
+    if isinstance(tax_year, bool) or not isinstance(tax_year, int) or not (2000 <= tax_year <= 2100):
+        raise ValueError(f"Invalid tax_year: {tax_year!r}")
+    if isinstance(quarter, bool) or not isinstance(quarter, int) or quarter not in (1, 2, 3, 4):
+        raise ValueError("quarter must be 1, 2, 3, or 4.")
+    if isinstance(amount_cents, bool) or not isinstance(amount_cents, int) or amount_cents <= 0:
+        raise ValueError("amount_cents must be a positive integer (cents).")
+    pdate = validate_iso_date(paid_date, "paid_date")
+    jur = str(jurisdiction or "federal").strip().lower() or "federal"
+    ref = str(reference or "").strip()
+    now = _utc_now_iso()
+
+    con = open_workspace_ledger(slug, data_dir=data_dir)
+    in_tx = False
+    try:
+        con.execute("BEGIN IMMEDIATE")
+        in_tx = True
+        ensure_smb_schema(con)
+        cur = con.execute(
+            """
+            INSERT INTO est_tax_payments(
+                tax_year, quarter, paid_date, amount_cents, jurisdiction, reference, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (tax_year, quarter, pdate, amount_cents, jur, ref, now),
+        )
+        pid = int(cur.lastrowid)
+        con.execute("COMMIT")
+        in_tx = False
+        return {
+            "id": pid,
+            "slug": validate_workspace_slug(slug),
+            "tax_year": tax_year,
+            "quarter": quarter,
+            "paid_date": pdate,
+            "amount_cents": amount_cents,
+            "jurisdiction": jur,
+            "reference": ref,
+            "created_at": now,
+        }
+    except Exception:
+        _safe_rollback(con, in_tx)
+        raise
     finally:
         con.close()

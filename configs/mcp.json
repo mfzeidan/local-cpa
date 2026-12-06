@@ -1,7 +1,7 @@
 {
   "mcpServers": {
-    "local-cpa": {
-      "command": "local-cpa-mcp",
+    "localcpa": {
+      "command": "localcpa-mcp",
       "args": [],
       "env": {
         "LOCAL_CPA_HOME": "~/.local-cpa"

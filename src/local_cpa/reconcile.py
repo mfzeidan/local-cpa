@@ -618,6 +618,16 @@ def finalize_reconciliation(
                         f"Two-step sign-off required: reconciliation prepared by {final_prepared_by!r} "
                         "cannot be finalized by the same actor without distinct reviewer sign-off."
                     )
+                if (
+                    int(existing["opening_cents"]) != o_cents
+                    or int(existing["closing_cents"]) != c_cents
+                    or int(existing["gl_closing_cents"]) != int(metrics["gl_closing_cents"])
+                    or existing["batch_id"] != metrics["batch_id"]
+                ):
+                    raise ValueError(
+                        "Reconciliation figures or ledger state differ from the preparer's draft; "
+                        "save a new draft before reviewer finalization."
+                    )
                 final_reviewed_by = actor_clean
                 final_reviewed_at = now
             else:

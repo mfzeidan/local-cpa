@@ -1,5 +1,5 @@
 """
-LocalCPA Zero-Dependency Local Browser Workbench (`local-cpa web`).
+LocalCPA Zero-Dependency Local Browser Workbench (`localcpa web`).
 - Pure Python stdlib (`http.server` + `urllib`) — zero npm, zero CDN, works 100% air-gapped/offline
 - Strictly binds to 127.0.0.1 unless --allow-remote-unsafe is explicitly passed
 - Static assets loaded from `src/local_cpa/static/` with strict CSP (ZERO 'unsafe-inline')
@@ -76,6 +76,7 @@ from .review import (
     exclude_duplicate,
     flag_ask_client,
     get_review_queue,
+    import_ask_client_answers,
     is_auto_approve_blocked,
     list_rules,
     list_vendors,
@@ -249,7 +250,7 @@ def assert_strict_loopback_url(url: str) -> None:
     except OSError as exc:
         raise ValueError(f"Could not resolve local host '{parsed.hostname}': {exc}") from exc
     for info in infos:
-        addr = info[4][0]
+        addr = str(info[4][0]).split("%", 1)[0]
         if not ipaddress.ip_address(addr).is_loopback:
             raise ValueError(f"Privacy guard: host '{parsed.hostname}' resolved to non-loopback IP '{addr}'.")
 
@@ -468,7 +469,7 @@ def run_local_llm_chat(
     tool-calling chat.
 
     When `workspace_slug` is provided (and `tool_scope != "institutional"`), defaults to
-    the compact 7-tool read-only `SMB_ASK_TOOLS` + `SMB_SMALL_MODEL_SYSTEM_PROMPT` bound
+    the compact 8-tool read-only `SMB_ASK_TOOLS` + `SMB_SMALL_MODEL_SYSTEM_PROMPT` bound
     server-side to `workspace_slug` so 4B–8B laptop models remain fast and accurate.
     """
     def _emit(ev: Dict[str, Any]) -> None:
@@ -600,7 +601,7 @@ def run_local_llm_chat(
                             "tool_calls": streamed_tcalls,
                         }
                     else:
-                        resp = json.loads(r.read().decode("utf-8"))
+                        resp = json.loads(_read_bounded_resp(r).decode("utf-8"))
                         msg = resp.get("message") or {}
                 used_native_this_turn = True
             except urllib.error.HTTPError as exc:
@@ -626,7 +627,7 @@ def run_local_llm_chat(
                 headers={"Content-Type": "application/json"},
             )
             with opener.open(req, timeout=180) as r:
-                resp = json.loads(r.read().decode("utf-8"))
+                resp = json.loads(_read_bounded_resp(r).decode("utf-8"))
             msg = resp["choices"][0]["message"]
 
         extra_reasoning = msg.get("thinking") or msg.get("reasoning_content") or msg.get("reasoning")
@@ -1048,6 +1049,16 @@ def _bulk_approve_safe(
     }
 
 
+def _read_bounded_resp(r: Any, limit: int = 16 * 1024 * 1024) -> bytes:
+    try:
+        raw_resp = r.read(limit + 1)
+    except TypeError:
+        raw_resp = r.read()
+    if len(raw_resp) > limit:
+        raise ValueError("LLM response exceeded 16 MiB safety limit.")
+    return raw_resp
+
+
 class LocalCPAServer(ThreadingHTTPServer):
     session_token: str = ""
     allowed_hosts: set[str] = set()
@@ -1074,6 +1085,8 @@ def create_server(
     static_root = STATIC_DIR.resolve()
 
     class LocalCPAHandler(BaseHTTPRequestHandler):
+        timeout = 30
+
         def log_message(self, fmt: str, *args: Any) -> None:
             return
 
@@ -1339,6 +1352,20 @@ def create_server(
                     fmt = (_qs_first(qs, "format", "markdown") or "markdown").lower()
                     content = export_ask_client_sheet(slug, fmt=fmt, data_dir=ddir)
                     self._send_json({"slug": slug, "format": fmt, "content": content})
+                elif p == "/api/smb/reports/workpapers.xlsx":
+                    from .xlsx_export import export_workpapers_xlsx
+
+                    slug = _require_slug_from_qs(qs)
+                    ty = _parse_int_strict(_qs_first(qs, "tax_year", "2026"), "tax_year")
+                    exp = export_workpapers_xlsx(slug, tax_year=ty, data_dir=ddir)
+                    raw_xlsx = Path(exp["output_path"]).read_bytes()
+                    self._send_bytes(
+                        raw_xlsx,
+                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        extra_headers={
+                            "Content-Disposition": f'attachment; filename="{slug}_ty{ty}_workpapers.xlsx"'
+                        },
+                    )
                 elif p == "/api/smb/calibration":
                     slug = _require_slug_from_qs(qs)
                     min_dec = _parse_int_strict(_qs_first(qs, "min_decisions", "1"), "min_decisions")
@@ -1587,8 +1614,8 @@ def create_server(
                     self._send_json(
                         gasb34_bridge_from_ledger(
                             ldb,
-                            float(body.get("depreciation", 0.0)),
-                            float(body.get("prior_unavail_inflow", 0.0)),
+                            body.get("depreciation", "0"),
+                            body.get("prior_unavail_inflow", "0"),
                             start_date=body.get("start_date"),
                             end_date=body.get("end_date"),
                         )
@@ -1793,6 +1820,17 @@ def create_server(
                             str(body.get("answer", "")),
                             target_account_code=body.get("target_account_code") or None,
                             vendor_id=_parse_optional_int(body.get("vendor_id"), "vendor_id"),
+                            actor=str(body.get("actor", "cpa")),
+                            data_dir=ddir,
+                        )
+                    )
+                elif p == "/api/smb/review/import-client-answers":
+                    slug = _require_slug_from_body(body)
+                    self._send_json(
+                        import_ask_client_answers(
+                            slug,
+                            csv_text=body.get("csv_text"),
+                            answers=body.get("answers"),
                             actor=str(body.get("actor", "cpa")),
                             data_dir=ddir,
                         )
@@ -2059,7 +2097,7 @@ def create_server(
                     {
                         "error": str(exc),
                         "missing_optional_dependency": "pdfplumber",
-                        "install_hint": "pip install 'local-cpa[pdf-intake]'",
+                        "install_hint": "pip install 'localcpa[pdf-intake]'",
                     },
                     HTTPStatus.NOT_IMPLEMENTED,
                 )

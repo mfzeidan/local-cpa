@@ -1,5 +1,5 @@
 """
-LocalCPA Setup Wizard & Environment Doctor (`local-cpa doctor`, `local-cpa setup`).
+LocalCPA Setup Wizard & Environment Doctor (`localcpa doctor`, `localcpa setup`).
 Makes connecting LocalCPA to local-only agents (omp, Ollama, llama.cpp) a 1-command
 experience while enforcing an explicit IRC § 7216 cloud-egress acknowledgement gate
 before wiring cloud-backed MCP clients (Claude Desktop, Cursor).
@@ -27,7 +27,7 @@ def _cloud_egress_warning(client: str) -> str:
         f"IRC § 7216 / Treas. Reg. § 301.7216-1(b)(5) Cloud Egress Warning: "
         f"{label} transmits MCP tool inputs and outputs (including client ledger data / Tax Return Information [TRI]) "
         f"to third-party cloud servers, which constitutes a third-party disclosure under IRC § 7216 and may require "
-        f"standalone written taxpayer consent (Rev. Proc. 2013-14). For zero cloud egress, use `local-cpa web` "
+        f"standalone written taxpayer consent (Rev. Proc. 2013-14). For zero cloud egress, use `localcpa web` "
         f"with local Ollama/llama.cpp on 127.0.0.1 or a local-only client (`omp`). "
         f"To proceed anyway with {label}, pass `--acknowledge-cloud-egress` (`acknowledge_cloud_egress=True`)."
     )
@@ -154,8 +154,8 @@ def detect_local_llm_endpoints(
 
 
 def resolve_mcp_command() -> Dict[str, Any]:
-    """Return the most reliable command/args to launch local-cpa-mcp."""
-    exe = shutil.which("local-cpa-mcp")
+    """Return the most reliable command/args to launch localcpa-mcp."""
+    exe = shutil.which("localcpa-mcp") or shutil.which("local-cpa-mcp")
     if exe:
         return {"command": exe, "args": [], "env": {"LOCAL_CPA_HOME": str(get_data_dir())}}
     return {
@@ -204,8 +204,31 @@ def configure_mcp_client(
                 "IRC § 7216 Notice: Pasting this MCP snippet into a cloud-backed client "
                 "(e.g. Claude Desktop or Cursor) sends MCP tool outputs to third-party cloud "
                 "servers (Treas. Reg. § 301.7216-1(b)(5)). For zero cloud egress on live client "
-                "Tax Return Information (TRI), use `local-cpa web` with local Ollama/llama.cpp "
+                "Tax Return Information (TRI), use `localcpa web` with local Ollama/llama.cpp "
                 "or a local-only client such as `omp`."
+            ),
+        }
+    if c_norm == "grok":
+        return {
+            "client": "grok",
+            "server_command": "localcpa mcp --transport http --port 8743 --profile smb-agent",
+            "register_command": 'grok mcp add --transport http --header "Authorization: Bearer <token>" localcpa http://127.0.0.1:8743/mcp',
+            "privacy_notice": (
+                "Business owners closing their own books can connect Grok Bot directly. "
+                "Paid tax preparers handling client TRI should note IRC § 7216 / Rev. Proc. 2013-14 consent rules."
+            ),
+        }
+    if c_norm == "codex":
+        agent_entry = {
+            **entry,
+            "args": [*entry.get("args", []), "--profile", "smb-agent"],
+        }
+        return {
+            "client": "codex",
+            "snippet": {"mcpServers": {"local-cpa-agent": agent_entry}},
+            "privacy_notice": (
+                "Business owners closing their own books can connect Codex / Claude Code directly. "
+                "Paid tax preparers handling client TRI should note IRC § 7216 / Rev. Proc. 2013-14 consent rules."
             ),
         }
 
@@ -270,9 +293,9 @@ def run_doctor(probe_llms: bool = True) -> Dict[str, Any]:
         "rag": rag_stats(rag_path),
         "local_llms": detect_local_llm_endpoints() if probe_llms else [],
         "quick_tips": [
-            "Launch the offline IRC § 7216-safe browser workbench: local-cpa web",
-            "Connect a local-only MCP agent (omp) or local Ollama/llama.cpp server on 127.0.0.1: local-cpa setup --client omp",
-            "Download public-domain US Gov standards (IRS Schedule C / 1099 / Pub 463, 2 CFR 200, SEC SABs): local-cpa rag fetch-public --html-only",
+            "Launch the offline IRC § 7216-safe browser workbench: localcpa web",
+            "Connect a local-only MCP agent (omp) or local Ollama/llama.cpp server on 127.0.0.1: localcpa setup --client omp",
+            "Download public-domain US Gov standards (IRS Schedule C / 1099 / Pub 463, 2 CFR 200, SEC SABs): localcpa rag fetch-public --html-only",
         ],
     }
 

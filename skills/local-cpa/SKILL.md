@@ -11,9 +11,9 @@ Use this skill whenever the user asks to reconcile bank/card statements, review 
 
 1. **`IRC § 7216` Cloud-Disclosure Warning:**
    - Under `Treas. Reg. § 301.7216-1(b)(5)`, sending identifiable client Tax Return Information (bank statements, EINs, SSNs, W-9s, trial balances) to a **third-party cloud LLM** requires standalone written taxpayer consent (`Rev. Proc. 2013-14`).
-   - If you are running on a cloud model, **warn the user before ingesting real client PII**, or direct them to run `local-cpa web` locally with loopback Ollama (`127.0.0.1`).
+   - If you are running on a cloud model, **warn the user before ingesting real client PII**, or direct them to run `localcpa web` locally with loopback Ollama (`127.0.0.1`).
 2. **Never Do Tax or Ledger Math in Your Head:**
-   - Always delegate tie-outs, totals, tax brackets, M-1 bridges, and GAAP/GASB/Single Audit calculations to `local-cpa` CLI or MCP tools (exact `Decimal` / integer cents).
+   - Always delegate tie-outs, totals, tax brackets, M-1 bridges, and GAAP/GASB/Single Audit calculations to `localcpa` CLI or MCP tools (exact `Decimal` / integer cents).
 3. **Read-Only + Staged Drafts by Default (Human Sign-Off Required for GL Writes):**
    - You may freely inspect workspaces, import statements to verify `$0.00` tie-outs, inspect `review-queue`, run reports, and stage draft categorizations.
    - **NEVER** run `post-ready`, `reconcile --finalize`, or `lock-period --type hard_lock` without showing the exact summary to the human CPA and receiving explicit approval first.
@@ -28,24 +28,24 @@ Use this skill whenever the user asks to reconcile bank/card statements, review 
 Each client lives in its own `0600`-permissioned SQLite vault (`~/.local-cpa/books/<slug>/books.sqlite`).
 
 ```bash
-local-cpa smb list-workspaces
-local-cpa smb seed-demo                  # Optional: loads Apex Plumbing & Drain LLC sample client
-local-cpa smb workspace --slug <slug>    # KPIs, bank accounts, and SHA-256 chain status
+localcpa smb list-workspaces
+localcpa smb seed-demo                  # Optional: loads Apex Plumbing & Drain LLC sample client
+localcpa smb workspace --slug <slug>    # KPIs, bank accounts, and SHA-256 chain status
 ```
 
 ### 2. Import Bank / Card Statements & Verify Exact `$0.00` Tie-Out
 ```bash
 # CSV (auto-detects Top-8 US banks + generic)
-local-cpa smb import-csv --slug <slug> --account-id <id> statement.csv --opening 104164.50 --closing 108459.00
+localcpa smb import-csv --slug <slug> --account-id <id> statement.csv --opening 104164.50 --closing 108459.00
 
 # Digital PDF (includes account last-4 & entity-name mismatch guardrail)
-local-cpa smb import-pdf --slug <slug> --account-id <id> statement.pdf
+localcpa smb import-pdf --slug <slug> --account-id <id> statement.pdf
 ```
 Always check `reconciled_tie_out == true` (`variance_cents == 0`) and `continuity_status == "continuous"` (or `"first_statement"`). Never plug a variance.
 
 ### 3. Surface CPA Decision Cards (Never Auto-Post)
 ```bash
-local-cpa smb review-queue --slug <slug> --status needs_review --compact
+localcpa smb review-queue --slug <slug> --status needs_review --compact
 ```
 Present flagged items in **plain English** grouped by payee:
 - **Over `$2,500` de minimis (`Treas. Reg. § 1.263(a)-1(f)`):** Ask CPA whether to capitalize or expense.
@@ -53,22 +53,22 @@ Present flagged items in **plain English** grouped by payee:
 - **Transfers & commingled personal draws:** Confirm non-deductible treatment (`0%` tax impact).
 - Only after explicit CPA confirmation, post ready transactions:
   ```bash
-  local-cpa smb post-ready --slug <slug>
+  localcpa smb post-ready --slug <slug>
   ```
 
 ### 4. Generate Financial Reports, 1099-NEC & Immutable `.zip` Binder
 ```bash
-local-cpa smb report --slug <slug> --type lead-sheet --tax-year 2026
-local-cpa smb report --slug <slug> --type pnl --start-date 2026-01-01 --end-date 2026-12-31
-local-cpa smb report --slug <slug> --type balance-sheet --as-of 2026-12-31
-local-cpa smb report --slug <slug> --type trial-balance --as-of 2026-12-31
-local-cpa smb 1099-nec --slug <slug> --tax-year 2026
-local-cpa smb packet --slug <slug> --tax-year 2026
+localcpa smb report --slug <slug> --type lead-sheet --tax-year 2026
+localcpa smb report --slug <slug> --type pnl --start-date 2026-01-01 --end-date 2026-12-31
+localcpa smb report --slug <slug> --type balance-sheet --as-of 2026-12-31
+localcpa smb report --slug <slug> --type trial-balance --as-of 2026-12-31
+localcpa smb 1099-nec --slug <slug> --tax-year 2026
+localcpa smb packet --slug <slug> --tax-year 2026
 ```
 
 ## Install This Skill (Claude Code / Codex)
 ```bash
-git clone https://github.com/mfzeidan/local-cpa.git
+git clone https://github.com/mfzeidan/localcpa.git
 mkdir -p ~/.claude/skills
-ln -s "$PWD/local-cpa/skills/local-cpa" ~/.claude/skills/local-cpa
+ln -s "$PWD/localcpa/skills/local-cpa" ~/.claude/skills/local-cpa
 ```

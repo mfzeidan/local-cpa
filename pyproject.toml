@@ -3,7 +3,7 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "local-cpa"
+name = "localcpa"
 version = "0.5.0"
 description = "LocalCPA: 100% local, zero-cloud-egress deterministic accounting, US GAAP, GASB, Single Audit & Tax MCP workbench and local browser UI."
 readme = "README.md"
@@ -43,13 +43,15 @@ pdf-intake = ["pdfplumber>=0.11.0"]
 dev = ["pytest>=8.0"]
 
 [project.scripts]
+localcpa = "local_cpa.cli:main"
+localcpa-mcp = "local_cpa.mcp_server:main"
 local-cpa = "local_cpa.cli:main"
 local-cpa-mcp = "local_cpa.mcp_server:main"
 
 [project.urls]
-Homepage = "https://github.com/mfzeidan/local-cpa"
-Repository = "https://github.com/mfzeidan/local-cpa"
-Issues = "https://github.com/mfzeidan/local-cpa/issues"
+Homepage = "https://github.com/mfzeidan/localcpa"
+Repository = "https://github.com/mfzeidan/localcpa"
+Issues = "https://github.com/mfzeidan/localcpa/issues"
 
 [tool.setuptools.packages.find]
 where = ["src"]

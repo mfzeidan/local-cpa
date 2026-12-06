@@ -791,10 +791,16 @@ def init_ledger(db_path: Optional[Path] = None, template: str = "gasb-municipal"
                 "INSERT OR IGNORE INTO accounts(code, name, acct_type, normal_side, gasb34_class) VALUES (?, ?, ?, ?, ?)",
                 (code, name, atype, ACCOUNT_TYPES[atype], gclass),
             )
-        if is_sched_c:
+        if is_sched_c or is_1120s or is_1065 or is_sched_e:
             from .schema_smb import ensure_smb_schema
+            from .tax_tables import canonical_template_name
 
-            ensure_smb_schema(con, seed_schedule_c_tax_map=True)
+            canon_tpl = canonical_template_name(tpl)
+            ensure_smb_schema(con, seed_template=canon_tpl)
+            con.execute(
+                "INSERT OR IGNORE INTO ext_meta(key, value) VALUES ('template', ?)",
+                (canon_tpl,),
+            )
         con.execute("COMMIT")
         in_tx = False
         n_funds = con.execute("SELECT COUNT(*) FROM funds").fetchone()[0]
@@ -872,6 +878,59 @@ def post_entry(
         con.close()
 
 
+def _reverse_entry_tx(
+    con: sqlite3.Connection,
+    entry_id: int,
+    reversal_date: str,
+    reason: str = "Reversing entry",
+    *,
+    hmac_key: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Post a reversing entry inside a caller-managed `BEGIN IMMEDIATE` transaction (exact integer cents)."""
+    rdate = validate_iso_date(reversal_date, "reversal_date")
+    je = con.execute("SELECT * FROM journal_entries WHERE id = ?", (entry_id,)).fetchone()
+    if not je:
+        raise ValueError(f"Entry #{entry_id} not found")
+    if je["reverses_entry_id"] is not None:
+        raise ValueError(
+            f"Entry #{entry_id} is itself a reversal (of #{je['reverses_entry_id']}). "
+            "Cannot reverse a reversing entry; post a new correcting entry instead."
+        )
+    already = con.execute("SELECT id FROM journal_entries WHERE reverses_entry_id = ?", (entry_id,)).fetchone()
+    if already:
+        raise ValueError(f"Entry #{entry_id} has already been reversed by entry #{already['id']}.")
+    rows = con.execute(
+        "SELECT account_code, debit_cents, credit_cents, memo FROM journal_lines WHERE entry_id = ?",
+        (entry_id,),
+    ).fetchall()
+    if len(rows) < 2:
+        raise ValueError(f"Entry #{entry_id} has fewer than 2 journal lines.")
+    norm_lines = [
+        {
+            "account_code": str(r["account_code"]),
+            "debit_cents": int(r["credit_cents"]),
+            "credit_cents": int(r["debit_cents"]),
+            "memo": f"Reversal of #{entry_id}: {r['memo']}",
+        }
+        for r in rows
+    ]
+    dr_sum = sum(l["debit_cents"] for l in norm_lines)
+    cr_sum = sum(l["credit_cents"] for l in norm_lines)
+    if dr_sum != cr_sum or dr_sum <= 0:
+        raise ValueError(f"Cannot reverse unbalanced entry #{entry_id} (DR={dr_sum}, CR={cr_sum}).")
+    return _insert_entry_tx(
+        con,
+        entry_date=rdate,
+        fund_code=je["fund_code"],
+        description=f"REVERSAL of #{entry_id}: {reason}",
+        norm_lines=norm_lines,
+        dr_sum=dr_sum,
+        reference=f"REV-{entry_id}",
+        reverses_entry_id=entry_id,
+        hmac_key=hmac_key,
+    )
+
+
 def reverse_entry(db_path: Optional[Path], entry_id: int, reversal_date: str, reason: str = "Reversing entry") -> Dict[str, Any]:
     rdate = validate_iso_date(reversal_date, "reversal_date")
     con = open_ledger(db_path)
@@ -879,41 +938,7 @@ def reverse_entry(db_path: Optional[Path], entry_id: int, reversal_date: str, re
     try:
         con.execute("BEGIN IMMEDIATE")
         in_tx = True
-        je = con.execute("SELECT * FROM journal_entries WHERE id = ?", (entry_id,)).fetchone()
-        if not je:
-            raise ValueError(f"Entry #{entry_id} not found")
-        if je["reverses_entry_id"] is not None:
-            raise ValueError(
-                f"Entry #{entry_id} is itself a reversal (of #{je['reverses_entry_id']}). "
-                "Cannot reverse a reversing entry; post a new correcting entry instead."
-            )
-        already = con.execute("SELECT id FROM journal_entries WHERE reverses_entry_id = ?", (entry_id,)).fetchone()
-        if already:
-            raise ValueError(f"Entry #{entry_id} has already been reversed by entry #{already['id']}.")
-        rows = con.execute(
-            "SELECT account_code, debit_cents, credit_cents, memo FROM journal_lines WHERE entry_id = ?",
-            (entry_id,),
-        ).fetchall()
-        rev_lines = [
-            {
-                "account_code": r["account_code"],
-                "debit": from_cents(r["credit_cents"]),
-                "credit": from_cents(r["debit_cents"]),
-                "memo": f"Reversal of #{entry_id}: {r['memo']}",
-            }
-            for r in rows
-        ]
-        norm_lines, dr_sum = _normalize_lines(rev_lines)
-        res = _insert_entry_tx(
-            con,
-            entry_date=rdate,
-            fund_code=je["fund_code"],
-            description=f"REVERSAL of #{entry_id}: {reason}",
-            norm_lines=norm_lines,
-            dr_sum=dr_sum,
-            reference=f"REV-{entry_id}",
-            reverses_entry_id=entry_id,
-        )
+        res = _reverse_entry_tx(con, entry_id, rdate, reason=reason)
         con.execute("COMMIT")
         in_tx = False
         return res

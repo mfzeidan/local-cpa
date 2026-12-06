@@ -14,8 +14,10 @@ import sqlite3
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from .guardrails import is_auto_approve_blocked as _guardrails_auto_approve_blocked
 from .ledger import (
     _insert_entry_tx,
+    _reverse_entry_tx,
     _safe_rollback,
     _utc_now_iso,
     reverse_entry,
@@ -35,11 +37,6 @@ from .workspaces import (
     open_workspace_ledger_ro,
     resolve_workspace_paths,
 )
-
-try:
-    from .guardrails import is_auto_approve_blocked as _guardrails_auto_approve_blocked
-except ImportError:  # pragma: no cover - fallback before M2 guardrails.py is merged
-    _guardrails_auto_approve_blocked = None
 
 VALID_REVIEW_STATUSES = frozenset(
     {"needs_review", "ready", "ask_client", "posted", "excluded_dup"}
@@ -68,50 +65,16 @@ _STATUS_SORT_ORDER = {
     "posted": 4,
 }
 
-# Built-in auto-approve blocklist used when guardrails.py is not installed/merged yet.
-# Mirrors the non-negotiable SMB accounting guardrails in docs/smb-product-architecture-design.md.
-_FALLBACK_BLOCKED_PATTERNS: Tuple[Tuple[re.Pattern[str], str], ...] = (
-    (
-        re.compile(r"\b(AMAZON|AMZN|(?:COSTCO|WALMART|WM\s+SUPERCENTER|TARGET|SAM'?S\s+CLUB|BJ'?S)\b)"),
-        "Multi-category retailer cannot be auto-approved (requires per-transaction or payee-group review).",
-    ),
-    (
-        re.compile(r"\b(VENMO|ZELLE|(?:CASH\s*APP|APPLE\s+CASH|CHECK|ATM)\b)"),
-        "P2P payment, check, or ATM withdrawal cannot be auto-approved (payee/purpose ambiguous).",
-    ),
-    (
-        re.compile(r"\b(GUSTO|PAYCHEX|RIPPLING|(?:ADP|ONPAY)\b)"),
-        "Payroll provider debit cannot be auto-approved (requires wages / employer tax / fee split).",
-    ),
-    (
-        re.compile(r"\b(LOAN|SBA|KABBAGE|BLUEVINE|ONDECK)\b"),
-        "Loan payment cannot be auto-approved (requires principal vs. interest split).",
-    ),
-    (
-        re.compile(r"\b(EFTPS|USATAXPYMT|(?:IRS|FRANCHISE\s+TAX\s+BOARD|DEPT\s+OF\s+REVENUE)\b)"),
-        "Tax authority payment cannot be auto-approved (verify equity estimated tax vs. deductible tax).",
-    ),
-    (
-        re.compile(r"\b(AUTOPAY|EPAYMENT|(?:ONLINE\s+TRANSFER|CREDIT\s+CRD\s+PMT|PAYMENT\s+THANK\s+YOU)\b)"),
-        "Transfer or credit-card payment cannot be auto-approved (must pair or clear through 1099).",
-    ),
-    (
-        re.compile(r"\b(STRIPE|SHOPIFY|(?:SQUARE|TOAST)\b)"),
-        "Payment processor payout cannot be auto-approved (requires 1099-K gross-up fee check).",
-    ),
-)
 
-
-def _fallback_is_auto_approve_blocked(
-    norm_payee: str, raw_description: str = ""
-) -> Tuple[bool, str]:
-    haystack = f"{norm_payee or ''} {raw_description or ''}".upper()
-    # Normalize regex punctuation so patterns like "^AMAZON.*$" are still caught
-    normalized = re.sub(r"[^A-Z0-9'\s]+", " ", haystack)
-    for rx, reason in _FALLBACK_BLOCKED_PATTERNS:
-        if rx.search(normalized):
-            return True, reason
-    return False, ""
+def _detect_workspace_template_on_con(con: sqlite3.Connection) -> str:
+    if has_smb_schema(con):
+        row = con.execute("SELECT value FROM ext_meta WHERE key = 'template'").fetchone()
+        if row and row[0]:
+            return canonical_template_name(str(row[0]).strip())
+    row2 = con.execute("SELECT value FROM ledger_meta WHERE key = 'template'").fetchone()
+    if row2 and row2[0]:
+        return canonical_template_name(str(row2[0]).strip())
+    return "schedule-c-cash"
 
 
 def is_auto_approve_blocked(
@@ -119,21 +82,18 @@ def is_auto_approve_blocked(
 ) -> Tuple[bool, str]:
     """
     Return `(True, reason)` if the payee/pattern is blocked from `auto_approve=1` rules.
-    Delegates to `local_cpa.guardrails.is_auto_approve_blocked` when available, with a
-    built-in fallback covering all split-required, transfer, processor, tax, and ambiguous payees.
+    Delegates to `local_cpa.guardrails.is_auto_approve_blocked`, also testing normalized
+    alphanumeric tokens so regex patterns like `^AMAZON.*$` cannot bypass the blocklist.
     """
-    if _guardrails_auto_approve_blocked is not None:
-        blocked, reason = _guardrails_auto_approve_blocked(norm_payee, raw_description)
-        if blocked:
-            return True, reason
-        # Also test stripped regex punctuation in case a caller passed a regex pattern string
-        cleaned = re.sub(r"[^A-Za-z0-9'\s]+", " ", f"{norm_payee or ''} {raw_description or ''}").strip()
-        if cleaned and cleaned != (norm_payee or "").strip():
-            blocked2, reason2 = _guardrails_auto_approve_blocked(cleaned, cleaned)
-            if blocked2:
-                return True, reason2
-        return False, ""
-    return _fallback_is_auto_approve_blocked(norm_payee, raw_description)
+    blocked, reason = _guardrails_auto_approve_blocked(norm_payee, raw_description)
+    if blocked:
+        return True, reason
+    cleaned = re.sub(r"[^A-Za-z0-9'\s]+", " ", f"{norm_payee or ''} {raw_description or ''}").strip()
+    if cleaned and cleaned != (norm_payee or "").strip():
+        blocked2, reason2 = _guardrails_auto_approve_blocked(cleaned, cleaned)
+        if blocked2:
+            return True, reason2
+    return False, ""
 
 
 def _validate_int_not_bool(val: Any, field: str) -> int:
@@ -420,6 +380,27 @@ def get_review_queue(
         sql += " ORDER BY bt.txn_date ASC, bt.id ASC"
 
         rows = con.execute(sql, params).fetchall()
+
+        prior_posted_by_payee: Dict[str, str] = {}
+        posted_hist = con.execute(
+            """
+            SELECT bt.norm_payee, tr.target_account_code,
+                   COUNT(*) AS cnt, MAX(bt.txn_date) AS last_date
+            FROM txn_review tr
+            JOIN bank_txns bt ON bt.id = tr.bank_txn_id
+            LEFT JOIN journal_entries je_rev ON je_rev.reverses_entry_id = tr.posted_entry_id
+            WHERE tr.status = 'posted'
+              AND tr.target_account_code IS NOT NULL
+              AND bt.norm_payee != ''
+              AND je_rev.id IS NULL
+            GROUP BY bt.norm_payee, tr.target_account_code
+            ORDER BY bt.norm_payee ASC, cnt DESC, last_date DESC, tr.target_account_code ASC
+            """
+        ).fetchall()
+        for phr in posted_hist:
+            pkey = str(phr["norm_payee"]).strip()
+            if pkey and pkey not in prior_posted_by_payee:
+                prior_posted_by_payee[pkey] = str(phr["target_account_code"])
     finally:
         con.close()
 
@@ -427,6 +408,14 @@ def get_review_queue(
     for r in rows:
         group_payee = (r["norm_payee"] or "").strip() or r["raw_description"]
         key = (group_payee, r["status"])
+        prior_acct = prior_posted_by_payee.get((r["norm_payee"] or "").strip())
+        cur_acct = r["target_account_code"]
+        is_drift = bool(
+            r["status"] != "posted"
+            and prior_acct
+            and cur_acct
+            and str(cur_acct) != str(prior_acct)
+        )
         txn_dict = {
             "bank_txn_id": int(r["bank_txn_id"]),
             "batch_id": int(r["batch_id"]),
@@ -452,6 +441,8 @@ def get_review_queue(
             "reason": r["reason"],
             "guardrail_flags": _safe_json_list(r["guardrail_flags_json"]),
             "de_minimis_flag": bool(r["de_minimis_flag"]),
+            "prior_posted_account_code": prior_acct,
+            "prior_month_drift": is_drift,
             "client_question": r["client_question"],
             "client_answer": r["client_answer"],
             "posted_entry_id": r["posted_entry_id"],
@@ -517,6 +508,8 @@ def get_review_queue(
                 "reason": reason,
                 "guardrail_flags": sorted(flags_set),
                 "has_de_minimis_flag": any(t["de_minimis_flag"] for t in txns),
+                "prior_posted_account_code": prior_posted_by_payee.get(payee),
+                "has_prior_month_drift": any(t["prior_month_drift"] for t in txns),
                 "paired_count": sum(1 for t in txns if t["paired_bank_txn_id"] is not None),
                 "prepared_by": preparers[0] if len(preparers) == 1 else (", ".join(preparers) if preparers else ""),
                 "reviewed_by": reviewers[0] if len(reviewers) == 1 else (", ".join(reviewers) if reviewers else ""),
@@ -536,6 +529,7 @@ def get_review_queue(
     return {
         "counts_by_status": counts_by_status,
         "require_two_step_signoff": bool(policy.get("require_two_step_signoff", False)),
+        "drift_group_count": sum(1 for g in groups if g["has_prior_month_drift"]),
         "total_groups": len(groups),
         "groups": groups,
     }
@@ -823,18 +817,24 @@ def _upsert_firm_rule(
     vendor_name: str,
     auto_approve: bool,
     priority: int,
+    template: str = "schedule-c-cash",
     data_dir: Optional[Path],
 ) -> Dict[str, Any]:
     now = _utc_now_iso()
     auto_int = 1 if auto_approve else 0
+    canon_tpl = canonical_template_name(template or "schedule-c-cash")
     fcon = open_firm_db(_firm_db_for(data_dir))
     in_tx = False
     try:
         fcon.execute("BEGIN IMMEDIATE")
         in_tx = True
         existing = fcon.execute(
-            "SELECT id, version, hit_count, created_at FROM firm_rules WHERE pattern = ? AND match_type = ?",
-            (pattern, match_type),
+            """
+            SELECT id, version, hit_count, created_at
+            FROM firm_rules
+            WHERE pattern = ? AND match_type = ? AND COALESCE(template, 'schedule-c-cash') = ?
+            """,
+            (pattern, match_type, canon_tpl),
         ).fetchone()
         if existing is not None:
             rule_id = int(existing["id"])
@@ -845,6 +845,7 @@ def _upsert_firm_rule(
                 """
                 UPDATE firm_rules
                 SET target_account_code = ?,
+                    template = ?,
                     vendor_name = ?,
                     auto_approve = ?,
                     priority = ?,
@@ -853,7 +854,7 @@ def _upsert_firm_rule(
                     updated_at = ?
                 WHERE id = ?
                 """,
-                (target_account_code, vendor_name, auto_int, priority, new_version, now, rule_id),
+                (target_account_code, canon_tpl, vendor_name, auto_int, priority, new_version, now, rule_id),
             )
         else:
             new_version = 1
@@ -862,11 +863,11 @@ def _upsert_firm_rule(
             cur = fcon.execute(
                 """
                 INSERT INTO firm_rules(
-                    pattern, match_type, target_account_code, vendor_name,
+                    pattern, match_type, target_account_code, template, vendor_name,
                     auto_approve, priority, active, hit_count, version, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, 1, 0, 1, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, 0, 1, ?, ?)
                 """,
-                (pattern, match_type, target_account_code, vendor_name, auto_int, priority, now, now),
+                (pattern, match_type, target_account_code, canon_tpl, vendor_name, auto_int, priority, now, now),
             )
             rule_id = int(cur.lastrowid)
         fcon.execute("COMMIT")
@@ -874,6 +875,7 @@ def _upsert_firm_rule(
         return {
             "id": rule_id,
             "scope": "firm",
+            "template": canon_tpl,
             "pattern": pattern,
             "match_type": match_type,
             "target_account_code": target_account_code,
@@ -971,6 +973,7 @@ def upsert_rule(
             in_tx = False
             return rule
 
+        ws_template = _detect_workspace_template_on_con(con)
         con.execute("COMMIT")
         in_tx = False
     except Exception:
@@ -986,6 +989,7 @@ def upsert_rule(
         vendor_name=resolved_vendor_name,
         auto_approve=bool(auto_approve),
         priority=prio,
+        template=ws_template,
         data_dir=data_dir,
     )
 
@@ -999,7 +1003,11 @@ def list_rules(
     """List active and inactive client rules, optionally followed by firm-wide rules."""
     out: List[Dict[str, Any]] = []
     con = open_workspace_ledger_ro(slug, data_dir=data_dir)
+    ws_template = "schedule-c-cash"
+    valid_accounts: set[str] = set()
     try:
+        ws_template = _detect_workspace_template_on_con(con)
+        valid_accounts = {r[0] for r in con.execute("SELECT code FROM accounts").fetchall()}
         if has_smb_schema(con):
             rows = con.execute(
                 """
@@ -1034,24 +1042,38 @@ def list_rules(
         con.close()
 
     if include_firm:
+        from .smb_intake import _translate_sched_c_code
+
         fcon = open_firm_db(_firm_db_for(data_dir))
         try:
             frows = fcon.execute(
                 """
-                SELECT id, pattern, match_type, target_account_code, vendor_name,
-                       auto_approve, priority, active, hit_count, version, created_at, updated_at
+                SELECT id, pattern, match_type, target_account_code,
+                       COALESCE(template, 'schedule-c-cash') AS template,
+                       vendor_name, auto_approve, priority, active, hit_count, version, created_at, updated_at
                 FROM firm_rules
                 ORDER BY priority ASC, id ASC
                 """
             ).fetchall()
             for r in frows:
+                rtpl = canonical_template_name(str(r["template"] or "schedule-c-cash"))
+                raw_code = str(r["target_account_code"])
+                if rtpl == ws_template:
+                    eff_code: Optional[str] = raw_code if (not valid_accounts or raw_code in valid_accounts) else None
+                elif rtpl == "schedule-c-cash":
+                    eff_code = _translate_sched_c_code(raw_code, ws_template, valid_accounts) if valid_accounts else raw_code
+                else:
+                    eff_code = None
+                if eff_code is None:
+                    continue
                 out.append(
                     {
                         "id": int(r["id"]),
                         "scope": "firm",
+                        "template": rtpl,
                         "pattern": r["pattern"],
                         "match_type": r["match_type"],
-                        "target_account_code": r["target_account_code"],
+                        "target_account_code": eff_code,
                         "vendor_id": None,
                         "vendor_name": r["vendor_name"],
                         "auto_approve": bool(r["auto_approve"]),
@@ -1110,9 +1132,15 @@ def approve_transactions(
 
         acct_code = _ensure_account_exists(con, target_account_code)
         vid = _ensure_vendor_exists(con, vendor_id)
+        ws_template = _detect_workspace_template_on_con(con)
         rows = [_fetch_txn_and_review(con, bid) for bid in ids]
         for r in rows:
             _ensure_not_posted(r)
+            if acct_code == str(r["bank_account_code"]):
+                raise ValueError(
+                    f"Self-referencing account {acct_code!r} rejected on bank_txn #{r['bank_txn_id']}: "
+                    "cannot code a bank/card line directly to its own GL account (use mark_transfer for transfers)."
+                )
 
         resolved_pattern: Optional[str] = None
         if create_rule:
@@ -1191,6 +1219,7 @@ def approve_transactions(
                     "vendor_name": vname,
                     "auto_approve": bool(auto_approve_rule),
                     "priority": 100,
+                    "template": ws_template,
                 }
 
         con.execute("COMMIT")
@@ -1543,6 +1572,13 @@ def split_transaction(
         _ensure_not_posted(row)
         expected = int(row["signed_cents"])
         normalized = _validate_and_normalize_splits(con, splits, expected)
+        bank_acct_code = str(row["bank_account_code"])
+        for sp in normalized:
+            if sp["account_code"] == bank_acct_code:
+                raise ValueError(
+                    f"Self-referencing split account {bank_acct_code!r} rejected on bank_txn #{bid}: "
+                    "split lines cannot target the transaction's own bank/card GL account."
+                )
 
         now = _utc_now_iso()
         _unpair_counterpart_if_needed(con, row, actor=actor_clean, now=now)
@@ -1740,6 +1776,127 @@ def resolve_client_answer(
         raise
     finally:
         con.close()
+
+
+def import_ask_client_answers(
+    slug: str,
+    *,
+    csv_text: Optional[str] = None,
+    answers: Optional[Sequence[Dict[str, Any]]] = None,
+    actor: str = "cpa",
+    data_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """
+    Round-trip bulk importer for client Q&A spreadsheets (`export_ask_client_sheet(fmt='csv')`)
+    or structured JSON answer lists.
+
+    - Strips leading `'` formula-neutralization prefixes produced by `_csv_safe_cell`.
+    - Skips rows where `your_answer` / `answer` is blank so partially completed sheets import cleanly.
+    - Applies optional `target_account_code` (`account_code`) and `vendor_id` columns if present.
+    """
+    import csv
+    import io
+
+    if (csv_text is None and answers is None) or (csv_text is not None and answers is not None):
+        raise ValueError("Provide exactly one of `csv_text` or `answers`.")
+
+    def _strip_csv_quote(val: Any) -> str:
+        s = str(val or "").strip()
+        if len(s) >= 2 and s[0] == "'" and s[1] in ("=", "+", "-", "@", "\t", "\r"):
+            return s[1:].strip()
+        return s
+
+    parsed_items: List[Dict[str, Any]] = []
+    if csv_text is not None:
+        raw = str(csv_text).lstrip("\ufeff")
+        if not raw.strip():
+            raise ValueError("csv_text is empty.")
+        reader = csv.DictReader(io.StringIO(raw))
+        if not reader.fieldnames:
+            raise ValueError("Client answers CSV is missing a header row.")
+        norm_headers = {h.strip().lower(): h for h in reader.fieldnames if h}
+        id_col = norm_headers.get("bank_txn_id") or norm_headers.get("txn_id")
+        ans_col = (
+            norm_headers.get("your_answer")
+            or norm_headers.get("client_answer")
+            or norm_headers.get("answer")
+        )
+        acct_col = norm_headers.get("target_account_code") or norm_headers.get("account_code")
+        vid_col = norm_headers.get("vendor_id")
+        if not id_col or not ans_col:
+            raise ValueError(
+                "Client answers CSV must contain 'bank_txn_id' and 'your_answer' (or 'answer') columns."
+            )
+        for row_idx, row in enumerate(reader, start=2):
+            raw_id = (row.get(id_col) or "").strip()
+            if not raw_id:
+                continue
+            try:
+                bid = int(raw_id)
+            except ValueError as exc:
+                raise ValueError(f"Invalid bank_txn_id {raw_id!r} on CSV line {row_idx}.") from exc
+            ans_txt = _strip_csv_quote(row.get(ans_col))
+            acct_txt = _strip_csv_quote(row.get(acct_col)) if acct_col else ""
+            vid_val: Optional[int] = None
+            if vid_col and (row.get(vid_col) or "").strip():
+                try:
+                    vid_val = int(str(row[vid_col]).strip())
+                except ValueError as exc:
+                    raise ValueError(f"Invalid vendor_id {row[vid_col]!r} on CSV line {row_idx}.") from exc
+            parsed_items.append(
+                {
+                    "bank_txn_id": bid,
+                    "answer": ans_txt,
+                    "target_account_code": acct_txt or None,
+                    "vendor_id": vid_val,
+                }
+            )
+    else:
+        if not isinstance(answers, (list, tuple)):
+            raise ValueError("answers must be a list of answer objects.")
+        for idx, item in enumerate(answers):
+            if not isinstance(item, dict):
+                raise ValueError(f"answers[{idx}] must be an object.")
+            bid = _validate_int_not_bool(item.get("bank_txn_id"), f"answers[{idx}].bank_txn_id")
+            ans_txt = _strip_csv_quote(item.get("answer") or item.get("your_answer") or item.get("client_answer"))
+            raw_acct = item.get("target_account_code") or item.get("account_code")
+            acct_txt = str(raw_acct).strip() if raw_acct else ""
+            vid_val = (
+                _validate_int_not_bool(item["vendor_id"], f"answers[{idx}].vendor_id")
+                if item.get("vendor_id") is not None
+                else None
+            )
+            parsed_items.append(
+                {
+                    "bank_txn_id": bid,
+                    "answer": ans_txt,
+                    "target_account_code": acct_txt or None,
+                    "vendor_id": vid_val,
+                }
+            )
+
+    resolved: List[Dict[str, Any]] = []
+    skipped_blank = 0
+    for item in parsed_items:
+        if not item["answer"]:
+            skipped_blank += 1
+            continue
+        res = resolve_client_answer(
+            slug,
+            item["bank_txn_id"],
+            item["answer"],
+            target_account_code=item["target_account_code"],
+            vendor_id=item["vendor_id"],
+            actor=actor,
+            data_dir=data_dir,
+        )
+        resolved.append(res)
+
+    return {
+        "resolved_count": len(resolved),
+        "skipped_blank_count": skipped_blank,
+        "resolved": resolved,
+    }
 
 
 def exclude_duplicate(
@@ -2393,6 +2550,7 @@ def reclass_posted_entry(
     side_to_move: Optional[str] = None,
     vendor_id: Optional[int] = None,
     actor: str = "cpa",
+    reviewed_by: Optional[str] = None,
     data_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """
@@ -2423,6 +2581,19 @@ def reclass_posted_entry(
         con.execute("BEGIN IMMEDIATE")
         in_tx = True
         ensure_smb_schema(con)
+
+        policy = get_workspace_policy(con)
+        if policy.get("require_two_step_signoff", False):
+            rev_clean = str(reviewed_by or "").strip()
+            if not rev_clean:
+                raise ValueError(
+                    "Two-step sign-off required by workspace policy: pass a distinct `reviewed_by` "
+                    "actor to post a post-close reclass entry."
+                )
+            if rev_clean.lower() == actor_clean.lower():
+                raise ValueError(
+                    f"Segregation of duties violation: reviewer ({rev_clean!r}) must be distinct from preparer ({actor_clean!r})."
+                )
 
         orig_je = con.execute(
             "SELECT id, fund_code, entry_date, description, reference FROM journal_entries WHERE id = ?",
@@ -2609,13 +2780,14 @@ def reverse_and_reopen_txn(
     reversal_date: str,
     reason: str,
     actor: str = "cpa",
+    reviewed_by: Optional[str] = None,
     data_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """
-    Reverse the posted journal entry for `bank_txn_id` via `ledger.reverse_entry`,
-    then atomically reopen ALL `txn_review` rows sharing that `posted_entry_id`
-    (including both legs of a paired transfer) back to `status='needs_review'`
-    and record append-only `review_events` + `entry_links`.
+    Atomically reverse the posted journal entry for `bank_txn_id` via `_reverse_entry_tx`
+    and reopen ALL `txn_review` rows sharing that `posted_entry_id` (including both legs
+    of a paired transfer) back to `status='needs_review'` inside ONE `BEGIN IMMEDIATE`
+    SQLite transaction.
     """
     bid = _validate_int_not_bool(bank_txn_id, "bank_txn_id")
     rdate = validate_iso_date(reversal_date, "reversal_date")
@@ -2624,12 +2796,22 @@ def reverse_and_reopen_txn(
         raise ValueError("reason is required when reversing and reopening a posted transaction.")
     actor_clean = _clean_actor(actor)
 
-    paths = resolve_workspace_paths(slug, data_dir=data_dir)
-    con_ro = open_workspace_ledger_ro(slug, data_dir=data_dir)
+    con = open_workspace_ledger(slug, data_dir=data_dir)
+    in_tx = False
     try:
-        if not has_smb_schema(con_ro):
-            raise ValueError(f"Workspace '{slug}' does not have SMB sidecar schema initialized.")
-        row = con_ro.execute(
+        con.execute("BEGIN IMMEDIATE")
+        in_tx = True
+        ensure_smb_schema(con)
+
+        policy = get_workspace_policy(con)
+        if policy.get("require_two_step_signoff", False) and reviewed_by is not None:
+            rev_clean = str(reviewed_by).strip()
+            if rev_clean and rev_clean.lower() == actor_clean.lower():
+                raise ValueError(
+                    f"Segregation of duties violation: reviewer ({rev_clean!r}) must be distinct from preparer ({actor_clean!r})."
+                )
+
+        row = con.execute(
             "SELECT status, posted_entry_id FROM txn_review WHERE bank_txn_id = ?",
             (bid,),
         ).fetchone()
@@ -2640,25 +2822,14 @@ def reverse_and_reopen_txn(
                 f"bank_txn #{bid} is not posted (status={row['status']!r}); nothing to reverse."
             )
         posted_entry_id = int(row["posted_entry_id"])
-    finally:
-        con_ro.close()
 
-    # Step 1: Post tamper-evident reversing entry (commits & unlocks txn_review trigger)
-    rev_res = reverse_entry(
-        paths.books_db,
-        entry_id=posted_entry_id,
-        reversal_date=rdate,
-        reason=reason_clean,
-    )
-    rev_entry_id = int(rev_res["entry_id"])
-
-    # Step 2: Reopen all txn_review rows that were posted by posted_entry_id
-    con = open_workspace_ledger(slug, data_dir=data_dir)
-    in_tx = False
-    try:
-        con.execute("BEGIN IMMEDIATE")
-        in_tx = True
-        ensure_smb_schema(con)
+        rev_res = _reverse_entry_tx(
+            con,
+            entry_id=posted_entry_id,
+            reversal_date=rdate,
+            reason=reason_clean,
+        )
+        rev_entry_id = int(rev_res["entry_id"])
 
         linked_rows = con.execute(
             """

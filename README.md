@@ -41,29 +41,29 @@ https://github.com/user-attachments/assets/d3d35015-702d-49e8-815a-a7fe246962c0
 **Zero third-party Python packages required.** Runs out of the box on Python `3.10+`:
 
 ```bash
-git clone https://github.com/mfzeidan/local-cpa.git
-cd local-cpa
+git clone https://github.com/mfzeidan/localcpa.git
+cd localcpa
 python3 -m venv .venv && .venv/bin/pip install -e .
-local-cpa web
+localcpa web
 ```
 
 Opens **`http://127.0.0.1:8742`** offline (strict CSP, zero external CDNs). Click **Load Sample Client (Apex Plumbing Demo)** on first launch to explore a full 12-month tied-out Schedule C client in 1 second.
 
-> **Optional extras:** `.venv/bin/pip install -e '.[pdf-intake]'` adds MIT-licensed `pdfplumber` for digital bank-statement PDF parsing (`local-cpa smb import-pdf`). `.venv/bin/pip install -e '.[pdf]'` adds `pymupdf` (AGPL-3.0) for local IRS/standards PDF ingestion (`local-cpa rag`). macOS/Windows desktop packaging specs live in [`docs/release-packaging.md`](./docs/release-packaging.md).
+> **Optional extras:** `.venv/bin/pip install -e '.[pdf-intake]'` adds MIT-licensed `pdfplumber` for digital bank-statement PDF parsing (`localcpa smb import-pdf`). `.venv/bin/pip install -e '.[pdf]'` adds `pymupdf` (AGPL-3.0) for local IRS/standards PDF ingestion (`localcpa rag`). macOS/Windows desktop packaging specs live in [`docs/release-packaging.md`](./docs/release-packaging.md).
 
 ### Zero-Screen Agent Mode (Grok Bot, Claude Code & MCP)
 
 Don't want accounting screens at all? Run LocalCPA headlessly over **Streamable HTTP MCP** (for **Grok Bot** / **Grok Build CLI**) or **stdio MCP** (for **Claude Code / Cursor / Codex / OpenWorker**) — your agent pulls bank/Stripe feeds (`smb_import_feed`), attaches and auto-matches email PDF receipts (`smb_attach_receipt`), pings you in chat only for exceptions, reconciles to `$0.00`, and exports a SHA-256-manifested CPA `.zip` binder:
 
 ```bash
-# Streamable HTTP MCP on 127.0.0.1 (draft-only by default; add --allow-direct-post for confirmed posting):
-local-cpa mcp --transport http --port 8743 --profile smb-agent --generate-token
+# Streamable HTTP MCP on 127.0.0.1 (auto-generates a 256-bit Bearer token; draft-only unless --allow-direct-post):
+localcpa mcp --transport http --port 8743 --profile smb-agent
 
-# Connect from Grok Build CLI / Grok Bot:
-grok mcp add --transport http local-cpa http://127.0.0.1:8743/mcp
+# Connect from Grok Build CLI / Grok Bot using the printed Bearer token:
+grok mcp add --transport http --header "Authorization: Bearer <token>" localcpa http://127.0.0.1:8743/mcp
 ```
 
-Full setup, Bearer auth, stdio JSON config, and headless CLI reference live in [`docs/zero-screen-agent-mode.md`](./docs/zero-screen-agent-mode.md) and [`skills/local-cpa-agent/SKILL.md`](./skills/local-cpa-agent/SKILL.md).
+> **`IRC § 7216` Note:** Business owners closing *their own* books can pair LocalCPA with any agent. Paid tax preparers / CPA firms handling *client* Tax Return Information must keep inference on `127.0.0.1` (Ollama / `llama.cpp`) for zero-consent compliance, or obtain standalone written taxpayer consent (`Rev. Proc. 2013-14`) before connecting a cloud LLM. Full setup, Bearer auth, stdio JSON config, and headless CLI reference live in [`docs/zero-screen-agent-mode.md`](./docs/zero-screen-agent-mode.md) and [`skills/local-cpa-agent/SKILL.md`](./skills/local-cpa-agent/SKILL.md).
 
 ---
 
@@ -72,7 +72,7 @@ Full setup, Bearer auth, stdio JSON config, and headless CLI reference live in [
 Built for the real catch-up and monthly write-up loop — ready to key into Drake, Lacerte, ProConnect, UltraTax, or open tax-filing engines:
 
 <div align="center">
-  <img src="./docs/assets/local-cpa-demo.gif" alt="LocalCPA Live Browser Workbench Walkthrough — Bank Tie-Out, Guardrails, Schedule C & Year-End Binder" width="840" />
+  <img src="./docs/assets/localcpa-demo.gif" alt="LocalCPA Live Browser Workbench Walkthrough — Bank Tie-Out, Guardrails, Schedule C & Year-End Binder" width="840" />
   <br />
   <sub>Live offline browser workbench on <code>http://127.0.0.1:8742</code> — Chase CSV `$0.00` tie-out, CPA guardrails, Schedule C + M-1 bridge, and year-end binder.</sub>
 </div>
@@ -177,44 +177,44 @@ Before building LocalCPA, we tested our own domain fine-tunes (`14B SFT + GRPO`)
 
 | Interface | Command | Best For |
 |---|---|---|
-| **1. Offline Browser Workbench** | `local-cpa web` | CPAs & staff — 7-tab offline UI on `http://127.0.0.1:8742` for the full multi-client SMB write-up workflow, read-only `Ask` (7-tool `SMB_ASK_TOOLS`), and institutional calculators. |
-| **2. Scriptable CLI** | `local-cpa smb ...` / `local-cpa calc ...` | Batch SMB catch-up automation (`local-cpa smb`), GASB fund ledgers (`local-cpa ledger`), standards RAG (`local-cpa rag`), and CI/audit scripts. |
-| **3. Hardened MCP Server** | `local-cpa setup --client omp` | Connecting local AI agents (`omp`, local OpenAI-compatible clients) to the **38 deterministic GAAP, GASB, Single Audit, Tax, Ledger, RAG & Audit tools** (`local-cpa-mcp`; ledger writes blocked unless `--allow-direct-post` is passed). |
+| **1. Offline Browser Workbench** | `localcpa web` | CPAs & staff — 7-tab offline UI on `http://127.0.0.1:8742` for the full multi-client SMB write-up workflow, read-only `Ask` (8-tool `SMB_ASK_TOOLS`), and institutional calculators. |
+| **2. Scriptable CLI** | `localcpa smb ...` / `localcpa calc ...` | Batch SMB catch-up automation (`localcpa smb`), GASB fund ledgers (`localcpa ledger`), standards RAG (`localcpa rag`), and CI/audit scripts. |
+| **3. Hardened MCP Server** | `localcpa mcp` / `localcpa setup --client omp` | Connecting AI agents over stdio or Streamable HTTP: `--profile core` (default **38** GAAP, GASB, Single Audit, Tax, Ledger, RAG & Audit tools), `--profile smb-agent` (**22** zero-screen SMB write-up tools), or `--enable-smb` (**60** combined tools; GL writes blocked unless `--allow-direct-post`). |
 
-> **Tool-surface note for agents:** Multi-client SMB write-up commands (`init-client`, `import-csv`/`import-pdf`, `review-queue`, `lead-sheet`, `1099-nec`, `packet`) run via the `local-cpa smb` CLI and `local-cpa web` (which also binds 7 read-only `SMB_ASK_TOOLS` server-side); `local-cpa-mcp` exposes the 38 standalone calculator, ledger, RAG, and audit tools listed below.
+> **Tool-surface note for agents:** Multi-client SMB write-up runs across `localcpa web` (which binds 8 read-only `SMB_ASK_TOOLS` server-side), the `localcpa smb` CLI, and `localcpa mcp --profile smb-agent` (22 tiered tools); default `localcpa-mcp` (`--profile core`) exposes the 38 standalone calculator, ledger, RAG, and audit tools listed below.
 
 <details>
 <summary><b>View CLI &amp; MCP Command Examples</b></summary>
 
 ```bash
 # Small Business CPA catch-up write-up workflow (Tier 0 — zero LLM required)
-local-cpa smb init-client --slug acme-2026 --name "Acme Plumbing LLC" --tax-year 2026 --status mfj --industry "Plumbing"
-local-cpa smb add-account --slug acme-2026 --code 1010 --name "Chase Checking" --kind checking --sign positive_inflow --opening 10000.00 --opening-date 2026-01-01
-local-cpa smb import-csv --slug acme-2026 --account-id 1 jan_checking.csv --opening 10000.00 --closing 12450.75
-local-cpa smb classify --slug acme-2026                         # optional: local Ollama (127.0.0.1 only)
-local-cpa smb review-queue --slug acme-2026 --status needs_review --compact
-local-cpa smb approve --slug acme-2026 --txn-ids 1,2 --account 6220 --create-rule --rule-scope firm
-local-cpa smb split --slug acme-2026 --txn-id 4 --lines '[{"account_code":"4010","amount":"1000.00"},{"account_code":"6272","amount":"-29.00"}]'
-local-cpa smb approve-transfer --slug acme-2026 --txn-id 5 --paired-txn-id 12
-local-cpa smb owner-draw --slug acme-2026 --txn-ids 3
-local-cpa smb post-ready --slug acme-2026
-local-cpa smb reconcile --slug acme-2026 --account-id 1 --start-date 2026-01-01 --end-date 2026-01-31 --opening 10000.00 --closing 12450.75 --finalize
-local-cpa smb lead-sheet --slug acme-2026 --tax-year 2026       # Schedule C / 1120-S / 1065 / Schedule E
-local-cpa smb 1099-nec --slug acme-2026 --tax-year 2026
-local-cpa smb 1040-es --slug acme-2026 --tax-year 2026
-local-cpa smb packet --slug acme-2026 --tax-year 2026
+localcpa smb init-client --slug acme-2026 --name "Acme Plumbing LLC" --tax-year 2026 --status mfj --industry "Plumbing"
+localcpa smb add-account --slug acme-2026 --code 1010 --name "Chase Checking" --kind checking --sign positive_inflow --opening 10000.00 --opening-date 2026-01-01
+localcpa smb import-csv --slug acme-2026 --account-id 1 jan_checking.csv --opening 10000.00 --closing 12450.75
+localcpa smb classify --slug acme-2026                         # optional: local Ollama (127.0.0.1 only)
+localcpa smb review-queue --slug acme-2026 --status needs_review --compact
+localcpa smb approve --slug acme-2026 --txn-ids 1,2 --account 6220 --create-rule --rule-scope firm
+localcpa smb split --slug acme-2026 --txn-id 4 --lines '[{"account_code":"4010","amount":"1000.00"},{"account_code":"6272","amount":"-29.00"}]'
+localcpa smb approve-transfer --slug acme-2026 --txn-id 5 --paired-txn-id 12
+localcpa smb owner-draw --slug acme-2026 --txn-ids 3
+localcpa smb post-ready --slug acme-2026
+localcpa smb reconcile --slug acme-2026 --account-id 1 --start-date 2026-01-01 --end-date 2026-01-31 --opening 10000.00 --closing 12450.75 --finalize
+localcpa smb lead-sheet --slug acme-2026 --tax-year 2026       # Schedule C / 1120-S / 1065 / Schedule E
+localcpa smb 1099-nec --slug acme-2026 --tax-year 2026
+localcpa smb 1040-es --slug acme-2026 --tax-year 2026
+localcpa smb packet --slug acme-2026 --tax-year 2026
 
 # Institutional GASB / Single Audit / GAAP calculators & fund ledger
-local-cpa calc run calc_single_audit --json '{"total_federal_awards": 30000000, "low_risk_auditee": true}'
-local-cpa ledger init --template gasb-municipal
-local-cpa ledger budget --date 2026-07-01 --fund GF --est-rev 5000000 --approp 4800000
-local-cpa ledger verify-chain
-local-cpa rag fetch-public --html-only
+localcpa calc run calc_single_audit --json '{"total_federal_awards": 30000000, "low_risk_auditee": true}'
+localcpa ledger init --template gasb-municipal
+localcpa ledger budget --date 2026-07-01 --fund GF --est-rev 5000000 --approp 4800000
+localcpa ledger verify-chain
+localcpa rag fetch-public --html-only
 
 # MCP setup & diagnostics (cloud MCP clients require explicit --acknowledge-cloud-egress)
-local-cpa setup --client omp
-local-cpa setup --client claude --dry-run
-local-cpa doctor
+localcpa setup --client omp
+localcpa setup --client claude --dry-run
+localcpa doctor
 ```
 
 </details>
@@ -278,9 +278,9 @@ local-cpa doctor
 
 ## Privacy & Security Architecture
 
-- **Strict Loopback & Zero-CDN Web UI:** `local-cpa web` binds strictly to `127.0.0.1`, serves local static assets under a strict CSP with zero `'unsafe-inline'`, validates `Host`/`Origin` + `X-LocalCPA-Token`, caps JSON at `1 MiB` and CSV/PDF uploads at `25 MiB`, and confines every workspace via validated `workspace_slug`.
+- **Strict Loopback & Zero-CDN Web UI:** `localcpa web` binds strictly to `127.0.0.1`, serves local static assets under a strict CSP with zero `'unsafe-inline'`, validates `Host`/`Origin` + `X-LocalCPA-Token`, caps JSON at `1 MiB` and CSV/PDF uploads at `25 MiB`, and confines every workspace via validated `workspace_slug`.
 - **Proxy-Free, Redirect-Blocked Loopback LLM Guard:** `/api/chat`, `classifier.py`, and Vision OCR resolve DNS strictly to loopback IPs (`127.0.0.1` / `::1`), bypass `http_proxy`/`https_proxy`, and block HTTP redirects.
-- **`IRC § 7216` Cloud MCP Disclosure Guard:** `local-cpa setup --client claude|cursor` blocks config writes unless `--acknowledge-cloud-egress` is passed; `local-cpa-mcp` defaults to read-only ledger writes (`--allow-direct-post` required to enable writes).
+- **`IRC § 7216` Cloud MCP Disclosure Guard:** `localcpa setup --client claude|cursor` blocks config writes unless `--acknowledge-cloud-egress` is passed; `localcpa-mcp` defaults to read-only ledger writes (`--allow-direct-post` required to enable writes).
 - **Tamper-Evident Append-Only Ledger (Schema v2 + SMB v1 Sidecar):** SQLite `BEFORE UPDATE`/`BEFORE DELETE` triggers protect journal entries, bank transactions, reconciliations, review events, and `hard_lock` period locks; `BEGIN IMMEDIATE` + `UNIQUE(prev_hash)` prevents chain forks; `0600` file permissions + optional keyed `hmac-sha256` (`LOCAL_CPA_HMAC_KEY`).
 
 ---

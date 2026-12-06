@@ -649,6 +649,9 @@
       const confTxt = g.confidence != null ? " · " + Math.round(Number(g.confidence) * 100) + "%" : "";
 
       let flagsHtml = "";
+      if (g.has_prior_month_drift) {
+        flagsHtml += ' <span class="badge-warn">Drift vs Prior (' + esc(g.prior_posted_account_code || "?") + ")</span>";
+      }
       if (g.has_de_minimis_flag) {
         flagsHtml += ' <span class="badge-warn">$2,500 De Minimis</span>';
       }
@@ -686,6 +689,7 @@
         html += '<tr class="detail-row"><td colspan="7"><table class="detail-table"><thead><tr><th>ID</th><th>Date</th><th>Acct</th><th>Raw Statement Description</th><th class="num">Amount</th><th>Flags / Notes</th><th>Row Actions</th></tr></thead><tbody>';
         (g.transactions || []).forEach((t) => {
           let rowFlags = "";
+          if (t.prior_month_drift) rowFlags += ' <span class="badge-warn">Drift vs ' + esc(t.prior_posted_account_code || "?") + "</span>";
           if (t.de_minimis_flag) rowFlags += ' <span class="badge-warn">&ge;$2,500</span>';
           if (t.within_batch_repeat) rowFlags += ' <span class="badge-info">Repeat #' + esc(t.duplicate_ordinal) + "</span>";
           if (t.paired_bank_txn_id) rowFlags += ' <span class="badge-ok">Paired #' + esc(t.paired_bank_txn_id) + "</span>";
@@ -1565,7 +1569,7 @@
       const st = await api("/api/rag/stats");
       $("rag-stats").textContent = st.exists
         ? "Index ready: " + st.documents + " documents, " + st.chunks + " chunks (" + st.db + ")"
-        : "No index built yet. Run: local-cpa rag fetch-public --html-only";
+        : "No index built yet. Run: localcpa rag fetch-public --html-only";
     } catch (err) {
       $("rag-stats").textContent = "RAG stats error: " + err.message;
     }
@@ -2763,6 +2767,9 @@
   }
 
   function plainGuardrailTitle(g) {
+    if (g.has_prior_month_drift) {
+      return "Coding Drift — Previously Posted to " + (g.prior_posted_account_code || "Another Account");
+    }
     const flags = g.guardrail_flags || [];
     const joined = flags.join(" ").toLowerCase();
     if (joined.includes("de_minimis")) return "Over $2,500 — Capitalize as Equipment or Expense?";

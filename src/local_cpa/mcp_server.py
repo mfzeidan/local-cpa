@@ -52,11 +52,22 @@ LEDGER_WRITE_TOOLS = {
 LEDGER_AND_RAG_TOOLS: List[Dict[str, Any]] = [
     {
         "name": "ledger_init",
-        "description": "Initialize an append-only SQLite double-entry ledger with Commercial US GAAP ('commercial'), GASB Municipal Fund Accounting ('gasb-municipal'), or Small Business Schedule C Cash ('schedule-c-cash') chart of accounts.",
+        "description": "Initialize an append-only SQLite double-entry ledger with Commercial US GAAP ('commercial'), GASB Municipal Fund Accounting ('gasb-municipal'), or Small Business Schedule C / 1120-S / 1065 / Schedule E ('schedule-c-cash', 's-corp-1120s', 'partnership-1065', 'schedule-e-rental') chart of accounts.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "template": {"type": "string", "enum": ["gasb-municipal", "commercial", "schedule-c-cash"], "default": "gasb-municipal"},
+                "template": {
+                    "type": "string",
+                    "enum": [
+                        "gasb-municipal",
+                        "commercial",
+                        "schedule-c-cash",
+                        "s-corp-1120s",
+                        "partnership-1065",
+                        "schedule-e-rental",
+                    ],
+                    "default": "gasb-municipal",
+                },
                 "db_path": {"type": "string", "description": "Optional filename/path strictly inside LOCAL_CPA_HOME"},
             },
         },
@@ -329,8 +340,8 @@ def handle_tool_call(
         if name == "ledger_gasb34_bridge":
             return gasb34_bridge_from_ledger(
                 db,
-                depreciation=float(args.get("depreciation", 0.0)),
-                prior_unavail_inflow=float(args.get("prior_unavail_inflow", 0.0)),
+                depreciation=args.get("depreciation", "0"),
+                prior_unavail_inflow=args.get("prior_unavail_inflow", "0"),
                 start_date=args.get("start_date"),
                 end_date=args.get("end_date"),
             )
@@ -524,12 +535,12 @@ def handle_jsonrpc_message(
 
 def main(argv: Optional[List[str]] = None) -> None:
     raw_argv = list(sys.argv[1:]) if argv is None else list(argv)
-    # When launched via `local-cpa mcp`, sys.argv[1] is the parent subcommand "mcp"
+    # When launched via `localcpa mcp`, sys.argv[1] is the parent subcommand "mcp"
     if argv is None and raw_argv and raw_argv[0] == "mcp":
         raw_argv = raw_argv[1:]
 
     parser = argparse.ArgumentParser(
-        prog="local-cpa-mcp",
+        prog="localcpa-mcp",
         description=(
             "LocalCPA JSON-RPC 2.0 MCP server (stdio or Streamable HTTP; "
             "read-only ledger writes by default, opt-in zero-screen SMB agent mode)."
@@ -576,7 +587,13 @@ def main(argv: Optional[List[str]] = None) -> None:
         "--generate-token",
         action="store_true",
         default=False,
-        help="Auto-generate a random 256-bit Bearer token for --transport http and print it to stderr.",
+        help="Auto-generate a random 256-bit Bearer token for --transport http (default unless --allow-unauthenticated-loopback is set).",
+    )
+    parser.add_argument(
+        "--allow-unauthenticated-loopback",
+        action="store_true",
+        default=False,
+        help="Disable automatic Bearer token generation on 127.0.0.1 for --transport http (not recommended).",
     )
     parser.add_argument(
         "--inbox-dir",
@@ -611,11 +628,19 @@ def main(argv: Optional[List[str]] = None) -> None:
         from .agent_mcp import serve_mcp_http
 
         token = parsed.bearer_token or os.environ.get("LOCAL_CPA_MCP_TOKEN", "").strip() or None
-        if parsed.generate_token and not token:
+        if not token and (parsed.generate_token or not parsed.allow_unauthenticated_loopback):
             token = secrets.token_urlsafe(32)
             print(f"Generated LocalCPA MCP Bearer token: {token}", file=sys.stderr, flush=True)
         print(
-            f"Grok CLI / Bot setup: grok mcp add --transport http local-cpa http://{parsed.host}:{parsed.port}/mcp",
+            "IRC § 7216 Privacy Notice: Sending identifiable client Tax Return Information to any cloud LLM "
+            "(Grok Bot, Claude, ChatGPT) triggers standalone written taxpayer consent (Rev. Proc. 2013-14). "
+            "Use local 127.0.0.1 models (Ollama / llama.cpp) for zero-consent CPA firm work.",
+            file=sys.stderr,
+            flush=True,
+        )
+        auth_flag = f' --header "Authorization: Bearer {token}"' if token else ""
+        print(
+            f"Grok CLI / Bot setup: grok mcp add --transport http{auth_flag} localcpa http://{parsed.host}:{parsed.port}/mcp",
             file=sys.stderr,
             flush=True,
         )

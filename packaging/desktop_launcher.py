@@ -34,7 +34,31 @@ def find_available_port(preferred: int = 8742, host: str = "127.0.0.1") -> int:
     return preferred
 
 
+_CLI_SUBCOMMANDS = frozenset({
+    "mcp",
+    "smb",
+    "ledger",
+    "setup",
+    "doctor",
+    "prompt",
+    "web",
+    "calc",
+    "intake",
+    "audit",
+    "rag",
+    "chat",
+    "eval",
+    "serve",
+    "demo",
+})
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] in _CLI_SUBCOMMANDS:
+        from local_cpa.cli import main as cli_main
+        return cli_main(raw_argv)
+
     parser = argparse.ArgumentParser(
         prog="LocalCPA",
         description=f"LocalCPA Desktop Workbench v{__version__} (100% Local · 127.0.0.1 Only)",
@@ -43,7 +67,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--data-dir", type=Path, default=None, help="Override ~/.local-cpa data directory")
     parser.add_argument("--no-browser", action="store_true", help="Do not auto-open the system browser")
     parser.add_argument("--check-only", action="store_true", help="Verify server startup on 127.0.0.1 and exit immediately")
-    args = parser.parse_args(argv)
+    args = parser.parse_args(raw_argv)
 
     host = "127.0.0.1"
     port = find_available_port(args.port, host=host)

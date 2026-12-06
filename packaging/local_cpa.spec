@@ -13,6 +13,7 @@ Design invariants:
 """
 from __future__ import annotations
 
+import importlib.util
 import sys
 from pathlib import Path
 
@@ -41,9 +42,25 @@ excludes = [
     "pandas",
     "scipy",
     "matplotlib",
-    "PIL",
     "fitz",
     "pymupdf",
+]
+# Only exclude Pillow when optional MIT pdfplumber is not installed in the build env
+if importlib.util.find_spec("pdfplumber") is None:
+    excludes.append("PIL")
+
+hiddenimports = [
+    "local_cpa",
+    "local_cpa.web",
+    "local_cpa.cli",
+    "local_cpa.mcp_server",
+    "local_cpa.agent_mcp",
+    "local_cpa.xlsx_export",
+    "local_cpa.pdf_intake",
+    "local_cpa.receipt_ocr",
+    "local_cpa.receipts",
+    "local_cpa.csv_formats",
+    "local_cpa.setup_wizard",
 ]
 
 a = Analysis(  # noqa: F821
@@ -51,7 +68,7 @@ a = Analysis(  # noqa: F821
     pathex=[str(SRC)],
     binaries=[],
     datas=datas,
-    hiddenimports=["local_cpa", "local_cpa.web", "local_cpa.cli"],
+    hiddenimports=hiddenimports,
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

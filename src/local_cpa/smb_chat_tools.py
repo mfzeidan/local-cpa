@@ -2,7 +2,7 @@
 Scoped Small-Model (4B–8B) SMB Ask Toolbelt & 1-Click Demo Client Seeder for LocalCPA v0.3+.
 
 Design goals:
-  - Compact read-only toolbelt (`SMB_ASK_TOOLS`): 7 focused tool schemas (<900 tokens total)
+  - Compact read-only toolbelt (`SMB_ASK_TOOLS`): 8 focused tool schemas (<900 tokens total)
     so 4B–8B local models (Qwen3 4B/8B, Llama 3 8B, etc.) keep their context clean and
     call exact deterministic Python tools instead of doing mental math.
   - Strict server-side confinement: the active `slug` and `data_dir` are ALWAYS bound by
@@ -60,7 +60,7 @@ from .workspaces import (
     validate_workspace_slug,
 )
 
-# 7 compact read-only OpenAI function-calling tool schemas (<900 tokens total).
+# 8 compact read-only OpenAI function-calling tool schemas (<900 tokens total).
 # Note: `slug` and `db_path` are NEVER exposed to the LLM; they are injected server-side.
 SMB_ASK_TOOLS: List[Dict[str, Any]] = [
     {
@@ -542,6 +542,8 @@ def _compact_1040_es(raw: Dict[str, Any]) -> Dict[str, Any]:
         "banner": raw.get("banner"),
         "slug": raw.get("slug"),
         "tax_year": raw.get("tax_year"),
+        "entity_type": raw.get("entity_type"),
+        "tax_form": raw.get("tax_form"),
         "filing_status": raw.get("filing_status"),
         "authority": raw.get("authority"),
         "ytd_schedule_c_profit": raw.get("ytd_schedule_c_profit_formatted"),
@@ -562,6 +564,7 @@ def _compact_1040_es(raw: Dict[str, Any]) -> Dict[str, Any]:
         "payments_made": raw.get("payments_made_formatted"),
         "remaining_due": raw.get("remaining_due_formatted"),
         "overpayment": raw.get("overpayment_formatted"),
+        "advisories": raw.get("advisories") or [],
         "scope_limitations": raw.get("scope_limitations"),
     }
 
@@ -644,7 +647,7 @@ def dispatch_smb_ask_tool(
     rag_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """
-    Execute one of the 7 read-only `SMB_ASK_TOOLS` strictly bound to `slug` and `data_dir`.
+    Execute one of the 8 read-only `SMB_ASK_TOOLS` strictly bound to `slug` and `data_dir`.
     Any model-supplied `slug` or `db_path` inside `args` is unconditionally ignored/stripped.
     """
     clean_slug = validate_workspace_slug(slug)
@@ -814,6 +817,26 @@ def _reset_workspace_if_requested(slug: str, overwrite: bool, data_dir: Optional
     if not overwrite:
         raise ValueError(
             f"Workspace '{paths.slug}' already exists. Pass overwrite=True to replace it."
+        )
+
+    # Safety guard: NEVER allow `seed_demo_workspace(overwrite=True)` to delete a real client vault!
+    is_confirmed_demo = paths.slug == "apex-plumbing-demo"
+    if not is_confirmed_demo and paths.books_db.is_file():
+        con = open_workspace_ledger(paths.slug, data_dir=data_dir)
+        try:
+            row = con.execute(
+                "SELECT value FROM ext_meta WHERE key = 'is_demo'"
+            ).fetchone()
+            is_confirmed_demo = bool(row and str(row[0]).strip() == "1")
+        except Exception:
+            is_confirmed_demo = False
+        finally:
+            con.close()
+
+    if not is_confirmed_demo:
+        raise ValueError(
+            f"Safety guard: refusing to overwrite non-demo client workspace '{paths.slug}'. "
+            "seed_demo overwrite is strictly restricted to 'apex-plumbing-demo' or demo-flagged workspaces."
         )
 
     if paths.root_dir.exists():
@@ -1007,6 +1030,9 @@ def seed_demo_workspace(
         con.execute("BEGIN IMMEDIATE")
         in_tx = True
         ensure_smb_schema(con)
+        con.execute(
+            "INSERT OR REPLACE INTO ext_meta(key, value) VALUES ('is_demo', '1')"
+        )
         con.execute(
             """
             INSERT OR REPLACE INTO tax_profile(

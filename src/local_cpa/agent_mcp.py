@@ -30,10 +30,11 @@ from __future__ import annotations
 
 import base64
 import binascii
+from collections import OrderedDict
 import hmac
-import inspect
 import ipaddress
 import json
+import re
 import secrets
 import sys
 import urllib.parse
@@ -58,7 +59,9 @@ from .packet import (
     _render_entity_lead_sheet_md,
     _render_pnl_md,
     build_year_end_packet,
+    get_close_readiness,
 )
+from .pdf_intake import import_bank_pdf
 from .receipts import (
     DEFAULT_MATCH_WINDOW_DAYS,
     MAX_RECEIPT_BYTES,
@@ -89,6 +92,7 @@ from .review import (
     exclude_duplicate,
     flag_ask_client,
     get_review_queue,
+    import_ask_client_answers,
     list_rules,
     list_vendors,
     mark_owner_draw,
@@ -108,21 +112,26 @@ from .schema_smb import (
     set_workspace_policy,
 )
 from .smb_chat_tools import seed_demo_workspace
-from .smb_intake import import_bank_csv, list_import_batches
+from .smb_intake import import_bank_csv, import_bank_feed_json, list_import_batches
 from .tax_1099 import compute_1099_nec_worksheet, export_ask_client_sheet
 from .workspaces import (
     VALID_BANK_KINDS,
     VALID_FILING_STATUSES,
     VALID_SIGN_CONVENTIONS,
+    _UNSET,
     add_bank_account,
+    add_est_tax_payment,
     create_workspace,
+    get_tax_profile,
     get_workspace,
     list_bank_accounts,
     list_workspaces,
     open_workspace_ledger_ro,
     resolve_workspace_paths,
+    upsert_tax_profile,
     validate_workspace_slug,
 )
+from .xlsx_export import export_workpapers_xlsx
 
 # =============================================================================
 # Constants & Safety Tiers
@@ -142,6 +151,7 @@ VALID_REPORT_TYPES: FrozenSet[str] = frozenset(
         "cash_flow",
         "1099_nec",
         "1040_es",
+        "tax_profile",
         "ask_client_sheet",
         "gl_detail",
     }
@@ -154,6 +164,7 @@ VALID_TRIAGE_ACTIONS: FrozenSet[str] = frozenset(
         "split",
         "ask_client",
         "resolve_answer",
+        "import_client_answers",
         "exclude_duplicate",
     }
 )
@@ -346,6 +357,7 @@ _TIER_A_TOOL_DEFS: List[Dict[str, Any]] = [
                         "cash_flow",
                         "1099_nec",
                         "1040_es",
+                        "tax_profile",
                         "ask_client_sheet",
                         "gl_detail",
                     ],
@@ -527,6 +539,7 @@ _TIER_B_TOOL_DEFS: List[Dict[str, Any]] = [
                         "split",
                         "ask_client",
                         "resolve_answer",
+                        "import_client_answers",
                         "exclude_duplicate",
                     ],
                 },
@@ -555,6 +568,13 @@ _TIER_B_TOOL_DEFS: List[Dict[str, Any]] = [
                 },
                 "question": {"type": "string", "description": "Required for ask_client."},
                 "answer": {"type": "string", "description": "Required for resolve_answer."},
+                "csv_text": {"type": "string", "description": "For import_client_answers: CSV text exported from ask_client_sheet with client answers filled in."},
+                "file_path": {"type": "string", "description": "For import_client_answers: CSV file path strictly inside inbox_dir."},
+                "answers": {
+                    "type": "array",
+                    "description": "For import_client_answers: array of {bank_txn_id, answer, target_account_code?, vendor_id?} objects.",
+                    "items": {"type": "object"},
+                },
                 "reason": {"type": "string", "description": "Required for exclude_duplicate."},
                 "actor": {"type": "string", "default": "agent", "description": "Audit trail actor attribution (default 'agent')."},
             },
@@ -585,14 +605,15 @@ _TIER_B_TOOL_DEFS: List[Dict[str, Any]] = [
     },
     {
         "name": "smb_export_packet",
-        "description": "[Tier B · Confined Export] Build the deterministic Year-End CPA Workpaper Packet (.zip + SHA-256 MANIFEST.json) strictly confined inside books/<slug>/exports/.",
+        "description": "[Tier B · Confined Export] Build the deterministic Year-End CPA Workpaper Packet (.zip + 10_WORKPAPERS.xlsx + SHA-256 MANIFEST.json) or standalone .xlsx workbook strictly confined inside books/<slug>/exports/.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "slug": {"type": "string", "description": "Client workspace slug."},
                 "tax_year": {"type": "integer", "description": "Tax year (defaults to workspace tax_year or 2026)."},
+                "format": {"type": "string", "enum": ["zip", "xlsx"], "default": "zip", "description": "Export full .zip binder (default, includes 10_WORKPAPERS.xlsx) or standalone .xlsx workbook."},
                 "require_ready": {"type": "boolean", "default": False, "description": "When true, raises an error if any open close blockers remain."},
-                "filename": {"type": "string", "description": "Optional .zip basename strictly inside books/<slug>/exports/ (no path separators)."},
+                "filename": {"type": "string", "description": "Optional .zip/.xlsx basename strictly inside books/<slug>/exports/ (no path separators)."},
             },
             "required": ["slug"],
             "additionalProperties": False,
@@ -671,15 +692,32 @@ _TIER_C_TOOL_DEFS: List[Dict[str, Any]] = [
     },
     {
         "name": "smb_set_policy",
-        "description": "[Tier C · Requires allow_ledger_writes] Toggle workspace require_two_step_signoff policy (enforcing distinct preparer vs. reviewer before posting and final reconciliation).",
+        "description": "[Tier C · Requires allow_ledger_writes] Configure workspace sign-off policy (`require_two_step_signoff`), client `tax_profile` (`is_sstb`, `prior_year_tax_cents`, `prior_year_agi_cents`, `w2_wages_cents`, `filing_status`), or `est_tax_payment`.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "slug": {"type": "string", "description": "Client workspace slug."},
                 "require_two_step_signoff": {"type": "boolean"},
+                "tax_year": {"type": "integer"},
+                "filing_status": {"type": "string", "enum": sorted(VALID_FILING_STATUSES)},
+                "prior_year_tax_cents": {"type": "integer"},
+                "prior_year_agi_cents": {"type": "integer"},
+                "w2_wages_cents": {"type": "integer"},
+                "is_sstb": {"type": ["boolean", "null"]},
+                "est_tax_payment": {
+                    "type": "object",
+                    "properties": {
+                        "quarter": {"type": "integer", "enum": [1, 2, 3, 4]},
+                        "paid_date": {"type": "string"},
+                        "amount_cents": {"type": "integer"},
+                        "jurisdiction": {"type": "string", "default": "federal"},
+                        "reference": {"type": "string", "default": ""},
+                    },
+                    "required": ["quarter", "paid_date", "amount_cents"],
+                },
                 "actor": {"type": "string", "default": "cpa"},
             },
-            "required": ["slug", "require_two_step_signoff"],
+            "required": ["slug"],
             "additionalProperties": False,
         },
     },
@@ -783,8 +821,9 @@ CPA workpaper engine for Small Business CPAs (`IRC § 7216`-safe, local-first).
 
 
 def load_zero_screen_playbook() -> str:
-    """Load `skills/local-cpa-agent/SKILL.md` if present, else return the built-in playbook."""
+    """Load packaged `prompts/zero_screen_skill.md` or `skills/local-cpa-agent/SKILL.md`, else built-in."""
     candidates = (
+        Path(__file__).resolve().parent / "prompts" / "zero_screen_skill.md",
         Path(__file__).resolve().parents[2] / "skills" / "local-cpa-agent" / "SKILL.md",
         Path.cwd() / "skills" / "local-cpa-agent" / "SKILL.md",
     )
@@ -972,161 +1011,6 @@ def _workspace_default_tax_year(slug: str, data_dir: Optional[Path]) -> int:
     return 2026
 
 
-def _fallback_close_readiness(
-    slug: str,
-    *,
-    tax_year: int,
-    chain: Dict[str, Any],
-    data_dir: Optional[Path],
-) -> Dict[str, Any]:
-    """Read-only close-readiness fallback if `packet.get_close_readiness` is not present."""
-    start_date = f"{tax_year}-01-01"
-    end_date = f"{tax_year}-12-31"
-    con = open_workspace_ledger_ro(slug, data_dir=data_dir)
-    try:
-        smb = has_smb_schema(con)
-        needs_review = 0
-        ready_unposted = 0
-        ask_client = 0
-        unreconciled = 0
-        reconciled = 0
-        if smb:
-            needs_review = int(
-                con.execute(
-                    """
-                    SELECT COUNT(*) FROM txn_review tr
-                    JOIN bank_txns bt ON bt.id = tr.bank_txn_id
-                    WHERE tr.status = 'needs_review' AND bt.txn_date >= ? AND bt.txn_date <= ?
-                    """,
-                    (start_date, end_date),
-                ).fetchone()[0]
-            )
-            ready_unposted = int(
-                con.execute(
-                    """
-                    SELECT COUNT(*) FROM txn_review tr
-                    JOIN bank_txns bt ON bt.id = tr.bank_txn_id
-                    WHERE tr.status = 'ready' AND bt.txn_date >= ? AND bt.txn_date <= ?
-                    """,
-                    (start_date, end_date),
-                ).fetchone()[0]
-            )
-            ask_client = int(
-                con.execute(
-                    """
-                    SELECT COUNT(*) FROM txn_review tr
-                    JOIN bank_txns bt ON bt.id = tr.bank_txn_id
-                    WHERE tr.status = 'ask_client' AND bt.txn_date >= ? AND bt.txn_date <= ?
-                    """,
-                    (start_date, end_date),
-                ).fetchone()[0]
-            )
-            unreconciled = int(
-                con.execute(
-                    """
-                    SELECT COUNT(*) FROM import_batches ib
-                    WHERE ib.period_end >= ? AND ib.period_start <= ?
-                      AND NOT EXISTS (
-                          SELECT 1 FROM recon_statements rs
-                          WHERE rs.status = 'reconciled'
-                            AND (
-                                rs.batch_id = ib.id
-                                OR (
-                                    rs.bank_account_id = ib.bank_account_id
-                                    AND rs.period_start = ib.period_start
-                                    AND rs.period_end = ib.period_end
-                                )
-                            )
-                      )
-                    """,
-                    (start_date, end_date),
-                ).fetchone()[0]
-            )
-            reconciled = int(
-                con.execute(
-                    """
-                    SELECT COUNT(*) FROM recon_statements rs
-                    WHERE rs.status = 'reconciled'
-                      AND rs.period_end >= ? AND rs.period_start <= ?
-                    """,
-                    (start_date, end_date),
-                ).fetchone()[0]
-            )
-    finally:
-        con.close()
-
-    reasons: List[str] = []
-    if not chain.get("valid"):
-        reasons.append("hash_chain_invalid")
-    if needs_review > 0:
-        reasons.append(f"needs_review_txns:{needs_review}")
-    if ready_unposted > 0:
-        reasons.append(f"ready_unposted_txns:{ready_unposted}")
-    if ask_client > 0:
-        reasons.append(f"open_ask_client:{ask_client}")
-    if unreconciled > 0:
-        reasons.append(f"unreconciled_batches:{unreconciled}")
-    verdict = "READY" if not reasons else "EXCEPTIONS_OPEN"
-    return {
-        "slug": slug,
-        "tax_year": tax_year,
-        "readiness_verdict": verdict,
-        "readiness_reasons": reasons,
-        "ready": verdict == "READY",
-        "blockers": {
-            "needs_review_count": needs_review,
-            "ready_unposted_count": ready_unposted,
-            "ask_client_count": ask_client,
-            "unreconciled_batches_count": unreconciled,
-            "reconciled_statements_count": reconciled,
-        },
-    }
-
-
-def _invoke_import_bank_feed_json(
-    slug: str,
-    bank_account_id: int,
-    transactions: List[Dict[str, Any]],
-    *,
-    source_name: str,
-    opening_balance_cents: Optional[int],
-    closing_balance_cents: Optional[int],
-    period_start: Optional[str],
-    period_end: Optional[str],
-    run_transfer_pairing: bool,
-    data_dir: Optional[Path],
-) -> Dict[str, Any]:
-    """Invoke `local_cpa.smb_intake.import_bank_feed_json` matching its exact keyword parameters."""
-    try:
-        from .smb_intake import import_bank_feed_json
-    except ImportError as exc:
-        raise RuntimeError(
-            "Structured JSON feed intake (`local_cpa.smb_intake.import_bank_feed_json`) is not available."
-        ) from exc
-
-    sig = inspect.signature(import_bank_feed_json)
-    params = sig.parameters
-    kwargs: Dict[str, Any] = {}
-    if "source_name" in params:
-        kwargs["source_name"] = source_name
-    elif "filename" in params:
-        kwargs["filename"] = source_name
-    if "opening_balance_cents" in params:
-        kwargs["opening_balance_cents"] = opening_balance_cents
-    if "closing_balance_cents" in params:
-        kwargs["closing_balance_cents"] = closing_balance_cents
-    if "period_start" in params:
-        kwargs["period_start"] = period_start
-    if "period_end" in params:
-        kwargs["period_end"] = period_end
-    if "run_transfer_pairing" in params:
-        kwargs["run_transfer_pairing"] = run_transfer_pairing
-    if "data_dir" in params:
-        kwargs["data_dir"] = data_dir
-
-    return import_bank_feed_json(slug, bank_account_id, transactions, **kwargs)
-
-
 # =============================================================================
 # Unified SMB Agent Tool Dispatcher (`handle_smb_agent_tool_call`)
 # =============================================================================
@@ -1195,17 +1079,7 @@ def handle_smb_agent_tool_call(
         finally:
             con.close()
 
-        try:
-            from .packet import get_close_readiness as _get_close_readiness
-        except ImportError:
-            _get_close_readiness = None
-
-        if _get_close_readiness is not None:
-            close_readiness = _get_close_readiness(slug, tax_year=ty, data_dir=data_dir)
-        else:
-            close_readiness = _fallback_close_readiness(
-                slug, tax_year=ty, chain=chain, data_dir=data_dir
-            )
+        close_readiness = get_close_readiness(slug, tax_year=ty, data_dir=data_dir)
 
         return {
             "slug": slug,
@@ -1272,6 +1146,8 @@ def handle_smb_agent_tool_call(
                     "reason": g["reason"],
                     "guardrail_flags": g["guardrail_flags"],
                     "has_de_minimis_flag": g["has_de_minimis_flag"],
+                    "prior_posted_account_code": g.get("prior_posted_account_code"),
+                    "has_prior_month_drift": bool(g.get("has_prior_month_drift", False)),
                     "paired_count": g["paired_count"],
                     "prepared_by": g.get("prepared_by", ""),
                     "reviewed_by": g.get("reviewed_by", ""),
@@ -1284,6 +1160,7 @@ def handle_smb_agent_tool_call(
             "compact": True,
             "counts_by_status": queue.get("counts_by_status") or {},
             "require_two_step_signoff": bool(queue.get("require_two_step_signoff", False)),
+            "drift_group_count": int(queue.get("drift_group_count", 0)),
             "total_groups": len(compact_groups),
             "groups": compact_groups,
         }
@@ -1450,6 +1327,10 @@ def handle_smb_agent_tool_call(
             )
             return {"report_type": rtype, **res}
 
+        if rtype == "tax_profile":
+            res = get_tax_profile(slug, tax_year=ty, data_dir=data_dir)
+            return {"report_type": rtype, "slug": slug, **res}
+
         if rtype == "ask_client_sheet":
             eff_fmt = raw_fmt if raw_fmt in ("markdown", "md", "csv") else "markdown"
             content = export_ask_client_sheet(slug, fmt=eff_fmt, data_dir=data_dir)
@@ -1483,6 +1364,11 @@ def handle_smb_agent_tool_call(
         if seed_demo:
             demo_slug = str(args.get("slug") or "apex-plumbing-demo").strip() or "apex-plumbing-demo"
             overwrite = to_bool(args.get("overwrite", False))
+            if overwrite and not allow_ledger_writes:
+                raise PermissionError(
+                    "Tier B safety guard: overwriting an existing demo workspace is disabled "
+                    "unless --allow-direct-post (LOCAL_CPA_MCP_ALLOW_WRITES=1) is enabled."
+                )
             auto_post = to_bool(args.get("auto_post_core", True))
             return seed_demo_workspace(
                 slug=demo_slug,
@@ -1556,7 +1442,7 @@ def handle_smb_agent_tool_call(
             if not isinstance(txns, list):
                 raise ValueError("transactions must be a JSON array of transaction objects.")
             src_name = str(args.get("source_name") or args.get("filename") or "agent_feed.json").strip()
-            return _invoke_import_bank_feed_json(
+            return import_bank_feed_json(
                 slug,
                 ba_id,
                 txns,
@@ -1626,11 +1512,25 @@ def handle_smb_agent_tool_call(
                 raise ValueError(
                     "JSON feed file must contain a transaction array or an object with a 'transactions' array."
                 )
-            return _invoke_import_bank_feed_json(
+            return import_bank_feed_json(
                 slug,
                 ba_id,
                 file_txns,
                 source_name=eff_name or resolved_file.name,
+                opening_balance_cents=open_cents,
+                closing_balance_cents=close_cents,
+                period_start=p_start,
+                period_end=p_end,
+                run_transfer_pairing=run_pairing,
+                data_dir=data_dir,
+            )
+
+        if resolved_file.suffix.lower() == ".pdf" or raw_bytes.startswith(b"%PDF-"):
+            return import_bank_pdf(
+                slug,
+                ba_id,
+                raw_bytes,
+                filename=eff_name or resolved_file.name,
                 opening_balance_cents=open_cents,
                 closing_balance_cents=close_cents,
                 period_start=p_start,
@@ -1853,6 +1753,29 @@ def handle_smb_agent_tool_call(
             )
             return {"action": action, **res}
 
+        if action == "import_client_answers":
+            has_csv = args.get("csv_text") is not None
+            has_path = args.get("file_path") is not None
+            has_ans = args.get("answers") is not None
+            if sum([has_csv, has_path, has_ans]) != 1:
+                raise ValueError(
+                    "Provide exactly one of 'csv_text', 'file_path' (inside inbox_dir), or 'answers' for action='import_client_answers'."
+                )
+            csv_txt: Optional[str] = None
+            if has_csv:
+                csv_txt = str(args["csv_text"])
+            elif has_path:
+                resolved_csv = _resolve_confined_inbox_file(args["file_path"], inbox_dir)
+                csv_txt = resolved_csv.read_text(encoding="utf-8-sig")
+            res = import_ask_client_answers(
+                slug,
+                csv_text=csv_txt,
+                answers=args.get("answers") if has_ans else None,
+                actor=actor,
+                data_dir=data_dir,
+            )
+            return {"action": action, **res}
+
         # exclude_duplicate
         ids = _extract_txn_ids(args)
         reason = str(args.get("reason") or "").strip()
@@ -1896,6 +1819,28 @@ def handle_smb_agent_tool_call(
         if ty is None:
             ty = _workspace_default_tax_year(slug, data_dir)
         req_ready = to_bool(args.get("require_ready", False))
+        exp_fmt = str(args.get("format") or "zip").strip().lower()
+        if exp_fmt == "xlsx":
+            raw_fn = args.get("filename")
+            if raw_fn is not None and not str(raw_fn).lower().endswith(".xlsx"):
+                raw_fn = f"{raw_fn}.xlsx"
+            paths = resolve_workspace_paths(slug, data_dir=data_dir)
+            if raw_fn:
+                leaf = Path(str(raw_fn)).name
+                if leaf != str(raw_fn) or "/" in str(raw_fn) or "\\" in str(raw_fn) or ".." in leaf:
+                    raise PermissionError(f"Invalid export filename: {raw_fn!r}")
+                xlsx_dest = (paths.exports_dir / leaf).resolve()
+                xlsx_dest.relative_to(paths.exports_dir.resolve())
+            else:
+                xlsx_dest = paths.exports_dir / f"{paths.slug}_ty{ty}_workpapers.xlsx"
+            if req_ready:
+                rchk = get_close_readiness(slug, tax_year=ty, data_dir=data_dir)
+                if not rchk["ready"]:
+                    raise ValueError(
+                        f"Year-end workpapers for '{slug}' TY{ty} are {rchk['verdict']}: "
+                        f"{', '.join(rchk['blockers'])}"
+                    )
+            return export_workpapers_xlsx(slug, tax_year=ty, output_path=xlsx_dest, data_dir=data_dir)
         confined_dest = _resolve_confined_export_path(slug, args.get("filename"), data_dir)
         return build_year_end_packet(
             slug,
@@ -1983,15 +1928,57 @@ def handle_smb_agent_tool_call(
         paths = resolve_workspace_paths(slug, data_dir=data_dir)
         if not paths.books_db.is_file():
             raise FileNotFoundError(f"Workspace '{slug}' ledger not found: {paths.books_db}")
-        if "require_two_step_signoff" not in args:
-            raise ValueError("Missing required argument: 'require_two_step_signoff'.")
-        flag = to_bool(args["require_two_step_signoff"])
         actor = str(args.get("actor") or "cpa").strip() or "cpa"
-        return set_workspace_policy(
-            paths.books_db,
-            require_two_step_signoff=flag,
-            actor=actor,
-        )
+        has_signoff = "require_two_step_signoff" in args
+        tax_keys = {"filing_status", "prior_year_tax_cents", "prior_year_agi_cents", "w2_wages_cents", "is_sstb"}
+        has_tax_prof = bool(tax_keys & set(args.keys()))
+        has_est_pmt = args.get("est_tax_payment") is not None
+        if not (has_signoff or has_tax_prof or has_est_pmt):
+            raise ValueError(
+                "Provide at least one of 'require_two_step_signoff', tax_profile fields "
+                "('is_sstb', 'prior_year_tax_cents', 'prior_year_agi_cents', 'w2_wages_cents', 'filing_status'), "
+                "or 'est_tax_payment'."
+            )
+        out: Dict[str, Any] = {"slug": slug}
+        ty = _optional_exact_int(args.get("tax_year"), "tax_year")
+        if ty is None:
+            ty = _workspace_default_tax_year(slug, data_dir)
+        if has_signoff:
+            pol = set_workspace_policy(
+                paths.books_db,
+                require_two_step_signoff=to_bool(args["require_two_step_signoff"]),
+                actor=actor,
+            )
+            out.update(pol)
+        if has_tax_prof:
+            sstb_arg: Any = _UNSET
+            if "is_sstb" in args:
+                sstb_arg = None if args["is_sstb"] is None else to_bool(args["is_sstb"])
+            out["tax_profile"] = upsert_tax_profile(
+                slug,
+                tax_year=ty,
+                filing_status=str(args["filing_status"]) if args.get("filing_status") is not None else None,
+                prior_year_tax_cents=_optional_exact_int(args.get("prior_year_tax_cents"), "prior_year_tax_cents"),
+                prior_year_agi_cents=_optional_exact_int(args.get("prior_year_agi_cents"), "prior_year_agi_cents"),
+                w2_wages_cents=_optional_exact_int(args.get("w2_wages_cents"), "w2_wages_cents"),
+                is_sstb=sstb_arg,
+                data_dir=data_dir,
+            )
+        if has_est_pmt:
+            pmt = args["est_tax_payment"]
+            if not isinstance(pmt, dict):
+                raise ValueError("est_tax_payment must be an object.")
+            out["est_tax_payment"] = add_est_tax_payment(
+                slug,
+                tax_year=ty,
+                quarter=_require_exact_int(pmt.get("quarter"), "est_tax_payment.quarter"),
+                paid_date=str(pmt.get("paid_date") or ""),
+                amount_cents=_require_exact_int(pmt.get("amount_cents"), "est_tax_payment.amount_cents"),
+                jurisdiction=str(pmt.get("jurisdiction") or "federal"),
+                reference=str(pmt.get("reference") or ""),
+                data_dir=data_dir,
+            )
+        return out
 
     raise ValueError(f"Unhandled SMB agent tool: {name!r}")
 
@@ -2233,18 +2220,24 @@ def is_loopback_host(host: str) -> bool:
         return False
 
 
-def _is_allowed_origin(origin: Optional[str]) -> bool:
+MAX_MCP_SESSIONS = 256
+_SAFE_SESSION_RE = re.compile(r"^[A-Za-z0-9_-]{8,128}$")
+
+
+def _is_allowed_origin(origin: Optional[str], allowed_origins: Optional[FrozenSet[str]] = None) -> bool:
     """
-    Validate HTTP `Origin` header for DNS-rebinding / cross-site browser CSRF protection:
+    Validate HTTP `Origin` header for DNS-rebinding & cross-port browser CSRF protection:
       - Missing/empty Origin: allowed (CLI, Grok Bot, curl, native MCP clients).
-      - Loopback http/https Origin (`localhost`, `127.0.0.1`, `[::1]`): allowed.
-      - Any other Origin (including `null` or remote sites): rejected (`403`).
+      - Exact match against `allowed_origins` (bound loopback host:port): allowed.
+      - Any cross-site or cross-port localhost Origin (e.g. `http://localhost:3000`): rejected (`403`).
     """
     if origin is None or not origin.strip():
         return True
-    cleaned = origin.strip()
-    if cleaned.lower() == "null":
+    cleaned = origin.strip().lower()
+    if cleaned == "null":
         return False
+    if allowed_origins is not None:
+        return cleaned in allowed_origins
     parsed = urllib.parse.urlparse(cleaned)
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
         return False
@@ -2258,10 +2251,13 @@ class LocalCPAMcpHttpServer(ThreadingHTTPServer):
     profile: str = "smb-agent"
     smb_enabled: bool = True
     writes_enabled: bool = False
+    allow_lan: bool = False
     tool_count: int = len(SMB_AGENT_MCP_TOOLS)
     bearer_token: str = ""
     max_body_bytes: int = MAX_HTTP_BODY_BYTES
-    sessions: set[str]
+    allowed_hosts: FrozenSet[str] = frozenset()
+    allowed_origins: FrozenSet[str] = frozenset()
+    sessions: "OrderedDict[str, None]"
 
 
 def create_mcp_http_server(
@@ -2331,6 +2327,7 @@ def create_mcp_http_server(
 
     class _McpHttpHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        timeout = 30
 
         def log_message(self, fmt: str, *args: Any) -> None:
             return
@@ -2370,9 +2367,37 @@ def create_mcp_http_server(
                     self.send_header(k, v)
             self.end_headers()
 
+        def _check_host(self) -> bool:
+            srv: LocalCPAMcpHttpServer = self.server  # type: ignore[assignment]
+            host_hdr = (self.headers.get("Host") or "").strip().lower()
+            if not host_hdr:
+                self._send_json(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": None,
+                        "error": {"code": -32003, "message": "Forbidden: missing Host header"},
+                    },
+                    HTTPStatus.FORBIDDEN,
+                )
+                return False
+            if not srv.allow_lan and host_hdr not in srv.allowed_hosts:
+                self._send_json(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": None,
+                        "error": {"code": -32003, "message": f"Forbidden Host: {host_hdr!r}"},
+                    },
+                    HTTPStatus.FORBIDDEN,
+                )
+                return False
+            return True
+
         def _check_origin_and_auth(self) -> bool:
+            if not self._check_host():
+                return False
+            srv: LocalCPAMcpHttpServer = self.server  # type: ignore[assignment]
             origin = self.headers.get("Origin")
-            if not _is_allowed_origin(origin):
+            if not _is_allowed_origin(origin, srv.allowed_origins):
                 self._send_json(
                     {
                         "jsonrpc": "2.0",
@@ -2386,7 +2411,6 @@ def create_mcp_http_server(
                 )
                 return False
 
-            srv: LocalCPAMcpHttpServer = self.server  # type: ignore[assignment]
             if srv.bearer_token:
                 auth_header = self.headers.get("Authorization", "")
                 parts = auth_header.split(" ", 1)
@@ -2448,24 +2472,34 @@ def create_mcp_http_server(
                     return None
                 return self.rfile.read(length)
 
-            # Fallback when Content-Length is omitted
-            data = self.rfile.read(srv.max_body_bytes + 1)
-            if len(data) > srv.max_body_bytes:
-                self._send_json(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": None,
-                        "error": {
-                            "code": -32013,
-                            "message": f"Request body exceeds maximum allowed size ({srv.max_body_bytes} bytes).",
-                        },
+            # Reject missing Content-Length on HTTP/1.1 keep-alive connections (411 Length Required)
+            self._send_json(
+                {
+                    "jsonrpc": "2.0",
+                    "id": None,
+                    "error": {
+                        "code": -32600,
+                        "message": "Length Required: Content-Length header is required on POST /mcp.",
                     },
-                    HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
-                )
-                return None
-            return data
+                },
+                HTTPStatus.LENGTH_REQUIRED,
+            )
+            return None
+
+        def _register_session(self, incoming_session: str) -> str:
+            srv: LocalCPAMcpHttpServer = self.server  # type: ignore[assignment]
+            if incoming_session and _SAFE_SESSION_RE.fullmatch(incoming_session) and incoming_session in srv.sessions:
+                srv.sessions.move_to_end(incoming_session)
+                return incoming_session
+            session_id = secrets.token_hex(16)
+            srv.sessions[session_id] = None
+            while len(srv.sessions) > MAX_MCP_SESSIONS:
+                srv.sessions.popitem(last=False)
+            return session_id
 
         def do_GET(self) -> None:
+            if not self._check_host():
+                return
             path = urllib.parse.urlsplit(self.path).path
             if path == "/health":
                 srv: LocalCPAMcpHttpServer = self.server  # type: ignore[assignment]
@@ -2502,7 +2536,7 @@ def create_mcp_http_server(
             srv: LocalCPAMcpHttpServer = self.server  # type: ignore[assignment]
             sess = (self.headers.get("Mcp-Session-Id") or "").strip()
             if sess:
-                srv.sessions.discard(sess)
+                srv.sessions.pop(sess, None)
             self._send_empty(HTTPStatus.NO_CONTENT)
 
         def do_POST(self) -> None:
@@ -2511,6 +2545,18 @@ def create_mcp_http_server(
                 self._send_json({"error": "Not found"}, HTTPStatus.NOT_FOUND)
                 return
             if not self._check_origin_and_auth():
+                return
+
+            ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if ctype != "application/json":
+                self._send_json(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": None,
+                        "error": {"code": -32600, "message": "Unsupported Media Type: Content-Type must be application/json."},
+                    },
+                    HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
+                )
                 return
 
             body = self._read_body_bounded()
@@ -2536,10 +2582,10 @@ def create_mcp_http_server(
 
             if isinstance(payload, dict):
                 if payload.get("method") == "initialize":
-                    session_id = incoming_session or secrets.token_hex(16)
-                    srv.sessions.add(session_id)
+                    session_id = self._register_session(incoming_session)
                     extra_headers["Mcp-Session-Id"] = session_id
-                elif incoming_session:
+                elif incoming_session and incoming_session in srv.sessions:
+                    srv.sessions.move_to_end(incoming_session)
                     extra_headers["Mcp-Session-Id"] = incoming_session
 
                 resp = dispatcher(payload)
@@ -2563,10 +2609,10 @@ def create_mcp_http_server(
 
                 has_init = any(isinstance(item, dict) and item.get("method") == "initialize" for item in payload)
                 if has_init:
-                    session_id = incoming_session or secrets.token_hex(16)
-                    srv.sessions.add(session_id)
+                    session_id = self._register_session(incoming_session)
                     extra_headers["Mcp-Session-Id"] = session_id
-                elif incoming_session:
+                elif incoming_session and incoming_session in srv.sessions:
+                    srv.sessions.move_to_end(incoming_session)
                     extra_headers["Mcp-Session-Id"] = incoming_session
 
                 responses: List[Dict[str, Any]] = []
@@ -2591,13 +2637,28 @@ def create_mcp_http_server(
             )
 
     srv = LocalCPAMcpHttpServer((host, port), _McpHttpHandler)
+    actual_port = srv.server_address[1]
+    hosts_set = {
+        f"127.0.0.1:{actual_port}",
+        f"localhost:{actual_port}",
+        f"[::1]:{actual_port}",
+    }
+    if actual_port == 80:
+        hosts_set.update({"127.0.0.1", "localhost", "[::1]"})
+    if allow_lan and host not in ("0.0.0.0", "::"):
+        hosts_set.add(f"{host.lower()}:{actual_port}")
+    origins_set = {f"http://{h}" for h in hosts_set} | {f"https://{h}" for h in hosts_set}
+
     srv.profile = prof
     srv.smb_enabled = smb_enabled
     srv.writes_enabled = bool(allow_ledger_writes)
+    srv.allow_lan = bool(allow_lan)
     srv.tool_count = eff_tool_count
     srv.bearer_token = clean_token
     srv.max_body_bytes = max_body_bytes
-    srv.sessions = set()
+    srv.allowed_hosts = frozenset(hosts_set)
+    srv.allowed_origins = frozenset(origins_set)
+    srv.sessions = OrderedDict()
     return srv
 
 

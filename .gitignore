@@ -9,3 +9,10 @@ build/
 *.sqlite-wal
 *.sqlite-shm
 .DS_Store
+
+# Private outreach CRM notes & draft video renders
+docs/outreach/
+docs/assets/v2-previews/
+docs/assets/wacky/
+docs/assets/local-cpa-demo.mp4
+docs/assets/localcpa-demo.mp4

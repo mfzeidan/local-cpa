@@ -40,6 +40,7 @@ from .tax_tables import (
     SUPPORTED_TAX_YEARS,
     TAX_AUTHORITIES,
     canonical_template_name,
+    get_entity_type_for_template,
     get_safe_harbor_prior_tax_bps,
 )
 from .workspaces import (
@@ -1043,7 +1044,7 @@ def _aggregate_entity_rows(
             bps = 0
 
         if acct_type in _INCOME_TYPES:
-            if contra_revenue_line_key and tax_line == contra_revenue_line_key:
+            if acct_type == "CONTRA_REVENUE" or (contra_revenue_line_key and tax_line == contra_revenue_line_key):
                 book_cents = dr_cents - cr_cents
             else:
                 book_cents = cr_cents - dr_cents
@@ -2006,24 +2007,63 @@ def estimate_1040_es_safe_harbor(
     if ann_factor <= Decimal("0"):
         raise ValueError(f"annualization_factor must be > 0, got {annualization_factor!r}")
 
-    lead = schedule_c_lead_sheet(slug, tax_year=year, data_dir=data_dir)
-    ytd_profit_cents = int(lead["line_31_tentative_profit_cents"])
-    projected_profit_cents = int(
-        (Decimal(ytd_profit_cents) * ann_factor).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
-    )
+    lead = entity_lead_sheet(slug, tax_year=year, data_dir=data_dir)
+    ws_tpl = canonical_template_name(str(lead.get("template") or "schedule-c-cash"))
+    tax_form_label = str(lead.get("form") or "Schedule C (Form 1040)")
+
+    def _ann_cents(raw_cents: int) -> int:
+        return int((Decimal(int(raw_cents)) * ann_factor).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+
+    all_lines_by_key = {
+        str(ln.get("key") or ""): int(ln.get("tax_cents") or 0)
+        for ln in (lead.get("all_lines") or lead.get("lines") or [])
+    }
+
+    if ws_tpl == "s-corp-1120s":
+        ytd_profit_cents = int(lead["line_21_ordinary_income_cents"])
+        ytd_gp_cents = 0
+        ytd_entity_w2_cents = max(
+            0,
+            int(lead.get("line_7_officer_comp_cents") or 0)
+            + int(all_lines_by_key.get("L8_salaries_wages", 0)),
+        )
+    elif ws_tpl == "partnership-1065":
+        ytd_ord_cents = int(lead["line_22_ordinary_income_cents"])
+        ytd_gp_cents = int(lead.get("line_10_guaranteed_payments_cents") or 0)
+        ytd_profit_cents = ytd_ord_cents + ytd_gp_cents
+        ytd_entity_w2_cents = max(0, int(all_lines_by_key.get("L9_salaries_wages", 0)))
+    elif ws_tpl == "schedule-e-rental":
+        ytd_profit_cents = int(lead["line_21_net_rental_income_cents"])
+        ytd_gp_cents = 0
+        ytd_entity_w2_cents = 0
+    else:
+        ytd_profit_cents = int(lead["line_31_tentative_profit_cents"])
+        ytd_gp_cents = 0
+        ytd_entity_w2_cents = max(
+            0,
+            sum(
+                int(ln.get("tax_cents") or 0)
+                for ln in (lead.get("lines") or [])
+                if str(ln.get("key") or "") == "L26_wages"
+            ),
+        )
+
+    projected_profit_cents = _ann_cents(ytd_profit_cents)
+    projected_gp_cents = _ann_cents(ytd_gp_cents)
+    projected_entity_w2_cents = _ann_cents(ytd_entity_w2_cents)
 
     con, db_path, resolved_slug = _open_ro(slug, data_dir=data_dir)
     try:
         smb = has_smb_schema(con)
         profile: Dict[str, Any] = {
             "tax_year": year,
-            "entity_type": "schedule_c",
+            "entity_type": get_entity_type_for_template(ws_tpl),
             "filing_status": "single",
             "accounting_basis": "cash",
             "prior_year_tax_cents": 0,
             "prior_year_agi_cents": 0,
             "w2_wages_cents": 0,
-            "is_sstb": 0,
+            "is_sstb": None,
         }
         payments: List[Dict[str, Any]] = []
         tax_profile_configured = False
@@ -2057,30 +2097,98 @@ def estimate_1040_es_safe_harbor(
     prior_year_tax_cents = int(profile.get("prior_year_tax_cents", 0))
     prior_year_agi_cents = int(profile.get("prior_year_agi_cents", 0))
     w2_wages_cents = int(profile.get("w2_wages_cents", 0))
-    is_sstb: Optional[bool] = bool(profile.get("is_sstb", 0)) if tax_profile_configured else None
-
-    # Deterministic Schedule SE -> QBI 199A -> Form 1040 Ordinary Tax composition
-    se_calc = calc_schedule_se(
-        net_schedule_c_profit=_cents_to_decimal(projected_profit_cents),
-        w2_ss_wages=_cents_to_decimal(w2_wages_cents),
-        year=year,
-        status=filing_status,
-    )
-    se_tax_cents = to_cents(se_calc["total_se_and_addl_medicare"])
-    deductible_half_se_cents = to_cents(se_calc["deductible_half_se_tax"])
-
-    projected_agi_cents = w2_wages_cents + projected_profit_cents - deductible_half_se_cents
-    std_ded_cents = to_cents(STD_DED[year][filing_status])
-    taxable_income_before_qbi_cents = max(0, projected_agi_cents - std_ded_cents)
-    # Treas. Reg. § 1.199A-3(b)(1)(vi): QBI is reduced by deductible half of SE tax
-    qbi_base_cents = max(0, projected_profit_cents - deductible_half_se_cents)
+    raw_sstb = profile.get("is_sstb") if tax_profile_configured else None
+    is_sstb: Optional[bool] = None if raw_sstb is None else bool(raw_sstb)
 
     advisories: List[str] = []
+
+    # Entity-specific Schedule SE & QBI base rules:
+    # - S-Corp (IRC § 1366 / Rev. Rul. 59-221): K-1 ordinary income is EXEMPT from Schedule SE tax.
+    # - Schedule E Rental (IRC § 1402(a)(1)): rental real estate income is EXEMPT from Schedule SE tax.
+    # - Partnership 1065 (IRC § 1402(a) / § 707(c) / § 199A(c)(4)(B)): Guaranteed payments are subject to SE tax
+    #   and EXCLUDED from the § 199A QBI base.
+    if ws_tpl == "s-corp-1120s":
+        se_calc: Dict[str, Any] = {
+            "exempt": True,
+            "authority": "IRC § 1366; Rev. Rul. 59-221",
+            "total_se_and_addl_medicare": 0.0,
+            "deductible_half_se_tax": 0.0,
+        }
+        se_tax_cents = 0
+        deductible_half_se_cents = 0
+        projected_agi_cents = w2_wages_cents + projected_profit_cents
+        qbi_base_cents = max(0, projected_profit_cents)
+        if lead.get("equity_aaa_memo", {}).get("reasonable_compensation_review_flag"):
+            advisories.append(
+                "S-Corp Reasonable Compensation Warning (Rev. Rul. 74-44): Shareholder distributions (3200) were paid "
+                "with $0.00 Officer Compensation (Line 7 / 6070). Confirm reasonable W-2 officer salary before relying on SE-exempt K-1 flow-through."
+            )
+        if w2_wages_cents == 0 and int(lead.get("line_7_officer_comp_cents") or 0) > 0:
+            advisories.append(
+                "S-Corp Officer W-2 Reminder: Line 7 Officer Compensation is deducted from Form 1120-S Line 21 ordinary income; "
+                "set `tax_profile.w2_wages_cents` to include the shareholder's Form W-2 Box 1 wages on Form 1040."
+            )
+    elif ws_tpl == "schedule-e-rental":
+        se_calc = {
+            "exempt": True,
+            "authority": "IRC § 1402(a)(1)",
+            "total_se_and_addl_medicare": 0.0,
+            "deductible_half_se_tax": 0.0,
+        }
+        se_tax_cents = 0
+        deductible_half_se_cents = 0
+        if projected_profit_cents < 0:
+            projected_agi_cents = w2_wages_cents
+            advisories.append(
+                f"IRC § 469 Passive Activity Loss Advisory: Projected Schedule E net rental loss ({_fmt_cents(projected_profit_cents)}) "
+                "is conservatively held at $0.00 against W-2/other income (verify $25,000 active participation allowance phaseout $100k–$150k MAGI or § 469(c)(7) RE pro status)."
+            )
+        else:
+            projected_agi_cents = w2_wages_cents + projected_profit_cents
+            if projected_profit_cents > 0:
+                advisories.append(
+                    "Schedule E § 199A Rental Safe Harbor Advisory: Confirm rental activity rises to a § 162 trade or business "
+                    "or meets Rev. Proc. 2019-38 (250+ rental service hours) before claiming the § 199A QBI deduction."
+                )
+        qbi_base_cents = max(0, projected_profit_cents)
+    elif ws_tpl == "partnership-1065":
+        se_calc = calc_schedule_se(
+            net_schedule_c_profit=_cents_to_decimal(projected_profit_cents),
+            w2_ss_wages=_cents_to_decimal(w2_wages_cents),
+            year=year,
+            status=filing_status,
+        )
+        se_tax_cents = to_cents(se_calc["total_se_and_addl_medicare"])
+        deductible_half_se_cents = to_cents(se_calc["deductible_half_se_tax"])
+        projected_agi_cents = w2_wages_cents + projected_profit_cents - deductible_half_se_cents
+        # IRC § 199A(c)(4)(B): Guaranteed payments (Line 10) are excluded from QBI
+        projected_ord_only_cents = projected_profit_cents - projected_gp_cents
+        qbi_base_cents = max(0, projected_ord_only_cents - deductible_half_se_cents)
+        advisories.append(
+            "Form 1065 Partner Allocation Note: Estimates assume 100% general-partner allocable share of Line 22 ordinary income "
+            "and Line 10 guaranteed payments (excluded from QBI per IRC § 199A(c)(4)(B)); scale by Schedule K-1 ownership % for multi-partner firms."
+        )
+    else:
+        se_calc = calc_schedule_se(
+            net_schedule_c_profit=_cents_to_decimal(projected_profit_cents),
+            w2_ss_wages=_cents_to_decimal(w2_wages_cents),
+            year=year,
+            status=filing_status,
+        )
+        se_tax_cents = to_cents(se_calc["total_se_and_addl_medicare"])
+        deductible_half_se_cents = to_cents(se_calc["deductible_half_se_tax"])
+        projected_agi_cents = w2_wages_cents + projected_profit_cents - deductible_half_se_cents
+        # Treas. Reg. § 1.199A-3(b)(1)(vi): QBI is reduced by deductible half of SE tax
+        qbi_base_cents = max(0, projected_profit_cents - deductible_half_se_cents)
+
+    std_ded_cents = to_cents(STD_DED[year][filing_status])
+    taxable_income_before_qbi_cents = max(0, projected_agi_cents - std_ded_cents)
     qbi_thresh_cents = to_cents(QBI_THRESHOLDS[year][filing_status][0])
 
     qbi_calc = calc_qbi_199a(
         qbi=_cents_to_decimal(qbi_base_cents),
         taxable_income_before_qbi=_cents_to_decimal(taxable_income_before_qbi_cents),
+        w2_wages=_cents_to_decimal(projected_entity_w2_cents),
         is_sstb=is_sstb,
         year=year,
         status=filing_status,
@@ -2089,7 +2197,7 @@ def estimate_1040_es_safe_harbor(
         # Conservatively withhold QBI deduction until tax_profile.is_sstb is explicitly configured
         qbi_deduction_cents = 0
         advisories.append(
-            f"NEEDS_FACTS (IRC § 199A(d)(2)): No tax_profile row is configured and projected taxable income "
+            f"NEEDS_FACTS (IRC § 199A(d)(2)): `tax_profile.is_sstb` is unconfigured/unknown and projected taxable income "
             f"before QBI ({_fmt_cents(taxable_income_before_qbi_cents)}) exceeds the {year} {filing_status.upper()} "
             f"§ 199A threshold ({_fmt_cents(qbi_thresh_cents)}). Configure tax_profile.is_sstb (true/false); "
             "QBI deduction is conservatively held at $0.00 to avoid underpayment risk."
@@ -2106,7 +2214,7 @@ def estimate_1040_es_safe_harbor(
                 f"Confirm tax_profile.is_sstb (IRC § 199A(d)(2)): projected taxable income before QBI "
                 f"({_fmt_cents(taxable_income_before_qbi_cents)}) exceeds the {year} {filing_status.upper()} "
                 f"§ 199A threshold ({_fmt_cents(qbi_thresh_cents)}) while tax_profile.is_sstb is 0 (non-SSTB). "
-                "Verify whether this Schedule C business is a Specified Service Trade or Business "
+                "Verify whether this business is a Specified Service Trade or Business "
                 "(consulting, legal, accounting, medical, actuarial, financial/brokerage, athletics, or performing arts) "
                 "before relying on the § 199A deduction."
             )
@@ -2158,6 +2266,9 @@ def estimate_1040_es_safe_harbor(
         ),
         "slug": resolved_slug,
         "db_path": str(db_path),
+        "template": ws_tpl,
+        "entity_type": str(profile.get("entity_type") or get_entity_type_for_template(ws_tpl)),
+        "tax_form": tax_form_label,
         "tax_year": year,
         "filing_status": filing_status,
         "annualization_factor": str(ann_factor),
@@ -2165,7 +2276,15 @@ def estimate_1040_es_safe_harbor(
         "tax_profile_configured": tax_profile_configured,
         "advisories": advisories,
         "authority": TAX_AUTHORITIES["safe_harbor_1040es"],
-        # Inputs & Schedule C basis
+        # Inputs & entity pass-through / Schedule C basis
+        "ytd_entity_tax_income_cents": ytd_profit_cents,
+        "ytd_entity_tax_income_formatted": _fmt_cents(ytd_profit_cents),
+        "projected_entity_tax_income_cents": projected_profit_cents,
+        "projected_entity_tax_income_formatted": _fmt_cents(projected_profit_cents),
+        "entity_qbi_w2_wages_cents": projected_entity_w2_cents,
+        "entity_qbi_w2_wages_formatted": _fmt_cents(projected_entity_w2_cents),
+        "projected_guaranteed_payments_cents": projected_gp_cents,
+        "qbi_base_cents": qbi_base_cents,
         "ytd_schedule_c_profit_cents": ytd_profit_cents,
         "ytd_schedule_c_profit": from_cents(ytd_profit_cents),
         "ytd_schedule_c_profit_formatted": _fmt_cents(ytd_profit_cents),
