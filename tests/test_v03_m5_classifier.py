@@ -766,7 +766,7 @@ class TestM5IRC7216AndMCPAndCorpusAndBench(unittest.TestCase):
 
     def test_7_mcp_server_write_blocking_default_vs_allow_direct_post(self):
         # Core MCP_TOOLS: 27 calculators + 11 ledger + 2 RAG + 2 intake = 42 tools
-        self.assertEqual(len(MCP_TOOLS), 42)
+        self.assertEqual(len(MCP_TOOLS), 45)
         init_tool = next(t for t in MCP_TOOLS if t["name"] == "ledger_init")
         self.assertEqual(
             init_tool["inputSchema"]["properties"]["template"]["enum"],
@@ -830,7 +830,7 @@ class TestM5IRC7216AndMCPAndCorpusAndBench(unittest.TestCase):
                 check=True,
             )
             out_def = [json.loads(ln) for ln in p_def.stdout.strip().splitlines()]
-            self.assertEqual(len(out_def[0]["result"]["tools"]), 42)
+            self.assertEqual(len(out_def[0]["result"]["tools"]), 45)
             self.assertFalse(out_def[1]["result"]["isError"])
             self.assertTrue(out_def[2]["result"]["isError"])
             self.assertIn("blocked", out_def[2]["result"]["content"][0]["text"].lower())

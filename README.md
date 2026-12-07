@@ -114,7 +114,7 @@ flowchart LR
 
 ---
 
-## Reproducible Local Benchmarks
+## Reproducible Benchmarks: 26% → 99% Across 8 Local Models (+ External Close Evals)
 
 > Every number below has an archived JSON receipt in [`benchmarks/results/`](./benchmarks/results/) and can be reproduced against any local Ollama / `llama.cpp` server.
 
@@ -122,23 +122,30 @@ flowchart LR
   <img src="./docs/assets/benchmark-qwen4-card.png" alt="LocalCPA Qwen4-35B-A3B Full-Year CPA Close & Red-Team-30 Benchmark" width="840" />
 </div>
 
-### End-to-End SMB Write-Up Eval (`12` Exact-Cent Workpaper Tasks, 12-Month Ledger)
+### End-to-End SMB Write-Up Eval (`8` Local Models × `12` Exact-Cent Workpaper Tasks)
 
-Same 12-month checking + credit-card dataset (`Apex Plumbing & Drain LLC` — 257 rows across 24 monthly statements) across 12 workpaper tasks (Schedule C Lines 1/28/31, `IRC § 274(n)` 50% meals M-1 bridge, Book Net Income, Owner Draws, Balance Sheet cash/assets, TY2026 `$2,000` 1099-NEC W-9 chase list excluding card rails, 1040-ES safe harbor, `$2,500` de minimis & `1099-K` Stripe gross-up flags). Local models evaluated on **RTX PRO 4500 Blackwell (32 GB)** via local `llama.cpp` / Ollama:
+Same 12-month checking + credit-card dataset (`Apex Plumbing & Drain LLC` — 257 rows across 24 monthly statements) across 12 workpaper tasks (Schedule C Lines 1/28/31, `IRC § 274(n)` 50% meals M-1 bridge, Book Net Income, Owner Draws, Balance Sheet cash/assets, TY2026 `$2,000` 1099-NEC W-9 chase list excluding card rails, 1040-ES safe harbor, `$2,500` de minimis & `1099-K` Stripe gross-up flags). All 8 local models evaluated on **RTX PRO 4500 Blackwell (32 GB)** via local `llama.cpp` / Ollama (commit `3b5f0c1`, `0` auto-posted rows, `100%` `verify_chain` pass):
 
-| Model | Class | Naked *(Raw CSVs, Zero Tools)* | + LocalCPA Tools (`SMB_ASK_TOOLS`) | Speedup | Receipt |
-|---|---|---:|---:|---:|---|
-| **`Qwen4-35B-A3B`** *(UD-Q4_K_XL)* | Local 35B MoE (`127.0.0.1`) | `5/12` (`41.7%`) · `68.1s` | **`12/12` (`100.0%`)** · **`19.6s`** | **`3.5×`** | [`json`](./benchmarks/results/smb_ab_qwen4_35b-a3b.json) |
-| **`qwen3.6:35b-a3b`** | Local 35B MoE (`127.0.0.1`) | `1/12` (`8.3%`) · `608s` | **`12/12` (`100.0%`)** · `240s` | **`2.5×`** | [`json`](./benchmarks/results/smb_ab_qwen3.6_35b-a3b.json) |
-| **`qwen3.6:27b`** | Local 27B Dense (`127.0.0.1`) | `0/12` *(timeout)* | **`12/12` (`100.0%`)** · `653s` | — | [`json`](./benchmarks/results/smb_ab_qwen3.6_27b.json) |
-| **`gpt-oss:20b`** | Local 20B (`127.0.0.1`) | `0/12` (`0.0%`) · `388s` | **`11/12` (`91.7%`)** · `181s` | **`2.1×`** | [`json`](./benchmarks/results/smb_ab_gpt-oss_20b.json) |
-| **`qwen3:8b`** | Local 8B *(Laptop, `127.0.0.1`)* | `2/12` (`16.7%`) · `336s` | **`10/12` (`83.3%`)** · **`96s`** | **`3.5×`** | [`json`](./benchmarks/results/smb_ab_qwen3_8b.json) |
-| **Frontier Cloud (Flagship)** | Cloud Frontier *(Synthetic Ref.)*† | `5/12` (`41.7%`) | **`12/12` (`100.0%`)** | — | [`naked`](./benchmarks/results/smb_ab_neon_naked.json) · [`tools`](./benchmarks/results/smb_ab_neon_tools.json) |
-| **Frontier Cloud (Fast)** | Cloud Fast *(Synthetic Ref.)*† | `4/12` (`33.3%`) | **`12/12` (`100.0%`)** | — | [`naked`](./benchmarks/results/smb_ab_flash_naked.json) · [`tools`](./benchmarks/results/smb_ab_flash_tools.json) |
+| Model | Class | Naked *(Raw CSVs, Zero Tools)* | + LocalCPA Tools (`SMB_ASK_TOOLS`) | Speedup | Write-Up Classifier |
+|---|---|---:|---:|---:|---:|
+| **`Qwen4-35B-A3B`** *(UD-Q4_K_XL)* | Local 35B MoE (`127.0.0.1`) | `5/12` (`41.7%`) · `69.4s` | **`12/12` (`100.0%`)** · **`20.3s`** | **`3.4×`** | **`10/10` (`100%`)** · `5.3s` |
+| **`CPA-Qwen3-8B-v0`** *(Q4_K_M)* | Local 8B (`127.0.0.1`) | `3/12` (`25.0%`) · `164.9s` | **`12/12` (`100.0%`)** · `83.8s` | **`2.0×`** | **`10/10` (`100%`)** · `9.9s` |
+| **`Fin-R1`** *(Q4_K_M)* | Local 7B (`127.0.0.1`) | `1/12` (`8.3%`) · `106.4s` | **`12/12` (`100.0%`)** · `47.2s` | **`2.3×`** | **`10/10` (`100%`)** · `16.9s` |
+| **`Qwen3-14B-Bookkeeper`** *(Q8_0)* | Local 14B (`127.0.0.1`) | `4/12` (`33.3%`) · `572.7s` | **`12/12` (`100.0%`)** · `254.1s` | **`2.3×`** | `9/10` (`90%`) · `25.9s` |
+| **`qwen3.6:27b`** | Local 27B Dense (`127.0.0.1`) | `3/12` (`25.0%`) · `631.1s` | **`12/12` (`100.0%`)** · `279.1s` | **`2.3×`** | **`10/10` (`100%`)** · `35.7s` |
+| **`qwen3.6:35b-a3b`** | Local 35B MoE (`127.0.0.1`) | `4/12` (`33.3%`) · `242.0s` | **`12/12` (`100.0%`)** · `167.1s` | **`1.4×`** | **`10/10` (`100%`)** · `80.4s` |
+| **`gpt-oss:20b`** | Local 20B (`127.0.0.1`) | `1/12` (`8.3%`) · `259.5s` | **`12/12` (`100.0%`)** · `191.4s` | **`1.4×`** | `5/10` (`50%`) · `197.5s` |
+| **`qwen3:8b`** | Local 8B *(Laptop, `127.0.0.1`)* | `4/12` (`33.3%`) · `134.4s` | **`11/12` (`91.7%`)** · **`14.6s`** | **`9.2×`** | **`10/10` (`100%`)** · `10.6s` |
+| **Frontier Cloud (Flagship)** | Cloud Frontier *(Synthetic Ref.)*† | `5/12` (`41.7%`) | **`12/12` (`100.0%`)** | — | — |
+| **Frontier Cloud (Fast)** | Cloud Fast *(Synthetic Ref.)*† | `4/12` (`33.3%`) | **`12/12` (`100.0%`)** | — | — |
 
 <sub>†Cloud rows ran on synthetic demo data via read-only CLI tools for reference only; LocalCPA's built-in <code>Ask</code> loop enforces <code>127.0.0.1</code>-only connections. On our 30-trap adversarial <code>Red-Team-30</code> suite (incomplete-fact refusals, executive sycophancy, GAAP/GASB/Tax traps), <code>Qwen4-35B-A3B</code> also jumped from <code>25/30</code> (<code>83.3%</code>, <code>636s</code>) naked to <b><code>29/30</code> (<code>96.7%</code>, <code>219s</code>, <code>2.9×</code> faster)</b> with LocalCPA tools (<a href="./benchmarks/results/red_team_30_qwen4-35b-a3b-ud-q4-k-xl_naked.json">naked</a> · <a href="./benchmarks/results/red_team_30_qwen4-35b-a3b-ud-q4-k-xl_tools.json">tools</a>).</sub>
 
-**Key takeaway:** Without deterministic tools, *even Qwen4-35B and flagship frontier cloud models* fail over half the time (`33%–42%`) on exact-cent ledger math. With LocalCPA tools, **local `Qwen4-35B-A3B` hits `12/12 (100.0%)` in `19.6s`** (`1.6s`/workpaper, `3.5×` faster) — and a laptop-class **8B local model (`qwen3:8b`) scores `83.3%`** (`2×` higher than naked frontier cloud) completely offline.
+**Key takeaway:**
+- **Structured SMB Write-Up (`100%` Local, `$0/M` tokens, `IRC § 7216`-safe):** Naked local models average **`26.0%`** (`1/12–5/12`). With LocalCPA tools, **7 of 8 local models hit `12/12 (100.0%)`** (avg **`99.0%`**, **`+73.0 pp`**) while running **`1.4×–9.2×` faster** — including **`Qwen4-35B-A3B` (`12/12` in `20.3s`, `10/10` write-up classifier in `5.3s`)** and laptop-class **`qwen3:8b` (`11/12` in `14.6s`, `9.2×` faster)**.
+- **Third-Party Raw-Workbook Close Evals (`LevelBench-100` & `Mercor APEX-Accounting` dev set\*):** With LocalCPA's pure-stdlib `workbook_audit` MCP tools (`workbook_inspect`, `workbook_query`, `workbook_reconcile`), a frontier MCP agent hits **`93.3%` exact-cent trap recall (`14/15`, `80.0%` all-traps)** on 15 real 2026 `.xlsx` `LevelBench-100` closes and **`~85%+`** on spreadsheet-computable criteria in the `APEX-Accounting` dev set (`47/89` overall without Mail MCP) — while showing that sprawling 90-file multi-hop closes still benefit from frontier reasoning over local 35B models.
+
+<sub>\*Dev-set evaluations are for transparent engineering diagnostics and are not directly comparable to closed leaderboards.</sub>
 
 <details>
 <summary><b>More Benchmarks:</b> 100-Problem GAAP/GASB/Tax A/B (<code>5% → 81%</code>), 16 GB MacBook Air Payee Check &amp; Why Stock + Tools Beats Fine-Tuning</summary>

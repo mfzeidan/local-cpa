@@ -37,6 +37,12 @@ from .ledger import (
     verify_chain,
 )
 from .rag import rag_stats, search_index
+from .workbook_audit import (
+    WORKBOOK_TOOL_DEFINITIONS,
+    inspect_workbook,
+    query_sheet_exact,
+    reconcile_workbook_sheets,
+)
 
 SERVER_INFO = {"name": "local-cpa", "version": __version__}
 
@@ -252,7 +258,7 @@ LEDGER_AND_RAG_TOOLS: List[Dict[str, Any]] = [
     },
 ]
 
-MCP_TOOLS: List[Dict[str, Any]] = CALC_TOOLS + LEDGER_AND_RAG_TOOLS + INTAKE_TOOL_DEFINITIONS
+MCP_TOOLS: List[Dict[str, Any]] = CALC_TOOLS + LEDGER_AND_RAG_TOOLS + INTAKE_TOOL_DEFINITIONS + WORKBOOK_TOOL_DEFINITIONS
 _CALC_NAMES = {t["name"] for t in CALC_TOOLS}
 
 
@@ -282,6 +288,29 @@ def resolve_confined_db_path(raw: Optional[str], default_path: Path, allow_uncon
         except ValueError as exc:
             raise ValueError(
                 f"Access denied: db_path '{raw}' must stay inside LOCAL_CPA_HOME ({root})."
+            ) from exc
+    return cand
+
+
+def resolve_confined_workbook_path(raw: Optional[str], *, allow_unconfined: bool = False) -> Path:
+    """
+    Confine any model/client-supplied workbook path strictly inside LOCAL_CPA_HOME.
+    Prevents arbitrary host file reads or path traversal outside the LocalCPA workspace.
+    """
+    if not raw or not isinstance(raw, str) or not raw.strip():
+        raise ValueError("Missing required argument: 'path'.")
+    root = get_data_dir().resolve()
+    cand = Path(raw).expanduser()
+    if not cand.is_absolute():
+        cand = (root / cand).resolve()
+    else:
+        cand = cand.resolve()
+    if not allow_unconfined:
+        try:
+            cand.relative_to(root)
+        except ValueError as exc:
+            raise ValueError(
+                f"Access denied: path '{raw}' must stay inside LOCAL_CPA_HOME ({root})."
             ) from exc
     return cand
 
@@ -429,6 +458,62 @@ def handle_tool_call(
                 csv_text=csv_text,
                 round_dollar_threshold=args.get("round_dollar_threshold", 1000),
                 max_exceptions=args.get("max_exceptions", 200),
+            )
+        except Exception as exc:
+            return {"error": f"{type(exc).__name__}: {exc}"}
+
+    if name == "workbook_inspect":
+        try:
+            wb_path = resolve_confined_workbook_path(
+                args.get("path"), allow_unconfined=allow_unconfined_paths
+            )
+            return inspect_workbook(
+                wb_path,
+                preview_rows=args.get("preview_rows", 10),
+            )
+        except Exception as exc:
+            return {"error": f"{type(exc).__name__}: {exc}"}
+
+    if name == "workbook_query":
+        try:
+            wb_path = resolve_confined_workbook_path(
+                args.get("path"), allow_unconfined=allow_unconfined_paths
+            )
+            return query_sheet_exact(
+                wb_path,
+                sheet=args.get("sheet"),
+                filters=args.get("filters"),
+                contains=args.get("contains"),
+                group_by=args.get("group_by"),
+                sum_columns=args.get("sum_columns"),
+                limit=args.get("limit", 100),
+            )
+        except Exception as exc:
+            return {"error": f"{type(exc).__name__}: {exc}"}
+
+    if name == "workbook_reconcile":
+        try:
+            wb_path = resolve_confined_workbook_path(
+                args.get("path"), allow_unconfined=allow_unconfined_paths
+            )
+            right_raw = args.get("right_path")
+            right_wb_path = (
+                resolve_confined_workbook_path(right_raw, allow_unconfined=allow_unconfined_paths)
+                if right_raw is not None
+                else None
+            )
+            for req_key in ("left_sheet", "right_sheet", "left_key", "right_key", "left_amount", "right_amount"):
+                if req_key not in args:
+                    return {"error": f"Missing required argument: '{req_key}'."}
+            return reconcile_workbook_sheets(
+                wb_path,
+                left_sheet=args["left_sheet"],
+                right_sheet=args["right_sheet"],
+                left_key=args["left_key"],
+                right_key=args["right_key"],
+                left_amount=args["left_amount"],
+                right_amount=args["right_amount"],
+                right_path=right_wb_path,
             )
         except Exception as exc:
             return {"error": f"{type(exc).__name__}: {exc}"}

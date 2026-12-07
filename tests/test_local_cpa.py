@@ -563,7 +563,7 @@ class TestMCPAndSecurity(unittest.TestCase):
         self.assertEqual(lines[1]["error"]["code"], -32600)
         self.assertEqual(lines[2]["error"]["code"], -32600)
         self.assertEqual(lines[3]["result"], {})
-        self.assertEqual(len(lines[4]["result"]["tools"]), 42)
+        self.assertEqual(len(lines[4]["result"]["tools"]), 45)
 
     def test_web_security_csrf_host_origin_redirect_proxy_and_bind(self):
         # Low finding: refuse non-loopback bind without explicit flag
