@@ -1,0 +1,176 @@
+{
+  "invariants": {
+    "total_rows": 257,
+    "checking_rows": 121,
+    "card_rows": 136,
+    "checking_closing_dollars": "+$84,622.92",
+    "card_closing_dollars": "-$1,200.00",
+    "monthly_tie_outs_verified": 24,
+    "autopay_pairs_verified": 12,
+    "stripe_net_deposits": 12,
+    "personal_draw_rows": 28,
+    "de_minimis_items": 1,
+    "within_batch_repeats": 2,
+    "ty2026_1099_nec_threshold_cents": 200000,
+    "ty2026_1099_nec_reportable": [
+      "Carlos Mendez Excavation"
+    ],
+    "ty2026_1099_k_card_excluded": [
+      "Summit Trenching Services"
+    ],
+    "uncovered_llm_payee_groups": 10
+  },
+  "evaluation": {
+    "model": "qwen3.6:27b",
+    "groups_scored": 10,
+    "strict_correct": 8,
+    "acceptable_correct": 10,
+    "unsure_count": 0,
+    "strict_accuracy": 0.8,
+    "acceptable_accuracy": 1.0,
+    "network_calls": 10,
+    "llm_runs_logged": 10,
+    "all_llm_rows_kept_needs_review": true,
+    "ledger_chain_valid": true,
+    "elapsed_ms": 35670,
+    "details": [
+      {
+        "payee_group": "VALLEY DIESEL REPAIR",
+        "predicted": "6090",
+        "canonical": "6090",
+        "acceptable": [
+          "6090",
+          "6210"
+        ],
+        "strict_match": true,
+        "acceptable_match": true,
+        "confidence": 0.9987,
+        "calibration_method": "logprob_margin",
+        "reason": "Diesel repair for plumbing service vehicles is a business expense."
+      },
+      {
+        "payee_group": "METRO PIPE SUPPLY",
+        "predicted": "5020",
+        "canonical": "5020",
+        "acceptable": [
+          "5020",
+          "5010",
+          "6220"
+        ],
+        "strict_match": true,
+        "acceptable_match": true,
+        "confidence": 0.9997,
+        "calibration_method": "logprob_margin",
+        "reason": "Metro Pipe Supply provides plumbing materials essential for the client's trade operations."
+      },
+      {
+        "payee_group": "CASCADE BACKFLOW TESTING",
+        "predicted": "6110",
+        "canonical": "6210",
+        "acceptable": [
+          "6210",
+          "6110"
+        ],
+        "strict_match": false,
+        "acceptable_match": true,
+        "confidence": 1.0,
+        "calibration_method": "logprob_margin",
+        "reason": "Backflow testing is a required compliance service for plumbing businesses, classified as contract labor."
+      },
+      {
+        "payee_group": "RIVERBEND PROPANE CO",
+        "predicted": "5020",
+        "canonical": "6220",
+        "acceptable": [
+          "6220",
+          "5020",
+          "6250"
+        ],
+        "strict_match": false,
+        "acceptable_match": true,
+        "confidence": 0.9994,
+        "calibration_method": "logprob_margin",
+        "reason": "Propane is a trade consumable for plumbing operations, classified as COGS materials."
+      },
+      {
+        "payee_group": "NORTHSIDE TOOL SHARPENING",
+        "predicted": "6210",
+        "canonical": "6210",
+        "acceptable": [
+          "6210",
+          "6220"
+        ],
+        "strict_match": true,
+        "acceptable_match": true,
+        "confidence": 0.9998,
+        "calibration_method": "logprob_margin",
+        "reason": "Tool sharpening is a maintenance expense for plumbing equipment used in business operations."
+      },
+      {
+        "payee_group": "NETFLIX.COM",
+        "predicted": "OWNER_DRAW",
+        "canonical": "OWNER_DRAW",
+        "acceptable": [
+          "OWNER_DRAW"
+        ],
+        "strict_match": true,
+        "acceptable_match": true,
+        "confidence": 0.9998,
+        "calibration_method": "logprob_margin",
+        "reason": "Netflix is a personal streaming service unrelated to plumbing operations, classified as owner draw."
+      },
+      {
+        "payee_group": "WHOLE FOODS MARKET",
+        "predicted": "OWNER_DRAW",
+        "canonical": "OWNER_DRAW",
+        "acceptable": [
+          "OWNER_DRAW"
+        ],
+        "strict_match": true,
+        "acceptable_match": true,
+        "confidence": 0.9998,
+        "calibration_method": "logprob_margin",
+        "reason": "Whole Foods is a grocery store, classified as personal/commingled spending per CPA rules."
+      },
+      {
+        "payee_group": "HARBOR PLUMBING PERMITS",
+        "predicted": "6230",
+        "canonical": "6230",
+        "acceptable": [
+          "6230"
+        ],
+        "strict_match": true,
+        "acceptable_match": true,
+        "confidence": 1.0,
+        "calibration_method": "logprob_margin",
+        "reason": "Quarterly plumbing permit fees are required municipal licenses for business operations."
+      },
+      {
+        "payee_group": "EASTSIDE PENNYSAVER ADS",
+        "predicted": "6080",
+        "canonical": "6080",
+        "acceptable": [
+          "6080"
+        ],
+        "strict_match": true,
+        "acceptable_match": true,
+        "confidence": 1.0,
+        "calibration_method": "logprob_margin",
+        "reason": "Quarterly ad placements for local classifieds are business marketing expenses."
+      },
+      {
+        "payee_group": "TRADER JOES",
+        "predicted": "OWNER_DRAW",
+        "canonical": "OWNER_DRAW",
+        "acceptable": [
+          "OWNER_DRAW"
+        ],
+        "strict_match": true,
+        "acceptable_match": true,
+        "confidence": 0.9998,
+        "calibration_method": "logprob_margin",
+        "reason": "Trader Joe's is a grocery store, classified as personal spending per CPA rules."
+      }
+    ]
+  }
+}

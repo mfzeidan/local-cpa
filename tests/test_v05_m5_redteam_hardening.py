@@ -116,7 +116,10 @@ class TestV05RedTeamHardening(unittest.TestCase):
             signoff_review_transactions(slug, [t_office["bank_txn_id"]], reviewer="bob", data_dir=dd)
             posted = post_ready_transactions(slug, bank_txn_ids=[t_office["bank_txn_id"]], actor="bob", data_dir=dd)
             self.assertEqual(posted["posted_txns"], 1)
-            reverse_and_reopen_txn(slug, t_office["bank_txn_id"], reversal_date="2026-01-31", reason="Fix", actor="bob", data_dir=dd)
+            # Under require_two_step_signoff=True, omitting reviewed_by raises ValueError
+            with self.assertRaises(ValueError):
+                reverse_and_reopen_txn(slug, t_office["bank_txn_id"], reversal_date="2026-01-31", reason="Fix", actor="bob", data_dir=dd)
+            reverse_and_reopen_txn(slug, t_office["bank_txn_id"], reversal_date="2026-01-31", reason="Fix", actor="bob", reviewed_by="alice", data_dir=dd)
             q2 = get_review_queue(slug, status_filter="needs_review", data_dir=dd)
             reopened = next(t for g in q2["groups"] for t in g["transactions"] if t["bank_txn_id"] == t_office["bank_txn_id"])
             self.assertEqual(reopened["reviewed_by"], "")

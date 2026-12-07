@@ -448,8 +448,8 @@ class TestV03M6EndToEndHTTPWorkflow(unittest.TestCase):
                     opener, base, "/api/smb/post-ready", token, {"slug": "acme-2026"}
                 )
                 self.assertEqual(post_res["posted_txns"], 8)
-                # 7 JEs because the paired Checking<->Amex transfer posts ONE combined JE!
-                self.assertEqual(post_res["posted_entries"], 7)
+                # 8 JEs because the cross-date paired Checking<->Amex transfer posts 2 JEs via 1099 Clearing!
+                self.assertEqual(post_res["posted_entries"], 8)
 
                 # 11. Reconcile & finalize BOTH accounts
                 _, recon_chk = _http_json(

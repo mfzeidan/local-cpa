@@ -153,13 +153,15 @@ def audit_bank_csv(
     max_exceptions: int = 200,
     known_fingerprints: Optional[Iterable[str]] = None,
     csv_preset: str = "auto",
+    kind: str = "checking",
 ) -> Dict[str, Any]:
     """
     Parse a bank or credit-card CSV with zero-trust Decimal math tie-outs and build a human-review exception queue.
     Auto-detects Date, Description/Payee, and either separate Debit/Credit columns (checked first so
     'Debit Amount'/'Credit Amount' are never misread as a single signed Amount) or a single signed Amount column.
     Separates within-statement repeat charges (`duplicate_ordinal` > 1, advisory when `opening + Σ == closing`
-    ties out to $0.00) from cross-batch duplicates (`cross_batch_duplicate` against `known_fingerprints`, blocking).
+    or `opening - Σ == closing` for `kind='credit_card'` ties out to $0.00) from cross-batch duplicates
+    (`cross_batch_duplicate` against `known_fingerprints`, blocking).
     """
     if not csv_text or not csv_text.strip():
         raise ValueError("csv_text is empty")
@@ -168,6 +170,9 @@ def audit_bank_csv(
     max_exc = strict_int(max_exceptions, "max_exceptions")
     if max_exc < 1:
         raise ValueError("max_exceptions must be >= 1")
+    kind_clean = str(kind or "checking").strip().lower()
+    if kind_clean not in ("checking", "savings", "credit_card"):
+        raise ValueError(f"Invalid kind {kind!r}. Choose from: 'checking', 'savings', 'credit_card'.")
 
     from .csv_formats import enrich_and_filter_row, preprocess_bank_csv, resolve_type_indicator_sign
 
@@ -360,7 +365,10 @@ def audit_bank_csv(
     if opening_balance is not None and closing_balance is not None:
         ob = r2(D(opening_balance))
         cb = r2(D(closing_balance))
-        computed_cb = r2(ob + net_change)
+        if kind_clean == "credit_card":
+            computed_cb = r2(ob - net_change)
+        else:
+            computed_cb = r2(ob + net_change)
         variance = r2(cb - computed_cb)
         reconciled = variance == Decimal("0.00")
         tie_out = {
@@ -397,7 +405,11 @@ def audit_bank_csv(
     if not tie_out["checked"]:
         blockers.append("Opening and closing balances were not supplied; statement tie-out has not been verified.")
     elif not tie_out["reconciled"]:
-        blockers.append("Opening + net cash change does not equal closing balance.")
+        blockers.append(
+            "Opening - net cash change does not equal closing balance."
+            if kind_clean == "credit_card"
+            else "Opening + net cash change does not equal closing balance."
+        )
     found_blocking = sorted({e["type"] for e in exceptions if e["type"] in blocking_types})
     if found_blocking:
         blockers.append(f"Blocking exceptions require review: {', '.join(found_blocking)}.")
@@ -406,6 +418,7 @@ def audit_bank_csv(
 
     return {
         "standard": "AU-C 500 Zero-Trust Bank Statement Intake",
+        "kind": kind_clean,
         "amount_mode": "split_debit_credit" if (use_split_cols or not amt_col) else "single_signed_amount",
         "detected_columns": {
             "date": date_col,

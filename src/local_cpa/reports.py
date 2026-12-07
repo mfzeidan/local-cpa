@@ -55,7 +55,7 @@ from .workspaces import (
 _INCOME_TYPES = frozenset({"REVENUE", "CONTRA_REVENUE", "OFS"})
 _EXPENSE_TYPES = frozenset({"EXPENSE", "EXPENDITURE", "OFU"})
 _ASSET_TYPES = frozenset({"ASSET", "CONTRA_ASSET", "DEFERRED_OUTFLOW"})
-_LIABILITY_TYPES = frozenset({"LIABILITY", "DEFERRED_INFLOW"})
+_LIABILITY_TYPES = frozenset({"LIABILITY", "CONTRA_LIABILITY", "DEFERRED_INFLOW"})
 _EQUITY_TYPES = frozenset({"EQUITY", "FUND_BALANCE"})
 _BUDGET_TYPES = frozenset({"BUDGET_DR", "BUDGET_CR"})
 
@@ -449,7 +449,7 @@ def balance_sheet(
             WHERE je.entry_date <= ?
               AND a.acct_type IN (
                   'ASSET', 'CONTRA_ASSET', 'DEFERRED_OUTFLOW',
-                  'LIABILITY', 'DEFERRED_INFLOW',
+                  'LIABILITY', 'CONTRA_LIABILITY', 'DEFERRED_INFLOW',
                   'EQUITY', 'FUND_BALANCE'
               )
         """
@@ -530,6 +530,7 @@ def balance_sheet(
                     "account_code": r["code"],
                     "account_name": r["name"],
                     "acct_type": acct_type,
+                    "is_contra": acct_type == "CONTRA_LIABILITY",
                     "balance_cents": bal_cents,
                     "balance": from_cents(bal_cents),
                     "balance_formatted": _fmt_cents(bal_cents),
@@ -721,6 +722,8 @@ def schedule_c_lead_sheet(
 
         tax_line = str(tmap["tax_line"]) if tmap is not None else None
         bps = int(tmap["deductibility_bps"]) if tmap is not None else 10000
+        if tax_line == "NONE_nondeductible":
+            bps = 0
 
         if acct_type in _INCOME_TYPES:
             if tax_line == "L2_returns_allowances" or acct_type == "CONTRA_REVENUE":
@@ -1126,6 +1129,8 @@ def _aggregate_entity_rows(
 
         tax_line = str(tmap["tax_line"]) if tmap is not None else None
         bps = int(tmap["deductibility_bps"]) if tmap is not None else 10000
+        if tax_line == "NONE_nondeductible":
+            bps = 0
         if tax_line == "NONE_nondeductible":
             bps = 0
 
@@ -2790,12 +2795,19 @@ def cash_flow_direct(
         )
         cash_code_set = set(cash_codes)
 
-        def _cash_balance_as_of(date_op: str, cutoff_date: str) -> Tuple[int, List[Dict[str, Any]]]:
+        def _cash_balance_as_of(
+            date_op: str, cutoff_date: str, *, include_rollfwd_on_date: bool = False
+        ) -> Tuple[int, List[Dict[str, Any]]]:
             if not cash_codes:
                 return 0, []
             placeholders = ",".join("?" for _ in cash_codes)
             fund_clause = "AND je.fund_code = ?" if fund_code else ""
-            params: List[Any] = [cutoff_date]
+            if include_rollfwd_on_date:
+                date_clause = "(je.entry_date < ? OR (je.entry_date = ? AND je.reference LIKE 'ROLLFWD:%'))"
+                params: List[Any] = [cutoff_date, cutoff_date]
+            else:
+                date_clause = f"je.entry_date {date_op} ?"
+                params = [cutoff_date]
             if fund_code:
                 params.append(fund_code)
             params.extend(cash_codes)
@@ -2806,7 +2818,7 @@ def cash_flow_direct(
                        COALESCE(SUM(jl.credit_cents), 0) AS cr
                 FROM journal_lines jl
                 JOIN journal_entries je ON je.id = jl.entry_id
-                WHERE je.entry_date {date_op} ?
+                WHERE {date_clause}
                   {fund_clause}
                   AND jl.account_code IN ({placeholders})
                 GROUP BY jl.account_code
@@ -2830,10 +2842,14 @@ def cash_flow_direct(
                 )
             return total, breakdown
 
-        opening_cash_cents, opening_cash_accounts = _cash_balance_as_of("<", s_date)
+        opening_cash_cents, opening_cash_accounts = _cash_balance_as_of(
+            "<", s_date, include_rollfwd_on_date=True
+        )
         ending_cash_cents, ending_cash_accounts = _cash_balance_as_of("<=", e_date)
 
-        # Fetch all journal lines in [s_date, e_date]
+        # Fetch all journal lines in [s_date, e_date], excluding ROLLFWD: opening entries on s_date
+        # (their cash leg is already included in opening_cash_cents so carried-forward BS accounts
+        # never fabricate fake Operating/Investing/Financing cash flows).
         period_sql = """
             SELECT je.id AS entry_id,
                    je.entry_date,
@@ -2844,8 +2860,9 @@ def cash_flow_direct(
             JOIN journal_lines jl ON jl.entry_id = je.id
             WHERE je.entry_date >= ?
               AND je.entry_date <= ?
+              AND NOT (je.entry_date = ? AND je.reference LIKE 'ROLLFWD:%')
         """
-        period_params: List[Any] = [s_date, e_date]
+        period_params: List[Any] = [s_date, e_date, s_date]
         if fund_code:
             period_sql += " AND je.fund_code = ?"
             period_params.append(fund_code)
@@ -2865,6 +2882,7 @@ def cash_flow_direct(
         internal_cash_transfers_excluded_count = 0
         non_cash_activity_entry_count = 0
         cash_affecting_entry_count = 0
+        non_cash_supplemental: List[Dict[str, Any]] = []
 
         for eid, lines in entries_map.items():
             has_cash_line = any(r["account_code"] in cash_code_set for r in lines)
@@ -2881,6 +2899,8 @@ def cash_flow_direct(
                 continue
 
             cash_affecting_entry_count += 1
+            # Build non-cash counterpart legs: [account_code, section, effect_cents]
+            non_cash_legs: List[List[Any]] = []
             for r in lines:
                 code = r["account_code"]
                 if code in cash_code_set:
@@ -2892,6 +2912,75 @@ def cash_flow_direct(
                 sec = cf_map.get(code, "operating")
                 if sec not in section_buckets:
                     sec = "operating"
+                non_cash_legs.append([code, sec, effect])
+
+            # ASC 230-10-50-3: Detect compound entries containing both a cash leg AND
+            # opposing non-cash investing/financing legs (e.g., DR Equipment $100k,
+            # CR Cash $20k, CR Loan $80k). Cap Investing/Financing cash flows at the
+            # actual cash leg and disclose the non-cash offset in `non_cash_supplemental`.
+            inv_fin_same = [
+                i for i, leg in enumerate(non_cash_legs)
+                if leg[1] in ("investing", "financing") and (leg[2] > 0) == (cash_delta > 0)
+            ]
+            inv_fin_opp = [
+                i for i, leg in enumerate(non_cash_legs)
+                if leg[1] in ("investing", "financing") and (leg[2] > 0) != (cash_delta > 0)
+            ]
+            if inv_fin_same and inv_fin_opp:
+                same_total = sum(abs(int(non_cash_legs[i][2])) for i in inv_fin_same)
+                opp_total = sum(abs(int(non_cash_legs[i][2])) for i in inv_fin_opp)
+                offset_cents = min(same_total, opp_total)
+                if offset_cents > 0:
+                    offset_details: List[Dict[str, Any]] = []
+                    rem = offset_cents
+                    for i in inv_fin_same:
+                        if rem <= 0:
+                            break
+                        eff = int(non_cash_legs[i][2])
+                        take = min(abs(eff), rem)
+                        non_cash_legs[i][2] = eff - take if eff > 0 else eff + take
+                        rem -= take
+                        offset_details.append(
+                            {
+                                "account_code": str(non_cash_legs[i][0]),
+                                "account_name": acct_info.get(str(non_cash_legs[i][0]), {}).get("name", str(non_cash_legs[i][0])),
+                                "section": str(non_cash_legs[i][1]),
+                                "non_cash_cents": take,
+                                "non_cash_formatted": _fmt_cents(take),
+                            }
+                        )
+                    rem = offset_cents
+                    for i in inv_fin_opp:
+                        if rem <= 0:
+                            break
+                        eff = int(non_cash_legs[i][2])
+                        take = min(abs(eff), rem)
+                        non_cash_legs[i][2] = eff - take if eff > 0 else eff + take
+                        rem -= take
+                        offset_details.append(
+                            {
+                                "account_code": str(non_cash_legs[i][0]),
+                                "account_name": acct_info.get(str(non_cash_legs[i][0]), {}).get("name", str(non_cash_legs[i][0])),
+                                "section": str(non_cash_legs[i][1]),
+                                "non_cash_cents": take,
+                                "non_cash_formatted": _fmt_cents(take),
+                            }
+                        )
+                    non_cash_supplemental.append(
+                        {
+                            "entry_id": eid,
+                            "entry_date": str(lines[0]["entry_date"]),
+                            "standard": "ASC 230-10-50-3",
+                            "amount_cents": offset_cents,
+                            "amount": from_cents(offset_cents),
+                            "amount_formatted": _fmt_cents(offset_cents),
+                            "accounts": offset_details,
+                        }
+                    )
+
+            for code, sec, effect in non_cash_legs:
+                if effect == 0:
+                    continue
                 agg = section_buckets[sec].setdefault(
                     code, {"inflows_cents": 0, "outflows_cents": 0, "net_cents": 0, "entry_count": 0}
                 )
@@ -2976,6 +3065,7 @@ def cash_flow_direct(
             "cash_affecting_entry_count": cash_affecting_entry_count,
             "internal_cash_transfers_excluded_count": internal_cash_transfers_excluded_count,
             "non_cash_activity_entry_count": non_cash_activity_entry_count,
+            "non_cash_supplemental": non_cash_supplemental,
         }
     finally:
         con.close()

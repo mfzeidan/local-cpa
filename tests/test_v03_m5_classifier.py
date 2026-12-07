@@ -712,7 +712,7 @@ class TestM5Classifier(unittest.TestCase):
 
 class TestM5IRC7216AndMCPAndCorpusAndBench(unittest.TestCase):
     def test_6_setup_wizard_irc_7216_cloud_gate_and_doctor_tips(self):
-        self.assertEqual(CLOUD_MCP_CLIENTS, frozenset({"claude", "cursor"}))
+        self.assertEqual(CLOUD_MCP_CLIENTS, frozenset({"claude", "cursor", "grok", "codex"}))
 
         # print includes privacy_notice
         printed = configure_mcp_client("print")

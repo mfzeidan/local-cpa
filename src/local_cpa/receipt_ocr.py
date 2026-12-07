@@ -33,6 +33,7 @@ from .classifier import (
     assert_allowed_llm_url,
 )
 from .ledger import _safe_rollback, _utc_now_iso, from_cents, to_cents, validate_iso_date
+from .net_guard import resolve_and_validate_ip
 from .primitives import strict_int
 from .receipts import detect_receipt_mime, match_receipts
 from .schema_smb import ensure_smb_schema
@@ -99,9 +100,9 @@ def discover_local_vision_model(
     """
     clean_base = _normalize_base_url(base_url)
     tags_url = f"{clean_base}/api/tags"
-    assert_allowed_llm_url(tags_url, allow_private_lan=allow_private_lan)
+    validated_ip, orig_host, _port = resolve_and_validate_ip(tags_url, allow_private_lan=allow_private_lan)
 
-    opener = _build_strict_loopback_opener()
+    opener = _build_strict_loopback_opener(validated_ip, orig_host)
     req = urllib.request.Request(tags_url, method="GET", headers={"Accept": "application/json"})
     try:
         with opener.open(req, timeout=timeout_s) as resp:
@@ -213,7 +214,7 @@ def _call_ollama_vision(
     """Call Ollama native `/api/chat` with base64 image payload strictly over loopback."""
     clean_base = _normalize_base_url(base_url)
     chat_url = f"{clean_base}/api/chat"
-    assert_allowed_llm_url(chat_url, allow_private_lan=allow_private_lan)
+    validated_ip, orig_host, _port = resolve_and_validate_ip(chat_url, allow_private_lan=allow_private_lan)
 
     b64_img = base64.b64encode(image_bytes).decode("ascii")
     req_body = {
@@ -232,7 +233,7 @@ def _call_ollama_vision(
         ],
     }
 
-    opener = _build_strict_loopback_opener()
+    opener = _build_strict_loopback_opener(validated_ip, orig_host)
     req = urllib.request.Request(
         chat_url,
         data=json.dumps(req_body).encode("utf-8"),

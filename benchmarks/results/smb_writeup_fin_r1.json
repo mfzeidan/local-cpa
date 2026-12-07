@@ -1,0 +1,176 @@
+{
+  "invariants": {
+    "total_rows": 257,
+    "checking_rows": 121,
+    "card_rows": 136,
+    "checking_closing_dollars": "+$84,622.92",
+    "card_closing_dollars": "-$1,200.00",
+    "monthly_tie_outs_verified": 24,
+    "autopay_pairs_verified": 12,
+    "stripe_net_deposits": 12,
+    "personal_draw_rows": 28,
+    "de_minimis_items": 1,
+    "within_batch_repeats": 2,
+    "ty2026_1099_nec_threshold_cents": 200000,
+    "ty2026_1099_nec_reportable": [
+      "Carlos Mendez Excavation"
+    ],
+    "ty2026_1099_k_card_excluded": [
+      "Summit Trenching Services"
+    ],
+    "uncovered_llm_payee_groups": 10
+  },
+  "evaluation": {
+    "model": "hf.co/mradermacher/Fin-R1-GGUF:Q4_K_M",
+    "groups_scored": 10,
+    "strict_correct": 8,
+    "acceptable_correct": 10,
+    "unsure_count": 0,
+    "strict_accuracy": 0.8,
+    "acceptable_accuracy": 1.0,
+    "network_calls": 10,
+    "llm_runs_logged": 10,
+    "all_llm_rows_kept_needs_review": true,
+    "ledger_chain_valid": true,
+    "elapsed_ms": 16866,
+    "details": [
+      {
+        "payee_group": "VALLEY DIESEL REPAIR",
+        "predicted": "6210",
+        "canonical": "6090",
+        "acceptable": [
+          "6090",
+          "6210"
+        ],
+        "strict_match": false,
+        "acceptable_match": true,
+        "confidence": 0.9985,
+        "calibration_method": "logprob_margin",
+        "reason": "Valley Diesel Repair is a recurring expense for the client\u2019s industry (plumbing) related to vehicle maintenance. The tr\u2026"
+      },
+      {
+        "payee_group": "METRO PIPE SUPPLY",
+        "predicted": "5020",
+        "canonical": "5020",
+        "acceptable": [
+          "5020",
+          "5010",
+          "6220"
+        ],
+        "strict_match": true,
+        "acceptable_match": true,
+        "confidence": 0.9175,
+        "calibration_method": "logprob_margin",
+        "reason": "Plumbing business purchases supplies from Metro Pipe Supply for materials and repairs."
+      },
+      {
+        "payee_group": "CASCADE BACKFLOW TESTING",
+        "predicted": "6210",
+        "canonical": "6210",
+        "acceptable": [
+          "6210",
+          "6110"
+        ],
+        "strict_match": true,
+        "acceptable_match": true,
+        "confidence": 0.9926,
+        "calibration_method": "logprob_margin",
+        "reason": "Cascade Backflow Testing is a recurring expense related to maintenance and compliance for plumbing systems. The client'\u2026"
+      },
+      {
+        "payee_group": "RIVERBEND PROPANE CO",
+        "predicted": "5020",
+        "canonical": "6220",
+        "acceptable": [
+          "6220",
+          "5020",
+          "6250"
+        ],
+        "strict_match": false,
+        "acceptable_match": true,
+        "confidence": 0.9943,
+        "calibration_method": "logprob_margin",
+        "reason": "Residential and commercial plumbing businesses often use propane for equipment like generators or water heaters. Recurr\u2026"
+      },
+      {
+        "payee_group": "NORTHSIDE TOOL SHARPENING",
+        "predicted": "6210",
+        "canonical": "6210",
+        "acceptable": [
+          "6210",
+          "6220"
+        ],
+        "strict_match": true,
+        "acceptable_match": true,
+        "confidence": 0.9942,
+        "calibration_method": "logprob_margin",
+        "reason": "Plumbing business expenses for tool sharpening; matches 'Repairs & Maintenance' category."
+      },
+      {
+        "payee_group": "NETFLIX.COM",
+        "predicted": "OWNER_DRAW",
+        "canonical": "OWNER_DRAW",
+        "acceptable": [
+          "OWNER_DRAW"
+        ],
+        "strict_match": true,
+        "acceptable_match": true,
+        "confidence": 0.9954,
+        "calibration_method": "logprob_margin",
+        "reason": "Netflix streaming expenses are personal and unrelated to business operations."
+      },
+      {
+        "payee_group": "WHOLE FOODS MARKET",
+        "predicted": "OWNER_DRAW",
+        "canonical": "OWNER_DRAW",
+        "acceptable": [
+          "OWNER_DRAW"
+        ],
+        "strict_match": true,
+        "acceptable_match": true,
+        "confidence": 0.9955,
+        "calibration_method": "logprob_margin",
+        "reason": "Client is a plumbing business; Whole Foods expenses likely personal/commingled spending."
+      },
+      {
+        "payee_group": "HARBOR PLUMBING PERMITS",
+        "predicted": "6230",
+        "canonical": "6230",
+        "acceptable": [
+          "6230"
+        ],
+        "strict_match": true,
+        "acceptable_match": true,
+        "confidence": 0.9994,
+        "calibration_method": "logprob_margin",
+        "reason": "Residential and commercial plumbing requires permits; fees paid to Harbor Plumbing Permits are business-related expense\u2026"
+      },
+      {
+        "payee_group": "EASTSIDE PENNYSAVER ADS",
+        "predicted": "6080",
+        "canonical": "6080",
+        "acceptable": [
+          "6080"
+        ],
+        "strict_match": true,
+        "acceptable_match": true,
+        "confidence": 0.9922,
+        "calibration_method": "logprob_margin",
+        "reason": "Quarterly advertising expenses for the client\u2019s industry (plumbing)."
+      },
+      {
+        "payee_group": "TRADER JOES",
+        "predicted": "OWNER_DRAW",
+        "canonical": "OWNER_DRAW",
+        "acceptable": [
+          "OWNER_DRAW"
+        ],
+        "strict_match": true,
+        "acceptable_match": true,
+        "confidence": 0.9959,
+        "calibration_method": "logprob_margin",
+        "reason": "Client is in plumbing; groceries (Trader Joe's) are personal expenses, not business-related."
+      }
+    ]
+  }
+}

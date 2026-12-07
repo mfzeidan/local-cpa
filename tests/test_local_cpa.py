@@ -761,6 +761,10 @@ class TestAuditRegressionsAndMutationGuards(unittest.TestCase):
                         {"account_code": "1000", "side": "DR", "amount": 50},
                         {"account_code": "4000", "side": "CR", "amount": 50},
                     ])
+                # Fail closed while LOCAL_CPA_HMAC_KEY is set against an unkeyed ledger
+                self.assertFalse(verify_chain(db_plain)["valid"])
+                # Passes once LOCAL_CPA_HMAC_KEY is unset
+                os.environ.pop("LOCAL_CPA_HMAC_KEY")
                 self.assertTrue(verify_chain(db_plain)["valid"])
             finally:
                 os.environ.pop("LOCAL_CPA_HMAC_KEY", None)

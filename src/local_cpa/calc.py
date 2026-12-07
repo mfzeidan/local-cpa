@@ -10,7 +10,7 @@ from __future__ import annotations
 import ast
 import operator
 import re
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation, Overflow, ROUND_HALF_UP
 from typing import Any, Dict, List, Optional
 
 from .primitives import CENT, D, check_journal_entry, fmt_money, parse_rate, r2, strict_int, to_bool
@@ -160,12 +160,17 @@ def eval_decimal_expr(expr: str) -> Dict[str, Any]:
             return D(funcs[node.func.id](*cargs, **ckwargs))
         raise ValueError(f"Unsupported expression element: {ast.dump(node)}")
 
-    tree = ast.parse(clean, mode="eval")
-    val = _eval(tree)
+    try:
+        tree = ast.parse(clean, mode="eval")
+        val = _eval(tree)
+        exact_str = str(val.normalize())
+        rounded_val = r2(val)
+    except (InvalidOperation, Overflow) as exc:
+        raise ValueError(f"Decimal arithmetic overflow or invalid operation in {expr!r}: {exc}") from exc
     return {
         "expr": expr,
-        "exact": str(val.normalize()),
-        "rounded_2": float(r2(val)),
+        "exact": exact_str,
+        "rounded_2": float(rounded_val),
         "formatted": fmt_money(val),
     }
 
@@ -183,8 +188,8 @@ def calc_lease(
     schedule: Any = False,
 ) -> Dict[str, Any]:
     years = strict_int(years, "years")
-    if years <= 0:
-        raise ValueError("years must be > 0")
+    if years <= 0 or years > 1200:
+        raise ValueError("years must be between 1 and 1200")
     is_due = to_bool(due)
     want_sched = to_bool(schedule)
     p = D(pmt)
@@ -253,8 +258,8 @@ def calc_sbita(
     training: Any = 0,
 ) -> Dict[str, Any]:
     years = strict_int(years, "years")
-    if years <= 0:
-        raise ValueError("years must be > 0")
+    if years <= 0 or years > 1200:
+        raise ValueError("years must be between 1 and 1200")
     p = D(pmt)
     r = parse_rate(rate, name="rate")
     prelim_d, impl_d, train_d = D(prelim), D(impl), D(training)
@@ -301,6 +306,8 @@ def calc_bond(
     if years <= 0 or freq <= 0:
         raise ValueError("years and freq must be > 0")
     n = years * freq
+    if n > 1200:
+        raise ValueError(f"total periods (years * freq = {n}) exceeds maximum of 1200")
     if period < 1 or period > n:
         raise ValueError(f"period {period} out of range 1..{n} (years * freq)")
 
@@ -316,25 +323,28 @@ def calc_bond(
     is_discount = price < fv
     cv = price
     int_exp = Decimal("0")
+    signed_amort = Decimal("0")
     amort = Decimal("0")
     for k in range(1, period + 1):
         if k == n:
             # Final period clears remaining unamortized discount/premium to reach exact face value
-            amort = r2(abs(fv - cv))
-            int_exp = r2(coupon + amort) if is_discount else r2(coupon - amort)
+            signed_amort = r2(fv - cv)
+            amort = abs(signed_amort)
+            int_exp = r2(coupon + signed_amort)
             cv = fv
         else:
             int_exp = r2(cv * rm_p)
-            amort = r2(abs(int_exp - coupon))
-            cv = r2(cv + amort) if is_discount else r2(cv - amort)
+            signed_amort = r2(int_exp - coupon)
+            amort = abs(signed_amort)
+            cv = r2(cv + signed_amort)
 
-    if is_discount and amort > 0:
+    if signed_amort > 0:
         je = [
             {"side": "DR", "account": "Interest Expense", "amount": float(int_exp)},
             {"side": "CR", "account": "Discount on Bonds Payable", "amount": float(amort)},
             {"side": "CR", "account": "Cash", "amount": float(coupon)},
         ]
-    elif price > fv and amort > 0:
+    elif signed_amort < 0:
         je = [
             {"side": "DR", "account": "Interest Expense", "amount": float(int_exp)},
             {"side": "DR", "account": "Premium on Bonds Payable", "amount": float(amort)},
@@ -1191,7 +1201,9 @@ def calc_depreciation(
         })
         chosen = yr_dep
     else:
-        if useful_life <= 0 or year < 1 or year > useful_life:
+        if useful_life <= 0 or useful_life > 1200:
+            raise ValueError("useful_life must be between 1 and 1200")
+        if year < 1 or year > useful_life:
             raise ValueError(f"year must be between 1 and useful_life ({useful_life})")
         nbv = c
         accum = Decimal("0.00")

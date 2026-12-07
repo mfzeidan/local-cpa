@@ -531,47 +531,61 @@ class TestM3ReviewQueueRulesAndPosting(unittest.TestCase):
         self.assertEqual(clr_res["target_account_code"], "1099")
 
         posted = post_ready_transactions(self.slug, data_dir=self.data_dir)
-        self.assertEqual(posted["posted_entries"], 2)  # 1 XFER JE + 1 clearing JE
+        self.assertEqual(posted["posted_entries"], 3)  # 2 cross-date XFER clearing JEs + 1 unpaired clearing JE
         self.assertEqual(posted["posted_txns"], 3)
         self.assertEqual(posted["paired_transfers_posted"], 1)
 
-        xfer_entry = next(e for e in posted["entries"] if e["link_type"] == "transfer_pair")
-        self.assertEqual(xfer_entry["reference"], "XFER:fp_cc_001:fp_chk_001")
+        xfer_entries = [e for e in posted["entries"] if e["link_type"] == "transfer_pair"]
+        self.assertEqual(len(xfer_entries), 2)
+        out_entry = next(e for e in xfer_entries if e["reference"] == "XFER:fp_cc_001:fp_chk_001:OUT")
+        in_entry = next(e for e in xfer_entries if e["reference"] == "XFER:fp_cc_001:fp_chk_001:IN")
 
         con = open_workspace_ledger_ro(self.slug, data_dir=self.data_dir)
         try:
-            # Verify 1 JE: DR 2110 $400 (reduces CC liability) / CR 1010 $400 (reduces checking)
-            jlines = con.execute(
+            # Verify 2 balanced JEs routed through 1099 Transfers Clearing on each leg's respective date:
+            # OUT (2026-01-20): DR 1099 $400 / CR 1010 $400
+            out_lines = con.execute(
                 "SELECT account_code, debit_cents, credit_cents FROM journal_lines WHERE entry_id = ? ORDER BY id",
-                (xfer_entry["entry_id"],),
+                (out_entry["entry_id"],),
             ).fetchall()
             self.assertEqual(
-                [(r["account_code"], r["debit_cents"], r["credit_cents"]) for r in jlines],
-                [("2110", 400_00, 0), ("1010", 0, 400_00)],
+                [(r["account_code"], r["debit_cents"], r["credit_cents"]) for r in out_lines],
+                [("1099", 400_00, 0), ("1010", 0, 400_00)],
+            )
+            # IN (2026-01-21): DR 2110 $400 / CR 1099 $400
+            in_lines = con.execute(
+                "SELECT account_code, debit_cents, credit_cents FROM journal_lines WHERE entry_id = ? ORDER BY id",
+                (in_entry["entry_id"],),
+            ).fetchall()
+            self.assertEqual(
+                [(r["account_code"], r["debit_cents"], r["credit_cents"]) for r in in_lines],
+                [("2110", 400_00, 0), ("1099", 0, 400_00)],
             )
 
-            # Verify 2 entry_links rows carrying both bank_txn_ids and source_document_ids
+            # Verify entry_links rows carry each leg's bank_txn_id and source_document_id
             links = con.execute(
-                "SELECT bank_txn_id, source_document_id, link_type FROM entry_links WHERE entry_id = ? ORDER BY bank_txn_id",
-                (xfer_entry["entry_id"],),
+                "SELECT entry_id, bank_txn_id, source_document_id, link_type FROM entry_links WHERE entry_id IN (?, ?) ORDER BY bank_txn_id",
+                (out_entry["entry_id"], in_entry["entry_id"]),
             ).fetchall()
             self.assertEqual(len(links), 2)
             self.assertEqual(
-                [(r["bank_txn_id"], r["source_document_id"], r["link_type"]) for r in links],
+                [(r["entry_id"], r["bank_txn_id"], r["source_document_id"], r["link_type"]) for r in links],
                 [
-                    (chk_ids[0], doc_chk, "transfer_pair"),
-                    (cc_ids[0], doc_cc, "transfer_pair"),
+                    (out_entry["entry_id"], chk_ids[0], doc_chk, "transfer_pair"),
+                    (in_entry["entry_id"], cc_ids[0], doc_cc, "transfer_pair"),
                 ],
             )
 
-            # Both txn_review rows posted with same posted_entry_id
-            tr_rows = con.execute(
-                "SELECT bank_txn_id, status, posted_entry_id FROM txn_review WHERE bank_txn_id IN (?, ?) ORDER BY bank_txn_id",
-                (chk_ids[0], cc_ids[0]),
-            ).fetchall()
-            for r in tr_rows:
-                self.assertEqual(r["status"], "posted")
-                self.assertEqual(r["posted_entry_id"], xfer_entry["entry_id"])
+            # Both txn_review rows posted with their respective leg's posted_entry_id
+            tr_rows = {
+                r["bank_txn_id"]: (r["status"], r["posted_entry_id"])
+                for r in con.execute(
+                    "SELECT bank_txn_id, status, posted_entry_id FROM txn_review WHERE bank_txn_id IN (?, ?)",
+                    (chk_ids[0], cc_ids[0]),
+                ).fetchall()
+            }
+            self.assertEqual(tr_rows[chk_ids[0]], ("posted", out_entry["entry_id"]))
+            self.assertEqual(tr_rows[cc_ids[0]], ("posted", in_entry["entry_id"]))
         finally:
             con.close()
 
@@ -1096,7 +1110,7 @@ class TestM3ReviewQueueRulesAndPosting(unittest.TestCase):
 
         mark_transfer(self.slug, chk_ids[2], paired_bank_txn_id=cc_ids[0], data_dir=self.data_dir)
         reposted = post_ready_transactions(self.slug, data_dir=self.data_dir)
-        self.assertEqual(reposted["posted_entries"], 1)
+        self.assertEqual(reposted["posted_entries"], 2)  # cross-date paired transfer posts 2 JEs via 1099
         self.assertEqual(reposted["paired_transfers_posted"], 1)
 
         # Verify chain integrity and exact final balances after reclasses + reversal + re-post

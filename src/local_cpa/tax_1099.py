@@ -15,6 +15,7 @@ from __future__ import annotations
 import csv
 import io
 import json
+import re
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple, Union
@@ -31,6 +32,51 @@ from .tax_tables import (
 
 _EXPENSE_TYPES = frozenset({"EXPENSE", "EXPENDITURE", "OFU"})
 _CORPORATE_CLASSES = frozenset({"c_corp", "s_corp"})
+_RENT_WORD_RE = re.compile(r"\bRENTS?\b", re.IGNORECASE)
+_MEDICAL_WORD_RE = re.compile(
+    r"\b(?:MEDICAL|HEALTH\s*CARE|HEALTHCARE|CLINIC|DENTAL|DENTIST|DOCTOR|PHYSICIAN|HOSPITAL|PHARMACY|THERAPY|CHIROPRACT|OPTOMETR)\b",
+    re.IGNORECASE,
+)
+_LEGAL_WORD_RE = re.compile(
+    r"\b(?:LEGAL|LAW\s+FIRM|LAW\s+OFFICE|ATTORNEY|COUNSEL|ESQ)\b",
+    re.IGNORECASE,
+)
+
+
+def _classify_1099_form_and_box(
+    accounts: Set[str],
+    account_meta: Dict[str, Dict[str, str]],
+    *,
+    is_legal_or_medical: bool = False,
+    tax_classification: str = "",
+    vendor_name: str = "",
+    vendor_notes: str = "",
+) -> Tuple[str, str]:
+    """
+    Classify a 1099-tracked vendor or unmapped payee into Form 1099-NEC vs. Form 1099-MISC
+    and the corresponding IRS box label:
+      - Rent accounts (e.g., Schedule C 6201/6202, S-Corp 6110, Partnership 6130) -> 1099-MISC Box 1 (Rents)
+      - Medical & health care payments (is_legal_or_medical=1, including corporate medical) -> 1099-MISC Box 6 (Medical & Health Care)
+      - Nonemployee compensation & legal services -> 1099-NEC Box 1 (Nonemployee Compensation)
+    """
+    for acode in accounts:
+        ameta = account_meta.get(acode)
+        if ameta is not None:
+            if _RENT_WORD_RE.search(str(ameta.get("name") or "")):
+                return ("1099-MISC", "Box 1 (Rents)")
+        elif acode in {"6201", "6202"}:
+            return ("1099-MISC", "Box 1 (Rents)")
+
+    if is_legal_or_medical:
+        v_text = f"{vendor_name} {vendor_notes}"
+        if _MEDICAL_WORD_RE.search(v_text):
+            return ("1099-MISC", "Box 6 (Medical & Health Care)")
+        if _LEGAL_WORD_RE.search(v_text):
+            return ("1099-NEC", "Box 1 (Nonemployee Compensation)")
+        if str(tax_classification or "").strip().lower() in _CORPORATE_CLASSES:
+            return ("1099-MISC", "Box 6 (Medical & Health Care)")
+
+    return ("1099-NEC", "Box 1 (Nonemployee Compensation)")
 
 
 def _fmt_cents(cents: int) -> str:
@@ -440,12 +486,22 @@ def compute_1099_nec_worksheet(
             and (w9_status != "received")
             and (rep_cents >= approaching_threshold_cents)
         )
+        form_type, form_box = _classify_1099_form_and_box(
+            agg["accounts"],
+            account_meta,
+            is_legal_or_medical=bool(int(v["is_legal_or_medical"])),
+            tax_classification=str(v["tax_classification"] or ""),
+            vendor_name=str(v["name"] or ""),
+            vendor_notes=str(v.get("notes") or ""),
+        )
 
         row_dict = {
             "vendor_id": vid,
             "vendor_name": v["name"],
             "tax_classification": v["tax_classification"],
             "is_legal_or_medical": bool(int(v["is_legal_or_medical"])),
+            "form_type": form_type,
+            "form_box": form_box,
             "w9_status": w9_status,
             "tin_last4": v["tin_last4"],
             "is_exempt": is_exempt,
@@ -474,6 +530,8 @@ def compute_1099_nec_worksheet(
                     "vendor_name": v["name"],
                     "tax_classification": v["tax_classification"],
                     "is_legal_or_medical": bool(int(v["is_legal_or_medical"])),
+                    "form_type": form_type,
+                    "form_box": form_box,
                     "w9_status": w9_status,
                     "tin_last4": v["tin_last4"],
                     "reportable_rail_cents": rep_cents,
@@ -511,9 +569,16 @@ def compute_1099_nec_worksheet(
         rep_cents = int(uagg["reportable_rail_cents"])
         excl_cents = int(uagg["excluded_card_or_tpso_cents"])
         tot_cents = rep_cents + excl_cents
+        u_form_type, u_form_box = _classify_1099_form_and_box(
+            uagg["accounts"],
+            account_meta,
+            vendor_name=str(uagg["payee"] or ""),
+        )
         unmapped_rows.append(
             {
                 "payee": uagg["payee"],
+                "form_type": u_form_type,
+                "form_box": u_form_box,
                 "reportable_rail_cents": rep_cents,
                 "reportable_rail_amount": from_cents(rep_cents),
                 "reportable_rail_formatted": _fmt_cents(rep_cents),

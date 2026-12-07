@@ -495,6 +495,36 @@ def _detect_workspace_template(con: sqlite3.Connection) -> str:
     return "schedule-c-cash"
 
 
+def _resolve_workspace_de_minimis_threshold_cents(con: sqlite3.Connection) -> int:
+    from .tax_tables import DE_MINIMIS_SAFE_HARBOR_CENTS
+
+    rows = con.execute(
+        """
+        SELECT key, value FROM ext_meta
+        WHERE key IN (
+            'de_minimis_threshold_cents',
+            'de_minimis_safe_harbor_cents',
+            'capitalization_threshold_cents'
+        )
+        """
+    ).fetchall()
+    meta = {str(r[0]): str(r[1]) for r in rows}
+    for key in (
+        "de_minimis_threshold_cents",
+        "de_minimis_safe_harbor_cents",
+        "capitalization_threshold_cents",
+    ):
+        raw = meta.get(key)
+        if raw is not None and raw.strip() != "":
+            try:
+                val = strict_int(raw.strip(), key)
+                if val > 0:
+                    return val
+            except ValueError:
+                pass
+    return DE_MINIMIS_SAFE_HARBOR_CENTS
+
+
 def _rule_matches(rule: Dict[str, Any], norm_payee: str, raw_description: str) -> bool:
     pattern = str(rule.get("pattern") or "")
     if not pattern.strip():
@@ -533,7 +563,7 @@ def apply_waterfall_suggestions(
       1. Guardrail detectors (`detect_guardrails`) — always recorded on every row.
       2. Client `rules` (`active=1`, priority ASC, id ASC), then `firm_rules`.
          Only tier eligible for `status='ready'`, and ONLY IF `rule.auto_approve == 1`
-         AND `not guard['auto_approve_blocked']`.
+         AND `not guard['auto_approve_blocked']` AND `not guard['de_minimis_flag']`.
       3. Client History (`>= 2` prior `ready`/`posted` rows for `norm_payee` with 100%
          account agreement and not `auto_approve_blocked`) -> `history`, confidence 0.95.
       4. Guardrail `suggested_account_code` (`guardrail`, confidence 0.90) OR
@@ -617,6 +647,7 @@ def apply_waterfall_suggestions(
 
         now = _utc_now_iso()
         ws_template = _detect_workspace_template(con)
+        de_minimis_threshold_cents = _resolve_workspace_de_minimis_threshold_cents(con)
         counts: Dict[str, int] = {
             "processed": 0,
             "auto_approved": 0,
@@ -638,7 +669,13 @@ def apply_waterfall_suggestions(
             signed_cents = int(row["signed_cents"])
             bank_kind = row["bank_kind"]
 
-            guard = detect_guardrails(raw_desc, norm_payee, signed_cents, bank_kind=bank_kind)
+            guard = detect_guardrails(
+                raw_desc,
+                norm_payee,
+                signed_cents,
+                bank_kind=bank_kind,
+                threshold_cents=de_minimis_threshold_cents,
+            )
             flags_json = json.dumps(guard["flags"])
             de_minimis_int = 1 if guard["de_minimis_flag"] else 0
             if de_minimis_int:
@@ -671,7 +708,11 @@ def apply_waterfall_suggestions(
                 confidence = 1.0
                 counts["client_rule"] += 1
 
-                if int(matched_client_rule.get("auto_approve", 0)) == 1 and not guard["auto_approve_blocked"]:
+                if (
+                    int(matched_client_rule.get("auto_approve", 0)) == 1
+                    and not guard["auto_approve_blocked"]
+                    and not de_minimis_int
+                ):
                     new_status = "ready"
                     counts["auto_approved"] += 1
                     reason = f"Client rule auto-approved (pattern: {matched_client_rule['pattern']})"
@@ -679,6 +720,11 @@ def apply_waterfall_suggestions(
                     reason = (
                         f"Client rule matched (pattern: {matched_client_rule['pattern']}), "
                         f"but auto-approve blocked: {guard['block_reason']}"
+                    )
+                elif int(matched_client_rule.get("auto_approve", 0)) == 1 and de_minimis_int:
+                    reason = (
+                        f"Client rule matched (pattern: {matched_client_rule['pattern']}), "
+                        f"but auto-approve blocked by de minimis capitalization review (Treas. Reg. § 1.263(a)-1(f))."
                     )
                 else:
                     reason = f"Client rule suggestion (pattern: {matched_client_rule['pattern']})"
@@ -715,7 +761,11 @@ def apply_waterfall_suggestions(
                     confidence = 1.0
                     counts["firm_rule"] += 1
 
-                    if int(matched_firm_rule.get("auto_approve", 0)) == 1 and not guard["auto_approve_blocked"]:
+                    if (
+                        int(matched_firm_rule.get("auto_approve", 0)) == 1
+                        and not guard["auto_approve_blocked"]
+                        and not de_minimis_int
+                    ):
                         new_status = "ready"
                         counts["auto_approved"] += 1
                         reason = f"Firm rule auto-approved (pattern: {matched_firm_rule['pattern']})"
@@ -723,6 +773,11 @@ def apply_waterfall_suggestions(
                         reason = (
                             f"Firm rule matched (pattern: {matched_firm_rule['pattern']}), "
                             f"but auto-approve blocked: {guard['block_reason']}"
+                        )
+                    elif int(matched_firm_rule.get("auto_approve", 0)) == 1 and de_minimis_int:
+                        reason = (
+                            f"Firm rule matched (pattern: {matched_firm_rule['pattern']}), "
+                            f"but auto-approve blocked by de minimis capitalization review (Treas. Reg. § 1.263(a)-1(f))."
                         )
                     else:
                         reason = f"Firm rule suggestion (pattern: {matched_firm_rule['pattern']})"
@@ -848,12 +903,14 @@ def pair_transfers(
                    tr.target_account_code,
                    tr.paired_bank_txn_id,
                    tr.suggestion_source,
-                   tr.reason
+                   tr.reason,
+                   tr.splits_json
             FROM bank_txns bt
             JOIN bank_accounts ba ON ba.id = bt.bank_account_id
             JOIN txn_review tr ON tr.bank_txn_id = bt.id
-            WHERE tr.status NOT IN ('posted', 'excluded_dup')
+            WHERE tr.status NOT IN ('posted', 'excluded_dup', 'ready')
               AND tr.paired_bank_txn_id IS NULL
+              AND (tr.splits_json IS NULL OR TRIM(tr.splits_json) IN ('', '[]'))
               AND bt.signed_cents != 0
             ORDER BY bt.txn_date ASC, bt.id ASC
             """
@@ -863,6 +920,12 @@ def pair_transfers(
         inflows: List[Dict[str, Any]] = []
         for r in rows:
             item = dict(r)
+            # Never overwrite transactions that are already ready or have non-empty splits_json
+            if item.get("status") == "ready":
+                continue
+            raw_splits = str(item.get("splits_json") or "").strip()
+            if raw_splits and raw_splits != "[]":
+                continue
             item["_dt"] = datetime.date.fromisoformat(item["txn_date"])
             sig = has_transfer_signal(
                 str(item.get("raw_description") or ""),
@@ -871,13 +934,6 @@ def pair_transfers(
                 bank_kind=str(item.get("bank_kind") or "checking"),
             ) or (str(item.get("target_account_code") or "") == "1099")
             item["_transfer_signal"] = sig
-            # Never clobber an already-ready non-transfer categorization (manual/auto-rule)
-            if (
-                item.get("status") == "ready"
-                and item.get("target_account_code") not in (None, "", "1099")
-                and not sig
-            ):
-                continue
             if int(item["signed_cents"]) < 0:
                 outflows.append(item)
             else:

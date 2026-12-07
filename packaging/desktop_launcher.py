@@ -43,21 +43,36 @@ _CLI_SUBCOMMANDS = frozenset({
     "prompt",
     "web",
     "calc",
-    "intake",
     "audit",
     "rag",
-    "chat",
-    "eval",
-    "serve",
-    "demo",
 })
+
+_GLOBAL_VALUE_FLAGS = frozenset({"--data-dir", "--port"})
+
+
+def _first_positional_arg(raw_argv: Sequence[str]) -> Optional[str]:
+    """Return the first positional token in `raw_argv`, skipping leading global flags."""
+    i = 0
+    n = len(raw_argv)
+    while i < n:
+        tok = raw_argv[i]
+        if tok == "--":
+            return raw_argv[i + 1] if i + 1 < n else None
+        if tok in _GLOBAL_VALUE_FLAGS:
+            i += 2
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        return tok
+    return None
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
-    if raw_argv and raw_argv[0] in _CLI_SUBCOMMANDS:
+    if _first_positional_arg(raw_argv) in _CLI_SUBCOMMANDS:
         from local_cpa.cli import main as cli_main
-        return cli_main(raw_argv)
+        return int(cli_main(raw_argv) or 0)
 
     parser = argparse.ArgumentParser(
         prog="LocalCPA",

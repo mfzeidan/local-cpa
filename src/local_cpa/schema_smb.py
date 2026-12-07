@@ -437,16 +437,17 @@ SMB_DDL_STATEMENTS: Tuple[str, ...] = (
     """
     CREATE TRIGGER IF NOT EXISTS enforce_hard_period_lock
     BEFORE INSERT ON journal_entries
-    WHEN (
-        SELECT event_type FROM period_locks
-        WHERE event_type IN ('hard_lock', 'reopen')
-        ORDER BY id DESC LIMIT 1
-    ) = 'hard_lock'
-      AND NEW.entry_date <= (
-        SELECT lock_through_date FROM period_locks
-        WHERE event_type IN ('hard_lock', 'reopen')
-        ORDER BY id DESC LIMIT 1
-      )
+    WHEN EXISTS (
+        SELECT 1 FROM period_locks h
+        WHERE h.event_type = 'hard_lock'
+          AND NEW.entry_date <= h.lock_through_date
+          AND NOT EXISTS (
+              SELECT 1 FROM period_locks r
+              WHERE r.event_type = 'reopen'
+                AND r.id > h.id
+                AND r.lock_through_date <= h.lock_through_date
+          )
+    )
     BEGIN
         SELECT RAISE(ABORT, 'Period lock violation: cannot post journal entry on or before active hard_lock date.');
     END
@@ -700,26 +701,28 @@ def ensure_smb_schema(
     for stmt in SMB_DDL_STATEMENTS:
         con.execute(stmt)
 
-    # Upgrade legacy `enforce_hard_period_lock` trigger if it lacks `WHERE event_type IN ('hard_lock', 'reopen')`
+    # Upgrade legacy `enforce_hard_period_lock` trigger so later-period reopens cannot
+    # globally unlock earlier hard_locks.
     trig_row = con.execute(
         "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='enforce_hard_period_lock'"
     ).fetchone()
-    if trig_row and trig_row[0] and "IN ('hard_lock', 'reopen')" not in str(trig_row[0]):
+    if trig_row and trig_row[0] and "r.lock_through_date <= h.lock_through_date" not in str(trig_row[0]):
         con.execute("DROP TRIGGER IF EXISTS enforce_hard_period_lock")
         con.execute(
             """
             CREATE TRIGGER enforce_hard_period_lock
             BEFORE INSERT ON journal_entries
-            WHEN (
-                SELECT event_type FROM period_locks
-                WHERE event_type IN ('hard_lock', 'reopen')
-                ORDER BY id DESC LIMIT 1
-            ) = 'hard_lock'
-              AND NEW.entry_date <= (
-                SELECT lock_through_date FROM period_locks
-                WHERE event_type IN ('hard_lock', 'reopen')
-                ORDER BY id DESC LIMIT 1
-              )
+            WHEN EXISTS (
+                SELECT 1 FROM period_locks h
+                WHERE h.event_type = 'hard_lock'
+                  AND NEW.entry_date <= h.lock_through_date
+                  AND NOT EXISTS (
+                      SELECT 1 FROM period_locks r
+                      WHERE r.event_type = 'reopen'
+                        AND r.id > h.id
+                        AND r.lock_through_date <= h.lock_through_date
+                  )
+            )
             BEGIN
                 SELECT RAISE(ABORT, 'Period lock violation: cannot post journal entry on or before active hard_lock date.');
             END
@@ -854,8 +857,17 @@ def get_fiscal_year_meta(con: sqlite3.Connection) -> Dict[str, Any]:
 
 def get_active_period_lock(con: sqlite3.Connection) -> Optional[Dict[str, Any]]:
     """
-    Return the latest `period_locks` row as a dict, or None if no lock events exist
+    Return the effective active `period_locks` row as a dict, or None if no lock events exist
     or if the ledger predates SMB sidecar tables. Strictly read-only (safe on mode=ro).
+
+    Precedence:
+    1. Any active `hard_lock` (not superseded by a subsequent `reopen` with
+       `reopen.lock_through_date <= hard_lock.lock_through_date`), picking the
+       latest `lock_through_date` (tie-break by `id DESC`). A `soft_lock` or a
+       later-period `reopen` never hides an active `hard_lock`.
+    2. Otherwise, any active `soft_lock` (not superseded by a subsequent `reopen`
+       with `reopen.lock_through_date <= soft_lock.lock_through_date`).
+    3. Otherwise, the most recent `period_locks` row (e.g., `reopen`).
     """
     has_table = (
         con.execute(
@@ -865,10 +877,48 @@ def get_active_period_lock(con: sqlite3.Connection) -> Optional[Dict[str, Any]]:
     )
     if not has_table:
         return None
+
     row = con.execute(
-        "SELECT id, event_type, lock_through_date, reason, actor, tb_digest, head_hash, created_at "
-        "FROM period_locks ORDER BY id DESC LIMIT 1"
+        """
+        SELECT h.id, h.event_type, h.lock_through_date, h.reason, h.actor,
+               h.tb_digest, h.head_hash, h.created_at
+        FROM period_locks h
+        WHERE h.event_type = 'hard_lock'
+          AND NOT EXISTS (
+              SELECT 1 FROM period_locks r
+              WHERE r.event_type = 'reopen'
+                AND r.id > h.id
+                AND r.lock_through_date <= h.lock_through_date
+          )
+        ORDER BY h.lock_through_date DESC, h.id DESC
+        LIMIT 1
+        """
     ).fetchone()
+
+    if row is None:
+        row = con.execute(
+            """
+            SELECT s.id, s.event_type, s.lock_through_date, s.reason, s.actor,
+                   s.tb_digest, s.head_hash, s.created_at
+            FROM period_locks s
+            WHERE s.event_type = 'soft_lock'
+              AND NOT EXISTS (
+                  SELECT 1 FROM period_locks r
+                  WHERE r.event_type = 'reopen'
+                    AND r.id > s.id
+                    AND r.lock_through_date <= s.lock_through_date
+              )
+            ORDER BY s.lock_through_date DESC, s.id DESC
+            LIMIT 1
+            """
+        ).fetchone()
+
+    if row is None:
+        row = con.execute(
+            "SELECT id, event_type, lock_through_date, reason, actor, tb_digest, head_hash, created_at "
+            "FROM period_locks ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+
     if not row:
         return None
     return {
@@ -883,6 +933,146 @@ def get_active_period_lock(con: sqlite3.Connection) -> Optional[Dict[str, Any]]:
     }
 
 
+def _verify_chain_on_con(con: sqlite3.Connection) -> Dict[str, Any]:
+    """Verify the Schema v1/v2 journal hash chain using an already-open connection."""
+    import hmac as _hmac
+
+    from .ledger import (
+        SCHEMA_VERSION,
+        _active_hmac_key,
+        _compute_entry_hash_v1,
+        _key_fingerprint,
+        _read_meta,
+        compute_entry_hash,
+    )
+
+    meta = _read_meta(con)
+    ver = meta.get("schema_version", "1")
+    bound_mode = meta.get("chain_mode", "sha256")
+    bound_fp = meta.get("key_fingerprint", "")
+    key = _active_hmac_key(None)
+
+    if ver == SCHEMA_VERSION and bound_mode == "hmac-sha256":
+        if not key or not _hmac.compare_digest(
+            _key_fingerprint(key).encode("ascii"), bound_fp.encode("ascii")
+        ):
+            return {
+                "valid": False,
+                "error": "HMAC key missing or does not match ledger key fingerprint.",
+            }
+
+    funds_map = {
+        r["code"]: (r["fund_type"], r["basis"])
+        for r in con.execute("SELECT code, fund_type, basis FROM funds").fetchall()
+    }
+    accts_map = {
+        r["code"]: (r["acct_type"], r["normal_side"], r["gasb34_class"])
+        for r in con.execute(
+            "SELECT code, acct_type, normal_side, gasb34_class FROM accounts"
+        ).fetchall()
+    }
+
+    entries = con.execute("SELECT * FROM journal_entries ORDER BY id ASC").fetchall()
+    prev = "GENESIS"
+    for e in entries:
+        lines = []
+        for r in con.execute(
+            "SELECT account_code, debit_cents, credit_cents, memo FROM journal_lines WHERE entry_id = ?",
+            (e["id"],),
+        ).fetchall():
+            am = accts_map.get(r["account_code"], ("", "", ""))
+            lines.append(
+                {
+                    "account_code": r["account_code"],
+                    "debit_cents": r["debit_cents"],
+                    "credit_cents": r["credit_cents"],
+                    "memo": r["memo"],
+                    "acct_type": am[0],
+                    "normal_side": am[1],
+                    "gasb34_class": am[2],
+                }
+            )
+        dr = sum(l["debit_cents"] for l in lines)
+        cr = sum(l["credit_cents"] for l in lines)
+        if dr != cr or dr <= 0:
+            return {"valid": False, "error": f"Entry #{e['id']} unbalanced", "checked": e["id"]}
+
+        if ver == "1":
+            expected = _compute_entry_hash_v1(
+                prev, e["entry_date"], e["fund_code"], e["description"], e["reference"], lines
+            )
+        else:
+            expected = compute_entry_hash(
+                prev,
+                e["entry_date"],
+                e["fund_code"],
+                e["description"],
+                e["reference"],
+                e["reverses_entry_id"],
+                e["created_at"],
+                lines,
+                fund_meta=funds_map.get(e["fund_code"]),
+                hmac_key=key if bound_mode == "hmac-sha256" else "",
+            )
+        if e["prev_hash"] != prev or e["entry_hash"] != expected:
+            return {
+                "valid": False,
+                "error": f"Hash chain mismatch at entry #{e['id']}",
+                "checked": e["id"],
+            }
+        prev = expected
+
+    return {
+        "valid": True,
+        "entries_verified": len(entries),
+        "head_hash": prev[:16],
+    }
+
+
+def _compute_tb_digest_on_con(con: sqlite3.Connection, as_of: str) -> str:
+    """Compute the deterministic integer-cent SHA-256 trial balance digest on `con`."""
+    rows = con.execute(
+        """
+        SELECT a.code,
+               SUM(jl.debit_cents) AS dr_cents,
+               SUM(jl.credit_cents) AS cr_cents
+        FROM journal_lines jl
+        JOIN journal_entries je ON je.id = jl.entry_id
+        JOIN accounts a ON a.code = jl.account_code
+        WHERE je.entry_date <= ?
+          AND a.acct_type NOT IN ('BUDGET_DR', 'BUDGET_CR')
+        GROUP BY a.code
+        ORDER BY a.code
+        """,
+        (as_of,),
+    ).fetchall()
+
+    tot_dr = 0
+    tot_cr = 0
+    accounts_list = []
+    for r in rows:
+        net = int(r["dr_cents"]) - int(r["cr_cents"])
+        if net == 0:
+            continue
+        dr_bal = net if net > 0 else 0
+        cr_bal = -net if net < 0 else 0
+        tot_dr += dr_bal
+        tot_cr += cr_bal
+        accounts_list.append([r["code"], dr_bal, cr_bal])
+
+    canonical_tb = json.dumps(
+        {
+            "as_of": as_of,
+            "accounts": accounts_list,
+            "total_debit_cents": tot_dr,
+            "total_credit_cents": tot_cr,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(canonical_tb).hexdigest()
+
+
 def set_period_lock(
     db_path: Path,
     event_type: str,
@@ -892,17 +1082,14 @@ def set_period_lock(
 ) -> Dict[str, Any]:
     """
     Append an immutable `soft_lock`, `hard_lock`, or `reopen` event to `period_locks`,
-    recording a deterministic integer-cent SHA-256 `tb_digest` from `trial_balance()`
-    and the verified ledger `head_hash` from `verify_chain()`.
+    recording a deterministic integer-cent SHA-256 `tb_digest` and the verified ledger
+    `head_hash` inside a single `BEGIN IMMEDIATE` transaction (no TOCTOU window).
     """
     from .ledger import (
         _safe_rollback,
         _utc_now_iso,
         open_ledger,
-        to_cents,
-        trial_balance,
         validate_iso_date,
-        verify_chain,
     )
 
     etype = str(event_type).strip().lower()
@@ -916,40 +1103,22 @@ def set_period_lock(
         raise ValueError("reason is required for period lock/reopen events.")
     actor_clean = str(actor).strip() or "cpa"
 
-    chain = verify_chain(db_path)
-    if not chain.get("valid"):
-        raise ValueError(
-            f"Cannot record period lock on invalid hash chain: {chain.get('error', 'unknown error')}"
-        )
-    head_hash = str(chain.get("head_hash", "GENESIS"))
-
-    tb = trial_balance(db_path, as_of=ldate)
-    canonical_tb = json.dumps(
-        {
-            "as_of": ldate,
-            "accounts": [
-                [
-                    a["account_code"],
-                    to_cents(a["debit_balance"]),
-                    to_cents(a["credit_balance"]),
-                ]
-                for a in tb["accounts"]
-            ],
-            "total_debit_cents": to_cents(tb["total_debit"]),
-            "total_credit_cents": to_cents(tb["total_credit"]),
-        },
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode("utf-8")
-    tb_digest = hashlib.sha256(canonical_tb).hexdigest()
-
-    created_at = _utc_now_iso()
     con = open_ledger(db_path)
     in_tx = False
     try:
         con.execute("BEGIN IMMEDIATE")
         in_tx = True
         ensure_smb_schema(con)
+
+        chain = _verify_chain_on_con(con)
+        if not chain.get("valid"):
+            raise ValueError(
+                f"Cannot record period lock on invalid hash chain: {chain.get('error', 'unknown error')}"
+            )
+        head_hash = str(chain.get("head_hash", "GENESIS"))
+        tb_digest = _compute_tb_digest_on_con(con, ldate)
+        created_at = _utc_now_iso()
+
         cur = con.execute(
             """
             INSERT INTO period_locks(

@@ -37,6 +37,7 @@ import json
 import re
 import secrets
 import sys
+import threading
 import urllib.parse
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -1425,7 +1426,15 @@ def handle_smb_agent_tool_call(
                     "Tier B safety guard: overwriting an existing demo workspace is disabled "
                     "unless --allow-direct-post (LOCAL_CPA_MCP_ALLOW_WRITES=1) is enabled."
                 )
-            auto_post = to_bool(args.get("auto_post_core", True))
+            if "auto_post_core" in args and args["auto_post_core"] is not None:
+                auto_post = to_bool(args["auto_post_core"])
+                if auto_post and not allow_ledger_writes:
+                    raise PermissionError(
+                        "Tier B safety guard: auto_post_core=True posts journal entries to the GL "
+                        "and requires allow_ledger_writes (--allow-direct-post)."
+                    )
+            else:
+                auto_post = bool(allow_ledger_writes)
             return seed_demo_workspace(
                 slug=demo_slug,
                 overwrite=overwrite,
@@ -1474,6 +1483,11 @@ def handle_smb_agent_tool_call(
         open_cents = _require_exact_int(
             args.get("opening_balance_cents", 0), "opening_balance_cents"
         )
+        if open_cents != 0 and not allow_ledger_writes:
+            raise PermissionError(
+                "Setting a non-zero opening_balance_cents posts an OPENING journal entry "
+                "and requires allow_ledger_writes (--allow-direct-post)."
+            )
         odate = str(args["opening_date"]).strip() if args.get("opening_date") else None
         return add_bank_account(
             slug,
@@ -2296,6 +2310,7 @@ def handle_agent_jsonrpc_message(
                     allow_ledger_writes=allow_ledger_writes,
                     default_ledger_path=default_ledger_path,
                     default_rag_path=default_rag_path,
+                    data_dir=data_dir,
                 )
             else:
                 res = {"error": f"Unknown tool: {tname}"}
@@ -2342,6 +2357,7 @@ def is_loopback_host(host: str) -> bool:
 
 
 MAX_MCP_SESSIONS = 256
+MAX_JSONRPC_BATCH_SIZE = 50
 _SAFE_SESSION_RE = re.compile(r"^[A-Za-z0-9_-]{8,128}$")
 
 
@@ -2379,6 +2395,7 @@ class LocalCPAMcpHttpServer(ThreadingHTTPServer):
     allowed_hosts: FrozenSet[str] = frozenset()
     allowed_origins: FrozenSet[str] = frozenset()
     sessions: "OrderedDict[str, None]"
+    sessions_lock: threading.Lock
 
 
 def create_mcp_http_server(
@@ -2536,7 +2553,9 @@ def create_mcp_http_server(
                 auth_header = self.headers.get("Authorization", "")
                 parts = auth_header.split(" ", 1)
                 supplied = parts[1].strip() if len(parts) == 2 and parts[0].lower() == "bearer" else ""
-                if not supplied or not hmac.compare_digest(supplied, srv.bearer_token):
+                if not supplied or not hmac.compare_digest(
+                    supplied.encode("utf-8"), srv.bearer_token.encode("utf-8")
+                ):
                     self._send_json(
                         {
                             "jsonrpc": "2.0",
@@ -2609,14 +2628,15 @@ def create_mcp_http_server(
 
         def _register_session(self, incoming_session: str) -> str:
             srv: LocalCPAMcpHttpServer = self.server  # type: ignore[assignment]
-            if incoming_session and _SAFE_SESSION_RE.fullmatch(incoming_session) and incoming_session in srv.sessions:
-                srv.sessions.move_to_end(incoming_session)
-                return incoming_session
-            session_id = secrets.token_hex(16)
-            srv.sessions[session_id] = None
-            while len(srv.sessions) > MAX_MCP_SESSIONS:
-                srv.sessions.popitem(last=False)
-            return session_id
+            with srv.sessions_lock:
+                if incoming_session and _SAFE_SESSION_RE.fullmatch(incoming_session) and incoming_session in srv.sessions:
+                    srv.sessions.move_to_end(incoming_session)
+                    return incoming_session
+                session_id = secrets.token_hex(16)
+                srv.sessions[session_id] = None
+                while len(srv.sessions) > MAX_MCP_SESSIONS:
+                    srv.sessions.popitem(last=False)
+                return session_id
 
         def do_GET(self) -> None:
             if not self._check_host():
@@ -2657,7 +2677,8 @@ def create_mcp_http_server(
             srv: LocalCPAMcpHttpServer = self.server  # type: ignore[assignment]
             sess = (self.headers.get("Mcp-Session-Id") or "").strip()
             if sess:
-                srv.sessions.pop(sess, None)
+                with srv.sessions_lock:
+                    srv.sessions.pop(sess, None)
             self._send_empty(HTTPStatus.NO_CONTENT)
 
         def do_POST(self) -> None:
@@ -2705,9 +2726,24 @@ def create_mcp_http_server(
                 if payload.get("method") == "initialize":
                     session_id = self._register_session(incoming_session)
                     extra_headers["Mcp-Session-Id"] = session_id
-                elif incoming_session and incoming_session in srv.sessions:
-                    srv.sessions.move_to_end(incoming_session)
-                    extra_headers["Mcp-Session-Id"] = incoming_session
+                elif incoming_session:
+                    with srv.sessions_lock:
+                        if incoming_session in srv.sessions:
+                            srv.sessions.move_to_end(incoming_session)
+                            extra_headers["Mcp-Session-Id"] = incoming_session
+                        else:
+                            self._send_json(
+                                {
+                                    "jsonrpc": "2.0",
+                                    "id": payload.get("id"),
+                                    "error": {
+                                        "code": -32004,
+                                        "message": "Session not found or expired. Re-initialize to obtain a new Mcp-Session-Id.",
+                                    },
+                                },
+                                HTTPStatus.NOT_FOUND,
+                            )
+                            return
 
                 resp = dispatcher(payload)
                 if resp is None:
@@ -2728,13 +2764,42 @@ def create_mcp_http_server(
                     )
                     return
 
+                if len(payload) > MAX_JSONRPC_BATCH_SIZE:
+                    self._send_json(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": None,
+                            "error": {
+                                "code": -32600,
+                                "message": f"Invalid Request: JSON-RPC batch exceeds maximum of {MAX_JSONRPC_BATCH_SIZE} items",
+                            },
+                        },
+                        HTTPStatus.BAD_REQUEST,
+                    )
+                    return
+
                 has_init = any(isinstance(item, dict) and item.get("method") == "initialize" for item in payload)
                 if has_init:
                     session_id = self._register_session(incoming_session)
                     extra_headers["Mcp-Session-Id"] = session_id
-                elif incoming_session and incoming_session in srv.sessions:
-                    srv.sessions.move_to_end(incoming_session)
-                    extra_headers["Mcp-Session-Id"] = incoming_session
+                elif incoming_session:
+                    with srv.sessions_lock:
+                        if incoming_session in srv.sessions:
+                            srv.sessions.move_to_end(incoming_session)
+                            extra_headers["Mcp-Session-Id"] = incoming_session
+                        else:
+                            self._send_json(
+                                {
+                                    "jsonrpc": "2.0",
+                                    "id": None,
+                                    "error": {
+                                        "code": -32004,
+                                        "message": "Session not found or expired. Re-initialize to obtain a new Mcp-Session-Id.",
+                                    },
+                                },
+                                HTTPStatus.NOT_FOUND,
+                            )
+                            return
 
                 responses: List[Dict[str, Any]] = []
                 for item in payload:
@@ -2780,6 +2845,7 @@ def create_mcp_http_server(
     srv.allowed_hosts = frozenset(hosts_set)
     srv.allowed_origins = frozenset(origins_set)
     srv.sessions = OrderedDict()
+    srv.sessions_lock = threading.Lock()
     return srv
 
 

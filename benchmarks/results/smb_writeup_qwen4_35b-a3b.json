@@ -1,0 +1,176 @@
+{
+  "invariants": {
+    "total_rows": 257,
+    "checking_rows": 121,
+    "card_rows": 136,
+    "checking_closing_dollars": "+$84,622.92",
+    "card_closing_dollars": "-$1,200.00",
+    "monthly_tie_outs_verified": 24,
+    "autopay_pairs_verified": 12,
+    "stripe_net_deposits": 12,
+    "personal_draw_rows": 28,
+    "de_minimis_items": 1,
+    "within_batch_repeats": 2,
+    "ty2026_1099_nec_threshold_cents": 200000,
+    "ty2026_1099_nec_reportable": [
+      "Carlos Mendez Excavation"
+    ],
+    "ty2026_1099_k_card_excluded": [
+      "Summit Trenching Services"
+    ],
+    "uncovered_llm_payee_groups": 10
+  },
+  "evaluation": {
+    "model": "qwen4-35b-a3b-ud-q4-k-xl",
+    "groups_scored": 10,
+    "strict_correct": 8,
+    "acceptable_correct": 10,
+    "unsure_count": 0,
+    "strict_accuracy": 0.8,
+    "acceptable_accuracy": 1.0,
+    "network_calls": 10,
+    "llm_runs_logged": 10,
+    "all_llm_rows_kept_needs_review": true,
+    "ledger_chain_valid": true,
+    "elapsed_ms": 5252,
+    "details": [
+      {
+        "payee_group": "VALLEY DIESEL REPAIR",
+        "predicted": "6090",
+        "canonical": "6090",
+        "acceptable": [
+          "6090",
+          "6210"
+        ],
+        "strict_match": true,
+        "acceptable_match": true,
+        "confidence": 0.9999,
+        "calibration_method": "logprob_margin",
+        "reason": "Diesel repair service for the plumbing company's work vehicles, a vehicle-related business expense."
+      },
+      {
+        "payee_group": "METRO PIPE SUPPLY",
+        "predicted": "5020",
+        "canonical": "5020",
+        "acceptable": [
+          "5020",
+          "5010",
+          "6220"
+        ],
+        "strict_match": true,
+        "acceptable_match": true,
+        "confidence": 1.0,
+        "calibration_method": "logprob_margin",
+        "reason": "Metro Pipe Supply provides plumbing pipe and materials used directly in plumbing jobs, making it a cost of goods sold i\u2026"
+      },
+      {
+        "payee_group": "CASCADE BACKFLOW TESTING",
+        "predicted": "6110",
+        "canonical": "6210",
+        "acceptable": [
+          "6210",
+          "6110"
+        ],
+        "strict_match": false,
+        "acceptable_match": true,
+        "confidence": 0.9977,
+        "calibration_method": "logprob_margin",
+        "reason": "Backflow testing is a specialized subcontracted service required for plumbing compliance work."
+      },
+      {
+        "payee_group": "RIVERBEND PROPANE CO",
+        "predicted": "5020",
+        "canonical": "6220",
+        "acceptable": [
+          "6220",
+          "5020",
+          "6250"
+        ],
+        "strict_match": false,
+        "acceptable_match": true,
+        "confidence": 0.7289,
+        "calibration_method": "logprob_margin",
+        "reason": "Propane supplier for a plumbing business, likely a trade consumable used in operations such as torches or equipment."
+      },
+      {
+        "payee_group": "NORTHSIDE TOOL SHARPENING",
+        "predicted": "6210",
+        "canonical": "6210",
+        "acceptable": [
+          "6210",
+          "6220"
+        ],
+        "strict_match": true,
+        "acceptable_match": true,
+        "confidence": 0.9996,
+        "calibration_method": "logprob_margin",
+        "reason": "Tool sharpening service for plumbing equipment is a repair/maintenance expense for the plumbing business."
+      },
+      {
+        "payee_group": "NETFLIX.COM",
+        "predicted": "OWNER_DRAW",
+        "canonical": "OWNER_DRAW",
+        "acceptable": [
+          "OWNER_DRAW"
+        ],
+        "strict_match": true,
+        "acceptable_match": true,
+        "confidence": 0.9999,
+        "calibration_method": "logprob_margin",
+        "reason": "Netflix is a personal streaming/entertainment subscription unrelated to plumbing business operations."
+      },
+      {
+        "payee_group": "WHOLE FOODS MARKET",
+        "predicted": "OWNER_DRAW",
+        "canonical": "OWNER_DRAW",
+        "acceptable": [
+          "OWNER_DRAW"
+        ],
+        "strict_match": true,
+        "acceptable_match": true,
+        "confidence": 0.9999,
+        "calibration_method": "logprob_margin",
+        "reason": "Whole Foods Market is a grocery/supermarket purchase, classified as personal owner spending per CPA rules."
+      },
+      {
+        "payee_group": "HARBOR PLUMBING PERMITS",
+        "predicted": "6230",
+        "canonical": "6230",
+        "acceptable": [
+          "6230"
+        ],
+        "strict_match": true,
+        "acceptable_match": true,
+        "confidence": 1.0,
+        "calibration_method": "logprob_margin",
+        "reason": "Quarterly plumbing permit fees paid to a municipal authority, a required business license/permit expense."
+      },
+      {
+        "payee_group": "EASTSIDE PENNYSAVER ADS",
+        "predicted": "6080",
+        "canonical": "6080",
+        "acceptable": [
+          "6080"
+        ],
+        "strict_match": true,
+        "acceptable_match": true,
+        "confidence": 1.0,
+        "calibration_method": "logprob_margin",
+        "reason": "Quarterly advertising spend in a local newspaper (PennySaver) for business promotion."
+      },
+      {
+        "payee_group": "TRADER JOES",
+        "predicted": "OWNER_DRAW",
+        "canonical": "OWNER_DRAW",
+        "acceptable": [
+          "OWNER_DRAW"
+        ],
+        "strict_match": true,
+        "acceptable_match": true,
+        "confidence": 0.9998,
+        "calibration_method": "logprob_margin",
+        "reason": "Trader Joe's is a grocery supermarket, classified as personal/commingled owner spending per CPA rules."
+      }
+    ]
+  }
+}

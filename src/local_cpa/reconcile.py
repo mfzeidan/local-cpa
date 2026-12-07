@@ -241,6 +241,21 @@ def _compute_metrics_on_con(
     )
     variance_cents = adjusted_bank_closing_cents - gl_closing_cents
 
+    prior_finalized = con.execute(
+        """
+        SELECT id, period_end, closing_cents
+        FROM recon_statements
+        WHERE bank_account_id = ?
+          AND status = 'reconciled'
+          AND period_end < ?
+        ORDER BY period_end DESC
+        LIMIT 1
+        """,
+        (bank_account_id, p_start),
+    ).fetchone()
+    has_prior_reconciliation = prior_finalized is not None
+    opening_variance_blocks = has_prior_reconciliation and opening_variance_cents != 0
+
     blocking_reasons: List[str] = []
     if not chain_valid:
         blocking_reasons.append(
@@ -249,6 +264,13 @@ def _compute_metrics_on_con(
     if unposted_txn_count > 0:
         blocking_reasons.append(
             f"{unposted_txn_count} unposted bank transaction(s) remain in period {p_start}..{p_end}."
+        )
+    if opening_variance_blocks:
+        blocking_reasons.append(
+            f"Opening balance variance is {opening_variance_cents} cents "
+            f"(statement opening={opening_cents}, GL opening={gl_opening_cents} as of {_day_before(p_start)} "
+            f"after prior finalized reconciliation through {prior_finalized['period_end']}); "
+            "resolve prior-period discrepancy before finalizing."
         )
     if variance_cents != 0:
         blocking_reasons.append(
@@ -259,7 +281,10 @@ def _compute_metrics_on_con(
         )
 
     can_reconcile = (
-        variance_cents == 0 and unposted_txn_count == 0 and chain_valid
+        variance_cents == 0
+        and unposted_txn_count == 0
+        and chain_valid
+        and not opening_variance_blocks
     )
 
     return {

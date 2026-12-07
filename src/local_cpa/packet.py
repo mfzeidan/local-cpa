@@ -1677,8 +1677,11 @@ def build_year_end_packet(
                        rs.status, rs.head_hash, rs.reconciled_by, rs.note, rs.reconciled_at{timing_select}
                 FROM recon_statements rs
                 JOIN bank_accounts ba ON ba.id = rs.bank_account_id
+                WHERE rs.period_end >= ?
+                  AND rs.period_start <= ?
                 ORDER BY ba.account_code ASC, rs.period_start ASC, rs.id ASC
-                """
+                """,
+                (start_date, end_date),
             ).fetchall()
             recon_list: List[Dict[str, Any]] = []
             for r in recon_rows:
@@ -1704,8 +1707,11 @@ def build_year_end_packet(
                        ib.continuity_status, ib.continuity_note, ib.row_count, ib.created_at
                 FROM import_batches ib
                 JOIN bank_accounts ba ON ba.id = ib.bank_account_id
+                WHERE ib.period_end >= ?
+                  AND ib.period_start <= ?
                 ORDER BY ba.account_code ASC, ib.period_start ASC, ib.id ASC
-                """
+                """,
+                (start_date, end_date),
             ).fetchall()
             recon_payload["import_batches"] = [dict(r) for r in batch_rows]
 

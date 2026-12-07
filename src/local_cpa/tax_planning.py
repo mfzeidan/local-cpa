@@ -132,14 +132,17 @@ def _eval_scorp_salary(
     addl_thresh = ADDL_MEDICARE_THRESHOLD[status]
 
     # 1. Payroll taxes on cash W-2 salary W (note: >2% health insurance in Box 1 is FICA-exempt under IRS Notice 2008-1)
-    rem_ss = max(Decimal("0.00"), ss_cap - other_w2_ss)
-    ss_taxable = min(salary, rem_ss)
-    er_ss = r2(ss_taxable * Decimal("0.062"))
+    #    Employer OASDI (IRC § 3111(a)): separate EIN employer pays full 6.2% up to ss_cap regardless of other_w2_ss.
+    er_ss_taxable = min(salary, ss_cap)
+    er_ss = r2(er_ss_taxable * Decimal("0.062"))
     er_med = r2(salary * Decimal("0.0145"))
     er_futa = r2(min(salary, Decimal("7000.00")) * Decimal("0.006")) if include_futa else Decimal("0.00")
     er_payroll_tax = r2(er_ss + er_med + er_futa)
 
-    ee_ss = er_ss
+    #    Employee OASDI (IRC § 6413(c)): excess withholding across employers is refunded on Form 1040.
+    rem_ss = max(Decimal("0.00"), ss_cap - other_w2_ss)
+    ee_ss_taxable = min(salary, rem_ss)
+    ee_ss = r2(ee_ss_taxable * Decimal("0.062"))
     ee_med = er_med
     combined_med = other_w2_med + salary
     excess_med = max(Decimal("0.00"), combined_med - addl_thresh)
@@ -168,8 +171,11 @@ def _eval_scorp_salary(
 
         avail_profit_for_ps = max(Decimal("0.00"), r2(profit - salary - er_payroll_tax - health_premiums))
         max_er_ps_by_comp = r2(salary * Decimal("0.25"))
-        max_er_ps_by_415c = max(Decimal("0.00"), r2(sec_415c - base_def_used))
-        er_ps = r2(min(max_er_ps_by_comp, max_er_ps_by_415c, avail_profit_for_ps))
+        # IRC § 415(c)(1)(B): annual additions (base_def_used + er_ps) <= min(sec_415c, 100% of salary),
+        # and total_401k (emp_deferral + er_ps) cannot exceed 100% of W-2 compensation (salary).
+        max_er_ps_by_415c = max(Decimal("0.00"), r2(min(sec_415c, salary) - base_def_used))
+        max_er_ps_by_total_comp = max(Decimal("0.00"), r2(salary - emp_deferral))
+        er_ps = r2(min(max_er_ps_by_comp, max_er_ps_by_415c, max_er_ps_by_total_comp, avail_profit_for_ps))
 
     total_401k = r2(emp_deferral + er_ps)
 
@@ -481,10 +487,9 @@ def calc_scorp_comp(
             return Decimal("0.00")
         lo, hi = Decimal("0.00"), avail
         ss_cap = SS_WAGE_BASE[year]
-        rem_ss = max(Decimal("0.00"), ss_cap - other_ss)
         for _ in range(30):
             mid = r2((lo + hi) / Decimal("2"))
-            er_t = r2(min(mid, rem_ss) * Decimal("0.062") + mid * Decimal("0.0145"))
+            er_t = r2(min(mid, ss_cap) * Decimal("0.062") + mid * Decimal("0.0145"))
             if inc_futa:
                 er_t = r2(er_t + min(mid, Decimal("7000.00")) * Decimal("0.006"))
             if mid + er_t <= avail:
@@ -560,12 +565,20 @@ def calc_scorp_comp(
         if cand_eval is not None:
             raw_points.add(D(cand_eval["salary"]))
 
-        # Add $2,500 step sweep up to min(max_sal, max(floor_sal + 150000, profit))
-        step = Decimal("2500.00")
+        # Add $2,500 step sweep, scaled so total sweep steps are hard-capped at <= 200 on large profits
+        max_sweep_steps = 200
+        min_step = Decimal("2500.00")
+        span = max_sal - floor_sal
+        if span > min_step * Decimal(max_sweep_steps):
+            step = r2(span / Decimal(max_sweep_steps))
+        else:
+            step = min_step
         cur = floor_sal
-        while cur <= max_sal:
+        steps_taken = 0
+        while cur <= max_sal and steps_taken < max_sweep_steps:
             raw_points.add(cur)
-            cur += step
+            cur = r2(cur + step)
+            steps_taken += 1
 
         valid_points = sorted(p for p in raw_points if floor_sal <= p <= max_sal)
         evals: List[Dict[str, Any]] = []

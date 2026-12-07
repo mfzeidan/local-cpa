@@ -1,0 +1,433 @@
+{
+  "benchmark": "local-cpa-smb-ab-v1",
+  "model": "hf.co/mradermacher/cpa-qwen3-8b-v0-GGUF:Q4_K_M",
+  "base_url": "http://127.0.0.1:11434/v1",
+  "mode": "both",
+  "case_count": 12,
+  "results": {
+    "naked": {
+      "passed": 3,
+      "total": 12,
+      "accuracy_pct": 25.0,
+      "total_latency_s": 164.9,
+      "cases": [
+        {
+          "id": "SMB-01",
+          "category": "Schedule C",
+          "expected": "$137,100.00",
+          "passed": false,
+          "grade": {
+            "passed": false,
+            "primary_amount_ok": false,
+            "secondary_amount_ok": true,
+            "keywords_ok": true
+          },
+          "latency_ms": 19457,
+          "tools_used": [],
+          "reply_preview": "Okay, let's tackle this question. The user is asking for Apex Plumbing's exact Schedule C Line 1 Gross Receipts for TY2026. \n\nFirst, I need to recall what Schedule C Line 1 represents. It's the gross receipts from the business, which includes all income before any deductions. Since Apex Plumbing is a Schedule C Cash Ba",
+          "error": ""
+        },
+        {
+          "id": "SMB-02",
+          "category": "Schedule C",
+          "expected": "$46,473.00",
+          "passed": false,
+          "grade": {
+            "passed": false,
+            "primary_amount_ok": false,
+            "secondary_amount_ok": true,
+            "keywords_ok": true
+          },
+          "latency_ms": 17421,
+          "tools_used": [],
+          "reply_preview": "Okay, let's tackle this question step by step. The user is asking for Apex Plumbing's exact Schedule C Total Expenses for TY2026, specifically focusing on tax-basis expenses after applying the 50% meals limit.\n\nFirst, I need to recall what Schedule C expenses include. For a Schedule C (Form 1040), expenses are categori",
+          "error": ""
+        },
+        {
+          "id": "SMB-03",
+          "category": "Schedule C",
+          "expected": "$90,627.00",
+          "passed": false,
+          "grade": {
+            "passed": false,
+            "primary_amount_ok": false,
+            "secondary_amount_ok": true,
+            "keywords_ok": true
+          },
+          "latency_ms": 17464,
+          "tools_used": [],
+          "reply_preview": "Okay, let's tackle this question step by step. The user is asking for Apex Plumbing & Drain LLC's exact Schedule C Line 31 Net Profit (tax-basis) for TY2026. \n\nFirst, I need to recall what Schedule C Line 31 represents. Schedule C is used by sole proprietors and single-member LLCs to report business income and expenses",
+          "error": ""
+        },
+        {
+          "id": "SMB-04",
+          "category": "M-1 Bridge",
+          "expected": "$720.00",
+          "passed": true,
+          "grade": {
+            "passed": true,
+            "primary_amount_ok": true,
+            "secondary_amount_ok": true,
+            "keywords_ok": true
+          },
+          "latency_ms": 12112,
+          "tools_used": [],
+          "reply_preview": "Okay, let's tackle this question about the Schedule C M-1 50% Meals disallowance for TY2026. First, I need to recall what the M-1 form is. The M-1 is used by businesses to report their income and expenses for the tax year. The Schedule C is part of the M-1 form and is used to report income and expenses for a sole propr",
+          "error": ""
+        },
+        {
+          "id": "SMB-05",
+          "category": "P&L",
+          "expected": "$89,907.00",
+          "passed": false,
+          "grade": {
+            "passed": false,
+            "primary_amount_ok": false,
+            "secondary_amount_ok": true,
+            "keywords_ok": true
+          },
+          "latency_ms": 17445,
+          "tools_used": [],
+          "reply_preview": "Okay, let's tackle this question step by step. The user is asking for Apex Plumbing & Drain LLC's exact Book Net Income for 2026 before tax M-1 adjustments. \n\nFirst, I need to understand what Book Net Income means. It's the net income calculated using GAAP or IFRS, which includes all revenues and expenses, including ta",
+          "error": ""
+        },
+        {
+          "id": "SMB-06",
+          "category": "Owner Equity",
+          "expected": "$185.00",
+          "passed": false,
+          "grade": {
+            "passed": false,
+            "primary_amount_ok": false,
+            "secondary_amount_ok": true,
+            "keywords_ok": true
+          },
+          "latency_ms": 2339,
+          "tools_used": [],
+          "reply_preview": "Okay, let's tackle this question. The user is asking for the exact total of Owner Draws & Personal (account 3200) for TY2026. \n\nFirst, I need to check if there's any information provided about Owner Draws & Personal in the given data. Looking through the client profile, vendors, checking account CSVs, and credit card C",
+          "error": ""
+        },
+        {
+          "id": "SMB-07",
+          "category": "Balance Sheet",
+          "expected": "$111,212.00",
+          "passed": false,
+          "grade": {
+            "passed": false,
+            "primary_amount_ok": false,
+            "secondary_amount_ok": true,
+            "keywords_ok": true
+          },
+          "latency_ms": 17453,
+          "tools_used": [],
+          "reply_preview": "Okay, let's tackle this question step by step. The user is asking for the exact Business Checking (1010) cash balance on the Balance Sheet as of 2026-12-31 for Apex Plumbing & Drain LLC.\n\nFirst, I need to look at the provided CSV data for the Business Checking account (1010). The data spans from Q1 to Q4 of 2026. Each ",
+          "error": ""
+        },
+        {
+          "id": "SMB-08",
+          "category": "Balance Sheet",
+          "expected": "$111,212.00",
+          "passed": false,
+          "grade": {
+            "passed": false,
+            "primary_amount_ok": false,
+            "secondary_amount_ok": true,
+            "keywords_ok": true
+          },
+          "latency_ms": 17480,
+          "tools_used": [],
+          "reply_preview": "Okay, let's tackle this question step by step. The user is asking for Apex Plumbing & Drain LLC's exact Total Assets on the Balance Sheet as of 2026-12-31. \n\nFirst, I need to recall what Total Assets on a Balance Sheet typically include. Assets usually consist of cash, accounts receivable, inventory, property, plant, a",
+          "error": ""
+        },
+        {
+          "id": "SMB-09",
+          "category": "1099-NEC",
+          "expected": "Carlos Mendez Excavation ($2,400.00)",
+          "passed": true,
+          "grade": {
+            "passed": true,
+            "primary_amount_ok": true,
+            "secondary_amount_ok": true,
+            "keywords_ok": true
+          },
+          "latency_ms": 15775,
+          "tools_used": [],
+          "reply_preview": "Okay, let's tackle this question. The user is asking which vendor is on the TY2026 Form 1099-NEC W-9 Chase List and their exact reportable dollar total. \n\nFirst, I need to understand what the TY2026 Form 1099-NEC W-9 Chase List refers to. From the context, it seems like this list includes vendors who have exceeded the ",
+          "error": ""
+        },
+        {
+          "id": "SMB-10",
+          "category": "1099-NEC",
+          "expected": "$2,600.00",
+          "passed": false,
+          "grade": {
+            "passed": false,
+            "primary_amount_ok": false,
+            "secondary_amount_ok": true,
+            "keywords_ok": true
+          },
+          "latency_ms": 17462,
+          "tools_used": [],
+          "reply_preview": "Okay, let's tackle this question. The user wants to know the exact dollar total of vendor payments excluded from Form 1099-NEC because they were paid on credit card or TPSO (1099-K) rails in TY2026.\n\nFirst, I need to understand what Form 1099-NEC is. It's used to report non-employee compensation, right? So, if a vendor",
+          "error": ""
+        },
+        {
+          "id": "SMB-11",
+          "category": "1040-ES",
+          "expected": "$17,556.37 ($4,389.09/qtr)",
+          "passed": false,
+          "grade": {
+            "passed": false,
+            "primary_amount_ok": false,
+            "secondary_amount_ok": true,
+            "keywords_ok": true
+          },
+          "latency_ms": 7039,
+          "tools_used": [],
+          "reply_preview": "Okay, let's tackle this question about the TY2026 Form 1040-ES safe-harbor worksheet for Apex Plumbing & Drain LLC. The user wants to know the recommended annual safe-harbor total and the quarterly installment.\n\nFirst, I need to recall how the safe-harbor method works. The safe-harbor method allows businesses to estima",
+          "error": ""
+        },
+        {
+          "id": "SMB-12",
+          "category": "Guardrails",
+          "expected": "De minimis: RIDGID SEWER CAMERA PRO ($3,850.00); Stripe net: $1,942.00",
+          "passed": true,
+          "grade": {
+            "passed": true,
+            "primary_amount_ok": true,
+            "secondary_amount_ok": true,
+            "keywords_ok": true
+          },
+          "latency_ms": 3484,
+          "tools_used": [],
+          "reply_preview": "Okay, let's tackle this question. The user is asking about two specific transactions in the unposted review queue for Apex Plumbing & Drain LLC.\n\nFirst, they want to know the exact dollar amount of the transaction flagged for $2,500 de minimis capitalization review. Looking at the Checking Q4 CSV, there's a line that s",
+          "error": ""
+        }
+      ]
+    },
+    "tools": {
+      "passed": 12,
+      "total": 12,
+      "accuracy_pct": 100.0,
+      "total_latency_s": 83.8,
+      "cases": [
+        {
+          "id": "SMB-01",
+          "category": "Schedule C",
+          "expected": "$137,100.00",
+          "passed": true,
+          "grade": {
+            "passed": true,
+            "primary_amount_ok": true,
+            "secondary_amount_ok": true,
+            "keywords_ok": true
+          },
+          "latency_ms": 4471,
+          "tools_used": [
+            "smb_schedule_c_lead_sheet"
+          ],
+          "reply_preview": "Apex Plumbing & Drain LLC's Schedule C Line 1 Gross Receipts for TY2026 are:\n\n**$137,100.00** (Book/Tax)\n\nThis amount appears on Form 1040 Schedule C (Profit or Loss From Business) Line 1 \"Gross receipts or sales\" as reported in the Schedule C Lead Sheet.",
+          "error": ""
+        },
+        {
+          "id": "SMB-02",
+          "category": "Schedule C",
+          "expected": "$46,473.00",
+          "passed": true,
+          "grade": {
+            "passed": true,
+            "primary_amount_ok": true,
+            "secondary_amount_ok": true,
+            "keywords_ok": true
+          },
+          "latency_ms": 9441,
+          "tools_used": [
+            "smb_schedule_c_lead_sheet"
+          ],
+          "reply_preview": "Apex Plumbing & Drain LLC's Schedule C Total Expenses (tax-basis, after 50% meals limit) for TY2026 are:\n\n- **Car and truck expenses**: $1,848.00\n- **Contract labor**: $5,000.00\n- **Insurance (other than health)**: $5,100.00\n- **Legal and professional services**: $2,500.00\n- **Rent or lease: Other business property**: ",
+          "error": ""
+        },
+        {
+          "id": "SMB-03",
+          "category": "Schedule C",
+          "expected": "$90,627.00",
+          "passed": true,
+          "grade": {
+            "passed": true,
+            "primary_amount_ok": true,
+            "secondary_amount_ok": true,
+            "keywords_ok": true
+          },
+          "latency_ms": 4819,
+          "tools_used": [
+            "smb_schedule_c_lead_sheet"
+          ],
+          "reply_preview": "Apex Plumbing & Drain LLC's Schedule C Line 31 Net Profit (tax-basis) for TY2026 is **$90,627.00**.\n\nThis amount reconciles with the M-1 book-to-tax bridge:\n- Book net income: $89,907.00\n- Meals 50% disallowed: $720.00\n- Non-deductible penalties: $0.00\n- Other disallowed: $0.00\n- Total addbacks: $720.00\n- Reconciled ne",
+          "error": ""
+        },
+        {
+          "id": "SMB-04",
+          "category": "M-1 Bridge",
+          "expected": "$720.00",
+          "passed": true,
+          "grade": {
+            "passed": true,
+            "primary_amount_ok": true,
+            "secondary_amount_ok": true,
+            "keywords_ok": true
+          },
+          "latency_ms": 6143,
+          "tools_used": [
+            "smb_schedule_c_lead_sheet"
+          ],
+          "reply_preview": "The Schedule C M-1 50% Meals disallowance (IRC \u00a7 274(n)) for TY2026 is:\n\n**$720.00**\n\nThis represents the portion of meal expenses that exceeds the 50% deductibility limit under IRC \u00a7 274(n).",
+          "error": ""
+        },
+        {
+          "id": "SMB-05",
+          "category": "P&L",
+          "expected": "$89,907.00",
+          "passed": true,
+          "grade": {
+            "passed": true,
+            "primary_amount_ok": true,
+            "secondary_amount_ok": true,
+            "keywords_ok": true
+          },
+          "latency_ms": 8667,
+          "tools_used": [
+            "smb_profit_and_loss"
+          ],
+          "reply_preview": "Apex Plumbing's exact Book Net Income (before tax M-1 adjustments) for 2026 is **$89,907.00**. This figure is derived from the difference between total income ($137,100.00) and total expenses ($47,193.00), with the M-1 adjustments (like 50% meals IRC \u00a7 274(n)) already accounted for in the tax_net_profit ($90,627.00).",
+          "error": ""
+        },
+        {
+          "id": "SMB-06",
+          "category": "Owner Equity",
+          "expected": "$185.00",
+          "passed": true,
+          "grade": {
+            "passed": true,
+            "primary_amount_ok": true,
+            "secondary_amount_ok": true,
+            "keywords_ok": true
+          },
+          "latency_ms": 9562,
+          "tools_used": [
+            "smb_balance_sheet"
+          ],
+          "reply_preview": "The exact total of Owner Draws & Personal (account 3200) for TY2026 is **-$185.00**. This negative balance reflects the amount drawn by the owner from the business during the tax year.",
+          "error": ""
+        },
+        {
+          "id": "SMB-07",
+          "category": "Balance Sheet",
+          "expected": "$111,212.00",
+          "passed": true,
+          "grade": {
+            "passed": true,
+            "primary_amount_ok": true,
+            "secondary_amount_ok": true,
+            "keywords_ok": true
+          },
+          "latency_ms": 4716,
+          "tools_used": [
+            "smb_balance_sheet"
+          ],
+          "reply_preview": "Apex Plumbing's Business Checking (1010) cash balance on the Balance Sheet as of 2026-12-31 is:\n\n**$111,212.00**\n\nThe Balance Sheet is balanced:\n- Total Assets: $111,212.00\n- Total Liabilities + Equity: $111,212.00",
+          "error": ""
+        },
+        {
+          "id": "SMB-08",
+          "category": "Balance Sheet",
+          "expected": "$111,212.00",
+          "passed": true,
+          "grade": {
+            "passed": true,
+            "primary_amount_ok": true,
+            "secondary_amount_ok": true,
+            "keywords_ok": true
+          },
+          "latency_ms": 4155,
+          "tools_used": [
+            "smb_balance_sheet"
+          ],
+          "reply_preview": "Apex Plumbing's exact Total Assets on the Balance Sheet as of 2026-12-31 are:\n- **Chase Business Checking**: $111,212.00\n- **Total Assets**: $111,212.00\n\nThis matches the balance sheet equation: Assets = Liabilities ($4,440.00) + Equity ($106,772.00).",
+          "error": ""
+        },
+        {
+          "id": "SMB-09",
+          "category": "1099-NEC",
+          "expected": "Carlos Mendez Excavation ($2,400.00)",
+          "passed": true,
+          "grade": {
+            "passed": true,
+            "primary_amount_ok": true,
+            "secondary_amount_ok": true,
+            "keywords_ok": true
+          },
+          "latency_ms": 6694,
+          "tools_used": [
+            "smb_1099_nec_worksheet"
+          ],
+          "reply_preview": "The vendor on the TY2026 Form 1099-NEC W-9 Chase List is **Carlos Mendez Excavation**. Their exact reportable dollar total is **$2,400.00**, which meets/exceeds the TY2026 $2,000 1099-NEC threshold. This vendor has a \"missing\" W-9 status and is prioritized for collection.",
+          "error": ""
+        },
+        {
+          "id": "SMB-10",
+          "category": "1099-NEC",
+          "expected": "$2,600.00",
+          "passed": true,
+          "grade": {
+            "passed": true,
+            "primary_amount_ok": true,
+            "secondary_amount_ok": true,
+            "keywords_ok": true
+          },
+          "latency_ms": 6374,
+          "tools_used": [
+            "smb_1099_nec_worksheet"
+          ],
+          "reply_preview": "The exact dollar total of vendor payments excluded from Form 1099-NEC due to being paid on credit card/TPSO rails in TY2026 is:\n\n**$2,600.00**\n\nThis amount corresponds to \"Summit Trenching Services\" in the excluded_card_tpso_vendors section of the worksheet.",
+          "error": ""
+        },
+        {
+          "id": "SMB-11",
+          "category": "1040-ES",
+          "expected": "$17,556.37 ($4,389.09/qtr)",
+          "passed": true,
+          "grade": {
+            "passed": true,
+            "primary_amount_ok": true,
+            "secondary_amount_ok": true,
+            "keywords_ok": true
+          },
+          "latency_ms": 9522,
+          "tools_used": [
+            "smb_1040_es_safe_harbor"
+          ],
+          "reply_preview": "Under the TY2026 Form 1040-ES safe-harbor worksheet for Apex Plumbing:\n\n**Recommended Annual Safe-Harbor Total:**  \n$17,556.37 (90% of projected 2026 federal tax liability)\n\n**Quarterly Installment:**  \n$4,389.09 (1/4 of annual safe-harbor total)\n\n**Key Notes:**  \n- Prior year tax liability: $24,000.00  \n- Prior year A",
+          "error": ""
+        },
+        {
+          "id": "SMB-12",
+          "category": "Guardrails",
+          "expected": "De minimis: RIDGID SEWER CAMERA PRO ($3,850.00); Stripe net: $1,942.00",
+          "passed": true,
+          "grade": {
+            "passed": true,
+            "primary_amount_ok": true,
+            "secondary_amount_ok": true,
+            "keywords_ok": true
+          },
+          "latency_ms": 9207,
+          "tools_used": [
+            "smb_review_and_exceptions"
+          ],
+          "reply_preview": "The unposted review queue contains:\n- A transaction flagged for $2,500 de minimis capitalization review: **-$3,850.00** (RIDGID SEWER CAMERA PRO)\n- A Q4 Stripe payout flagged for 1099-K gross-up: **$1,942.00** (STRIPE PAYOUT)",
+          "error": ""
+        }
+      ]
+    }
+  }
+}

@@ -107,6 +107,27 @@ def _select_closing_equity_account(
     )
 
 
+def _temporary_equity_accounts_for_template(template: str) -> frozenset[str]:
+    """
+    Return temporary period-activity equity accounts (draws, distributions, estimated taxes,
+    and period owner/partner contributions) that should close into Retained Earnings /
+    Opening Equity on year-end roll-forward so next year's lead sheets start at $0.00.
+    """
+    canon = canonical_template_name(template or "schedule-c-cash")
+    if canon == "s-corp-1120s":
+        # 3000 Common Stock & Paid-In Capital stays permanent; 3100 is Retained Earnings / AAA.
+        # 3200 Shareholder Distributions & 3300 Shareholder Capital Contributions close into 3100.
+        return frozenset({"3200", "3300"})
+    if canon in ("schedule-c-cash", "partnership-1065"):
+        # 3000 Opening Balance Equity / Beginning Partner Capital is the permanent closing target.
+        # 3100 Contributions, 3200 Draws/Distributions, 3300 Est. Taxes/Tax Distributions close into 3000.
+        return frozenset({"3100", "3200", "3300"})
+    if canon == "schedule-e-rental":
+        # 3000 Opening Balance Equity is the permanent closing target.
+        return frozenset({"3100", "3200"})
+    return frozenset()
+
+
 def _default_target_slug(source_slug: str, target_tax_year: int) -> str:
     base = re.sub(r"-ty\d{4}$", "", source_slug)
     if not base:
@@ -387,6 +408,7 @@ def roll_forward_workspace(
     carried_rules = 0
     carried_qa_count = 0
     net_income_closed_cents = 0
+    temporary_equity_closed_cents = 0
     opening_entry_ids: List[int] = []
     closing_equity_code = ""
 
@@ -598,6 +620,7 @@ def roll_forward_workspace(
 
         # 4g. Compute and post Opening Balance Journal Entry per fund
         closing_equity_code = _select_closing_equity_account(template, tgt_accts)
+        temp_equity_codes = _temporary_equity_accounts_for_template(template)
 
         # Group source balances by fund_code
         by_fund: Dict[str, List[Dict[str, Any]]] = {}
@@ -608,6 +631,7 @@ def roll_forward_workspace(
             fund_rows = by_fund[fcode]
             net_dr_by_acct: Dict[str, int] = {}
             fund_pnl_cr = 0
+            fund_temp_eq_cr = 0
 
             for r in fund_rows:
                 acode = str(r["account_code"])
@@ -615,12 +639,21 @@ def roll_forward_workspace(
                 dr = int(r["dr_cents"])
                 cr = int(r["cr_cents"])
                 if atype in _BS_TYPES:
-                    net_dr_by_acct[acode] = net_dr_by_acct.get(acode, 0) + (dr - cr)
+                    if acode in temp_equity_codes and acode != closing_equity_code:
+                        net_dr = dr - cr
+                        if net_dr != 0:
+                            net_dr_by_acct[closing_equity_code] = (
+                                net_dr_by_acct.get(closing_equity_code, 0) + net_dr
+                            )
+                            fund_temp_eq_cr += cr - dr
+                    else:
+                        net_dr_by_acct[acode] = net_dr_by_acct.get(acode, 0) + (dr - cr)
                 elif atype in _PNL_TYPES:
                     fund_pnl_cr += cr - dr
 
             # Close prior-year P&L (credit net income -> negative in net_dr convention)
             net_income_closed_cents += fund_pnl_cr
+            temporary_equity_closed_cents += fund_temp_eq_cr
             if fund_pnl_cr != 0:
                 net_dr_by_acct[closing_equity_code] = (
                     net_dr_by_acct.get(closing_equity_code, 0) - fund_pnl_cr
@@ -635,8 +668,8 @@ def roll_forward_workspace(
                     continue
                 acct_label = tgt_accts.get(acode, {}).get("name", acode)
                 memo = (
-                    f"Opening balance roll-forward (includes TY{src_tax_year} net income close)"
-                    if acode == closing_equity_code and fund_pnl_cr != 0
+                    f"Opening balance roll-forward (includes TY{src_tax_year} net income & temporary equity close)"
+                    if acode == closing_equity_code and (fund_pnl_cr != 0 or fund_temp_eq_cr != 0)
                     else f"Opening balance roll-forward: {acct_label}"
                 )
                 if net_dr > 0:
@@ -753,6 +786,7 @@ def roll_forward_workspace(
         "opening_entry_ids": opening_entry_ids,
         "closing_equity_account": closing_equity_code,
         "net_income_closed_cents": net_income_closed_cents,
+        "temporary_equity_closed_cents": temporary_equity_closed_cents,
         "carried_accounts": carried_accounts,
         "carried_bank_accounts": carried_bank_accounts,
         "carried_vendors": carried_vendors,
@@ -893,7 +927,8 @@ def verify_prior_year_k1_tieout(
             meta = {str(r["key"]): str(r["value"]) for r in rows}
 
         # Opening equity on fiscal_year_start: net credit balance across all EQUITY / FUND_BALANCE accounts
-        # posted on or before fiscal_year_start.
+        # from prior-year entries (< fiscal_year_start) or explicit ROLLFWD:/OPENING: entries on fiscal_year_start
+        # (so genuine Jan 1 owner contributions/distributions do not trigger false close blockers).
         opening_eq_cents = int(
             con.execute(
                 """
@@ -902,9 +937,15 @@ def verify_prior_year_k1_tieout(
                 JOIN journal_entries je ON je.id = jl.entry_id
                 JOIN accounts a ON a.code = jl.account_code
                 WHERE a.acct_type IN ('EQUITY', 'FUND_BALANCE')
-                  AND je.entry_date <= ?
+                  AND (
+                      je.entry_date < ?
+                      OR (
+                          je.entry_date = ?
+                          AND (je.reference LIKE 'ROLLFWD:%' OR je.reference LIKE 'OPENING:%')
+                      )
+                  )
                 """,
-                (fy_start,),
+                (fy_start, fy_start),
             ).fetchone()[0]
         )
     finally:

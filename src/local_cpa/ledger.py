@@ -40,6 +40,7 @@ ACCOUNT_TYPES = {
     "CONTRA_ASSET": "CR",
     "DEFERRED_OUTFLOW": "DR",
     "LIABILITY": "CR",
+    "CONTRA_LIABILITY": "DR",
     "DEFERRED_INFLOW": "CR",
     "EQUITY": "CR",
     "FUND_BALANCE": "CR",
@@ -191,7 +192,7 @@ COMMERCIAL_ACCOUNTS = [
     ("2200", "Income Taxes Payable", "LIABILITY", "operating"),
     ("2400", "Lease Liability", "LIABILITY", "long_term_debt"),
     ("2500", "Bonds Payable", "LIABILITY", "long_term_debt"),
-    ("2505", "Discount on Bonds Payable", "ASSET", "long_term_debt"),
+    ("2505", "Discount on Bonds Payable", "CONTRA_LIABILITY", "long_term_debt"),
     ("2650", "Deferred Tax Liability", "LIABILITY", "operating"),
     ("3000", "Retained Earnings", "EQUITY", "equity"),
     ("4000", "Operating Revenue", "REVENUE", "operating"),
@@ -596,6 +597,16 @@ def _bind_or_verify_meta_for_write(con: sqlite3.Connection, hmac_key: Optional[s
             )
 
 
+def _chmod_sqlite_files(path: Path) -> None:
+    """Harden main SQLite file and any active -wal/-shm sidecars to 0o600."""
+    for candidate in (path, Path(f"{path}-wal"), Path(f"{path}-shm")):
+        if candidate.exists():
+            try:
+                os.chmod(candidate, 0o600)
+            except OSError:
+                pass
+
+
 def open_ledger(db_path: Optional[Path] = None, timeout_s: float = 15.0) -> sqlite3.Connection:
     """Open a writable LocalCPA ledger connection with recursive triggers, foreign keys, 0o600 perms, and RAG collision guard."""
     path = Path(db_path) if db_path else get_default_ledger_path()
@@ -621,11 +632,7 @@ def open_ledger(db_path: Optional[Path] = None, timeout_s: float = 15.0) -> sqli
             return con
 
     con.executescript(SCHEMA_SQL)
-    if is_new:
-        try:
-            os.chmod(path, 0o600)
-        except OSError:
-            pass
+    _chmod_sqlite_files(path)
     return con
 
 
@@ -803,6 +810,7 @@ def init_ledger(db_path: Optional[Path] = None, template: str = "gasb-municipal"
             )
         con.execute("COMMIT")
         in_tx = False
+        _chmod_sqlite_files(path)
         n_funds = con.execute("SELECT COUNT(*) FROM funds").fetchone()[0]
         n_accts = con.execute("SELECT COUNT(*) FROM accounts").fetchone()[0]
         meta = _read_meta(con)
@@ -1251,7 +1259,12 @@ def gasb34_bridge_from_ledger(
 
     fund_change = revs_ofs - exps_ofu
     depr_cents = to_cents(depreciation)
-    unavail_delta = unavail_inflow_end - to_cents(prior_unavail_inflow)
+    # When start_date is supplied, unavail_inflow_end is already the period net change
+    # (ending - beginning); subtracting prior_unavail_inflow again would double-subtract it.
+    if start_date:
+        unavail_delta = unavail_inflow_end
+    else:
+        unavail_delta = unavail_inflow_end - to_cents(prior_unavail_inflow)
     gw_change = fund_change + cap_outlay - depr_cents - bond_proceeds + debt_principal + unavail_delta
 
     return {
@@ -1276,6 +1289,14 @@ def verify_chain(db_path: Optional[Path] = None, hmac_key: Optional[str] = None)
         bound_mode = meta.get("chain_mode", "sha256")
         bound_fp = meta.get("key_fingerprint", "")
         key = _active_hmac_key(hmac_key)
+
+        if key and (ver != SCHEMA_VERSION or bound_mode != "hmac-sha256"):
+            return {
+                "valid": False,
+                "error": "HMAC key configured but ledger is not in Schema v2 hmac-sha256 mode (possible downgrade tampering).",
+                "schema_version": int(ver) if str(ver).isdigit() else 0,
+                "mode": bound_mode,
+            }
 
         if ver == SCHEMA_VERSION and bound_mode == "hmac-sha256":
             if not key or not hmac.compare_digest(_key_fingerprint(key).encode("ascii"), bound_fp.encode("ascii")):
@@ -1353,7 +1374,7 @@ def verify_chain(db_path: Optional[Path] = None, hmac_key: Optional[str] = None)
 def _beancount_root(acct_type: str) -> str:
     if acct_type in ("ASSET", "CONTRA_ASSET", "DEFERRED_OUTFLOW", "BUDGET_DR"):
         return "Assets"
-    if acct_type in ("LIABILITY", "DEFERRED_INFLOW", "BUDGET_CR"):
+    if acct_type in ("LIABILITY", "CONTRA_LIABILITY", "DEFERRED_INFLOW", "BUDGET_CR"):
         return "Liabilities"
     if acct_type in ("EQUITY", "FUND_BALANCE"):
         return "Equity"

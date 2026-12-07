@@ -253,13 +253,13 @@ class TestGuardrails(unittest.TestCase):
         self.assertIn("ambiguous_payee_review_required", g_amb["flags"])
         self.assertTrue(g_amb["auto_approve_blocked"])
 
-        # 7. De minimis $2,500+ capitalization review
-        g_dm_hit = detect_guardrails("HOME DEPOT #0612", "HOME DEPOT", -2500_00, "credit_card")
+        # 7. De minimis > $2,500 capitalization review (Treas. Reg. § 1.263(a)-1(f))
+        g_dm_hit = detect_guardrails("HOME DEPOT #0612", "HOME DEPOT", -2500_01, "credit_card")
         self.assertIn("de_minimis_2500_review", g_dm_hit["flags"])
         self.assertTrue(g_dm_hit["de_minimis_flag"])
         self.assertIn("1.263(a)-1(f)", g_dm_hit["explanation"])
 
-        g_dm_miss = detect_guardrails("HOME DEPOT #0612", "HOME DEPOT", -2499_99, "credit_card")
+        g_dm_miss = detect_guardrails("HOME DEPOT #0612", "HOME DEPOT", -2500_00, "credit_card")
         self.assertNotIn("de_minimis_2500_review", g_dm_miss["flags"])
         self.assertFalse(g_dm_miss["de_minimis_flag"])
 

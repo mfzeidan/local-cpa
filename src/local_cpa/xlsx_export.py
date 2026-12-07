@@ -226,8 +226,9 @@ def build_xlsx_bytes(
             f'<Override PartName="/xl/worksheets/sheet{idx}.xml" '
             'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
         )
+        escaped_sname = _xml_escape(sname, {'"': "&quot;"})
         wb_sheets.append(
-            f'<sheet name="{_xml_escape(sname)}" sheetId="{idx}" r:id="{rid}"/>'
+            f'<sheet name="{escaped_sname}" sheetId="{idx}" r:id="{rid}"/>'
         )
         wb_rels.append(
             f'<Relationship Id="{rid}" '
@@ -535,27 +536,49 @@ def render_workpapers_xlsx_bytes(
         ]
     ]
     vlist = ws_1099.get("vendors") or []
+    ulist = ws_1099.get("unmapped_payees") or []
     v_start = len(nec_rows) + 1
+    rendered_rep_cents = 0
+    rendered_excl_cents = 0
     for v in vlist:
+        rep_c = int(v["reportable_rail_cents"])
+        excl_c = int(v["excluded_card_or_tpso_cents"])
+        rendered_rep_cents += rep_c
+        rendered_excl_cents += excl_c
         nec_rows.append(
             [
                 str_cell(v["vendor_name"]),
                 str_cell(v["tax_classification"]),
                 str_cell(v["w9_status"]),
-                cents_cell(int(v["reportable_rail_cents"])),
-                cents_cell(int(v["excluded_card_or_tpso_cents"])),
+                cents_cell(rep_c),
+                cents_cell(excl_c),
                 str_cell("YES" if v["requires_1099_nec"] else "NO", neutralize_formula=False),
             ]
         )
-    v_end = len(nec_rows)
-    if vlist:
+    for u in ulist:
+        rep_c = int(u.get("reportable_rail_cents", 0))
+        excl_c = int(u.get("excluded_card_or_tpso_cents", 0))
+        rendered_rep_cents += rep_c
+        rendered_excl_cents += excl_c
         nec_rows.append(
             [
-                str_cell("Total Vendors", style=STYLE_BOLD, neutralize_formula=False),
+                str_cell(u.get("payee") or "(Unmapped Payee)"),
+                str_cell("unmapped", neutralize_formula=False),
+                str_cell("missing", neutralize_formula=False),
+                cents_cell(rep_c),
+                cents_cell(excl_c),
+                str_cell("REVIEW" if u.get("exceeds_threshold") else "NO", neutralize_formula=False),
+            ]
+        )
+    v_end = len(nec_rows)
+    if vlist or ulist:
+        nec_rows.append(
+            [
+                str_cell("Total Vendors & Payees" if ulist else "Total Vendors", style=STYLE_BOLD, neutralize_formula=False),
                 blank_cell(),
                 blank_cell(),
-                formula_cents_cell(f"SUM(D{v_start}:D{v_end})", int(ws_1099["summary"]["total_reportable_rail_cents"])),
-                formula_cents_cell(f"SUM(E{v_start}:E{v_end})", int(ws_1099["summary"]["total_excluded_card_or_tpso_cents"])),
+                formula_cents_cell(f"SUM(D{v_start}:D{v_end})", rendered_rep_cents),
+                formula_cents_cell(f"SUM(E{v_start}:E{v_end})", rendered_excl_cents),
                 blank_cell(),
             ]
         )

@@ -52,6 +52,12 @@ from .ledger import (
     verify_chain,
 )
 from .mcp_server import LEDGER_WRITE_TOOLS, MCP_TOOLS, handle_tool_call, load_system_prompt
+from .net_guard import (
+    _NoRedirectHandler,
+    build_pinned_opener,
+    is_loopback_host,
+    resolve_and_validate_ip,
+)
 from .packet import build_year_end_packet
 from .rag import rag_stats, search_index
 from .reconcile import (
@@ -228,41 +234,19 @@ class _NotFoundError(Exception):
     pass
 
 
-class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
-        raise ValueError(f"Privacy guard blocked HTTP {code} redirect to '{newurl}'.")
-
-
-def _build_strict_loopback_opener() -> urllib.request.OpenerDirector:
-    """Return an opener that ignores http_proxy/https_proxy/ALL_PROXY and blocks all redirects."""
+def _build_strict_loopback_opener(
+    validated_ip: Optional[str] = None,
+    orig_host: Optional[str] = None,
+) -> urllib.request.OpenerDirector:
+    """Return an opener that ignores http_proxy/https_proxy/ALL_PROXY, blocks all redirects,
+    and pins TCP connections directly to `validated_ip` when supplied."""
+    if validated_ip and orig_host:
+        return build_pinned_opener(validated_ip, orig_host, block_redirects=True)
     return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
 
 
-def is_loopback_host(host: str) -> bool:
-    h = (host or "").strip().lower().strip("[]")
-    if h == "localhost":
-        return True
-    try:
-        return ipaddress.ip_address(h).is_loopback
-    except ValueError:
-        return False
-
-
 def assert_strict_loopback_url(url: str) -> None:
-    parsed = urllib.parse.urlparse(url)
-    if parsed.scheme not in ("http", "https") or not parsed.hostname:
-        raise ValueError("Privacy guard: invalid local LLM URL.")
-    if not is_loopback_host(parsed.hostname):
-        raise ValueError("Privacy guard: LocalCPA chat only connects to loopback hosts (127.0.0.1 / localhost / ::1).")
-    # Verify DNS resolution stays strictly on loopback addresses
-    try:
-        infos = socket.getaddrinfo(parsed.hostname, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
-    except OSError as exc:
-        raise ValueError(f"Could not resolve local host '{parsed.hostname}': {exc}") from exc
-    for info in infos:
-        addr = str(info[4][0]).split("%", 1)[0]
-        if not ipaddress.ip_address(addr).is_loopback:
-            raise ValueError(f"Privacy guard: host '{parsed.hostname}' resolved to non-loopback IP '{addr}'.")
+    resolve_and_validate_ip(url, allow_private_lan=False)
 
 
 _INSTITUTIONAL_TOOL_KEYWORDS: Dict[str, tuple[str, ...]] = {
@@ -550,10 +534,7 @@ def run_local_llm_chat(
         if on_event is not None:
             on_event(ev)
 
-    if allow_private_lan:
-        assert_allowed_llm_url(base_url, allow_private_lan=True)
-    else:
-        assert_strict_loopback_url(base_url)
+    validated_ip, orig_host, _port = resolve_and_validate_ip(base_url, allow_private_lan=allow_private_lan)
 
     scope_norm = (tool_scope or "").strip().lower()
     use_smb_scope = bool(workspace_slug) and scope_norm != "institutional"
@@ -644,7 +625,7 @@ def run_local_llm_chat(
     messages.append({"role": "user", "content": user_message})
     ollama_messages.append({"role": "user", "content": user_message})
 
-    opener = _build_strict_loopback_opener()
+    opener = _build_strict_loopback_opener(validated_ip, orig_host)
     tool_trace: List[Dict[str, Any]] = []
     reasoning_trace: List[str] = []
 
@@ -681,7 +662,12 @@ def run_local_llm_chat(
                         streamed_tcalls: List[Dict[str, Any]] = []
                         thinking_chars = 0
                         last_reported_thinking = 0
+                        stream_bytes = 0
+                        max_stream_bytes = 16 * 1024 * 1024
                         for raw_line in r:
+                            stream_bytes += len(raw_line)
+                            if stream_bytes > max_stream_bytes:
+                                raise ValueError("Streaming LLM response exceeded 16 MiB safety limit.")
                             line_str = raw_line.decode("utf-8", errors="replace").strip()
                             if not line_str:
                                 continue
@@ -1172,6 +1158,7 @@ def _read_bounded_resp(r: Any, limit: int = 16 * 1024 * 1024) -> bytes:
 
 
 class LocalCPAServer(ThreadingHTTPServer):
+    daemon_threads = True
     session_token: str = ""
     allowed_hosts: set[str] = set()
 

@@ -2583,7 +2583,7 @@
             reviewer,
           });
           showBanner("Reviewer '" + reviewer + "' signed off " + res.signed_off_count + " ready transaction(s).", "ok");
-          await loadReviewQueue();
+          await loadReviewTab();
         } catch (err) {
           showBanner("Reviewer sign-off failed: " + err.message, "err");
         }
@@ -3419,11 +3419,11 @@
     const rCanvas = $("ag-report-canvas");
     if (rCanvas) {
       rCanvas.addEventListener("click", (e) => {
-        const row = e.target.closest("tr[data-drill-account], tr[data-drill-line]");
+        const row = e.target.closest("tr[data-drill-acct], tr[data-drill-tax-line]");
         if (!row) return;
         openGlDrilldown({
-          account_code: row.dataset.drillAccount || null,
-          tax_line: row.dataset.drillLine || null,
+          accountCode: row.dataset.drillAcct || null,
+          taxLine: row.dataset.drillTaxLine || null,
           title: row.dataset.drillTitle || "General Ledger Drill-Down",
         });
       });

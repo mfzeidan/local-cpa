@@ -4,7 +4,8 @@ LocalCPA SMB Write-Up A/B Benchmark: Naked Local LLM vs. Local LLM + LocalCPA To
 
 Evaluates the exact same stock model (e.g. `qwen3:8b`, `qwen3:14b`, `qwen3:32b`) on the
 exact same 12 exact-cent CPA questions over the 12-month `Apex Plumbing & Drain LLC`
-checking + credit card dataset:
+checking + credit card dataset (graded against deterministic exact-cent ground truth with
+`tol_cents=100` / `±$1.00` tolerance to allow IRS whole-dollar rounding):
   - `--mode naked`: Raw Q1-Q4 bank & card CSVs + client profile in prompt, ZERO tools.
   - `--mode tools`: Read-only `SMB_ASK_TOOLS` via `run_local_llm_chat()` against the
     reconciled LocalCPA workspace.
@@ -56,6 +57,12 @@ from local_cpa.smb_chat_tools import (
 )
 from local_cpa.tax_1099 import compute_1099_nec_worksheet
 from local_cpa.web import run_local_llm_chat
+from local_cpa.workspaces import (
+    get_tax_profile,
+    get_workspace,
+    list_bank_accounts,
+    open_workspace_ledger_ro,
+)
 
 
 _THINK_RE = re.compile(r"<think>.*?</think>", flags=re.DOTALL | re.IGNORECASE)
@@ -83,7 +90,7 @@ def _extract_dollar_cents_candidates(text: str) -> List[int]:
 
 
 def _matches_cents(text: str, expected_cents: int, *, tol_cents: int = 100) -> bool:
-    """Return True if any numeric value in `text` is within `tol_cents` of `expected_cents` (or abs)."""
+    """Return True if any numeric value in `text` is within `tol_cents` (default ±$1.00) of `expected_cents` (or abs)."""
     cands = _extract_dollar_cents_candidates(text)
     for c in cands:
         if abs(c - expected_cents) <= tol_cents or abs(abs(c) - abs(expected_cents)) <= tol_cents:
@@ -155,15 +162,127 @@ def build_benchmark_cases(data_dir: Path) -> Tuple[str, str, List[Dict[str, Any]
     st_txn = stripe_txns[0]
     st_cents = int(st_txn["signed_cents"])
 
-    # Build raw CSV context for the naked arm (exact same underlying transaction data)
+    # Dynamically extract exact workspace facts so Naked and Tools arms see 100% identical state
+    ws = get_workspace(slug, data_dir=data_dir)
+    bank_accts = list_bank_accounts(slug, data_dir=data_dir)
+    bs_open = balance_sheet(slug, as_of=f"{tax_year - 1}-12-31", data_dir=data_dir)
+    tp_info = get_tax_profile(slug, tax_year=tax_year, data_dir=data_dir)
+    tp = tp_info.get("tax_profile") or {}
+    est_payments = tp_info.get("est_tax_payments") or []
+
+    open_bal_by_code: Dict[str, int] = {}
+    for row in (bs_open.get("assets") or []) + (bs_open.get("liabilities") or []):
+        open_bal_by_code[str(row["account_code"])] = int(row["balance_cents"])
+
+    filing_status = str(tp.get("filing_status") or ws.get("filing_status") or "single")
+    accounting_basis = str(tp.get("accounting_basis") or "cash")
+    prior_tax_cents = int(tp.get("prior_year_tax_cents") or 0)
+    prior_agi_cents = int(tp.get("prior_year_agi_cents") or 0)
+    sh_threshold_cents = 7_500_000 if filing_status.lower() == "mfs" else 15_000_000
+    sh_pct = 110 if prior_agi_cents > sh_threshold_cents else 100
+
+    open_parts: List[str] = []
+    for acct in bank_accts:
+        code = str(acct["account_code"])
+        bal_cents = open_bal_by_code.get(code, 0)
+        suffix = " (liability owed)" if str(acct.get("kind") or "") == "credit_card" else ""
+        open_parts.append(f"{acct['account_name']} ({code}) = {_fmt_dollars(bal_cents)}{suffix}")
+
+    if est_payments:
+        est_parts = [
+            f"Q{int(p['quarter'])} ({p['paid_date']}, {p['jurisdiction']}, ref={p.get('reference') or 'n/a'}): "
+            f"{_fmt_dollars(int(p['amount_cents']))}"
+            for p in est_payments
+        ]
+        est_line = f"Estimated Tax Payments Made (TY{tax_year}): " + "; ".join(est_parts) + "."
+    else:
+        est_line = f"Estimated Tax Payments Made (TY{tax_year}): None ($0.00)."
+
+    con = open_workspace_ledger_ro(slug, data_dir=data_dir)
+    try:
+        q_counts_rows = con.execute(
+            """
+            SELECT
+                CASE
+                    WHEN b.txn_date < ? THEN 'Q1'
+                    WHEN b.txn_date < ? THEN 'Q2'
+                    WHEN b.txn_date < ? THEN 'Q3'
+                    ELSE 'Q4'
+                END AS quarter,
+                r.status AS status,
+                COUNT(*) AS cnt
+            FROM bank_txns b
+            JOIN txn_review r ON r.bank_txn_id = b.id
+            GROUP BY quarter, r.status
+            ORDER BY quarter, r.status
+            """,
+            (f"{tax_year}-04-01", f"{tax_year}-07-01", f"{tax_year}-10-01"),
+        ).fetchall()
+        unposted_rows = con.execute(
+            """
+            SELECT b.txn_date, a.account_code, b.raw_description, b.signed_cents, r.status
+            FROM bank_txns b
+            JOIN bank_accounts a ON a.id = b.bank_account_id
+            JOIN txn_review r ON r.bank_txn_id = b.id
+            WHERE r.status != 'posted'
+            ORDER BY b.txn_date, b.id
+            """
+        ).fetchall()
+    finally:
+        con.close()
+
+    q_summary: Dict[str, Dict[str, int]] = {q: {} for q in ("Q1", "Q2", "Q3", "Q4")}
+    total_posted = 0
+    total_unposted = 0
+    for row in q_counts_rows:
+        q_key = str(row["quarter"])
+        st_key = str(row["status"])
+        cnt = int(row["cnt"])
+        q_summary.setdefault(q_key, {})[st_key] = cnt
+        if st_key == "posted":
+            total_posted += cnt
+        else:
+            total_unposted += cnt
+
+    q_parts: List[str] = []
+    for q_key in ("Q1", "Q2", "Q3", "Q4"):
+        st_map = q_summary.get(q_key) or {}
+        posted_q = st_map.get("posted", 0)
+        other_parts = [f"{cnt} {st}" for st, cnt in sorted(st_map.items()) if st != "posted"]
+        if other_parts:
+            q_parts.append(f"{q_key}: {posted_q} posted, " + ", ".join(other_parts))
+        else:
+            q_parts.append(f"{q_key}: {posted_q} posted")
+
+    # Build raw CSV context for the naked arm (exact same underlying transaction data & workspace facts)
     chk_q, card_q = _generate_demo_quarter_rows()
     csv_sections: List[str] = [
-        "CLIENT PROFILE: Apex Plumbing & Drain LLC (Single-Member LLC, Schedule C Cash Basis, TY2026, Filing Status: MFJ).",
-        "Opening Balances (2025-12-31): Business Checking (1010) = $25,000.00 | Business Credit Card (2110) = $0.00.",
-        "Prior-Year (TY2025) Tax Info: Prior-year total tax = $28,000.00, Prior-year AGI = $165,000.00 (above $150k -> 110% safe harbor).",
-        "Note: Q1-Q3 statements are posted/reconciled; Q4 includes unposted review items (large equipment purchase & Stripe net payout).",
-        "VENDORS ON FILE:",
+        (
+            f"CLIENT PROFILE: {ws['display_name']} "
+            f"(Template: {ws['template']}, {accounting_basis.title()} Basis, "
+            f"TY{tax_year}, Filing Status: {filing_status})."
+        ),
+        f"Opening Balances ({tax_year - 1}-12-31): " + " | ".join(open_parts) + ".",
+        (
+            f"Prior-Year (TY{tax_year - 1}) Tax Info: Prior-year total tax = {_fmt_dollars(prior_tax_cents)}, "
+            f"Prior-year AGI = {_fmt_dollars(prior_agi_cents)} "
+            f"({sh_pct}% safe harbor; W-2 wages = {_fmt_dollars(int(tp.get('w2_wages_cents') or 0))}, "
+            f"is_sstb = {bool(tp.get('is_sstb'))})."
+        ),
+        est_line,
+        (
+            f"Posting Scope ({total_posted} posted, {total_unposted} unposted across Q1-Q4 — "
+            + "; ".join(q_parts)
+            + "): Posted reports (Schedule C, P&L, Balance Sheet, 1099-NEC, 1040-ES) include ONLY posted transactions."
+        ),
+        f"UNPOSTED REVIEW QUEUE ITEMS ({len(unposted_rows)} items excluded from posted reports):",
     ]
+    for r in unposted_rows:
+        csv_sections.append(
+            f"- {r['txn_date']} | acct={r['account_code']} | {r['raw_description']} | "
+            f"signed={_fmt_dollars(int(r['signed_cents']))} | status={r['status']}"
+        )
+    csv_sections.append("VENDORS ON FILE:")
     for v in vendors:
         csv_sections.append(
             f"- {v['name']} | class={v['tax_classification']} | w9_status={v['w9_status']} | aliases={v['aliases']}"
@@ -460,6 +579,7 @@ def run_benchmark(
             "base_url": base_url,
             "mode": mode,
             "case_count": len(cases),
+            "tolerance_cents": 100,
             "results": arm_results,
         }
 

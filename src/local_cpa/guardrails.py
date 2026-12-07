@@ -68,6 +68,7 @@ _REF_TOKEN_RE = re.compile(
 _EDGE_PUNCT_RE = re.compile(r"^[\s\-:,;*]+|[\s\-:,;*]+$")
 _CHECKCARD_WORD_RE = re.compile(r"\bCHECKCARD\b")
 _AWS_RE = re.compile(r"\bAMAZON\s+WEB\s+SERVICES\b")
+_AMAZON_SELLER_RE = re.compile(r"\bAMAZON\s+SELLER\b")
 
 # Guardrail pattern groups (all compiled uppercase, word/letter-boundary aware)
 _TRANSFER_PATTERNS: Tuple[re.Pattern[str], ...] = (
@@ -129,6 +130,7 @@ _LOAN_PATTERNS: Tuple[re.Pattern[str], ...] = (
     re.compile(r"\bSBA\s+EIDL\b"),
     re.compile(r"\bSBA\s+LOAN\b"),
     re.compile(r"\bLOAN\b"),
+    re.compile(r"\bMORTGAGE\b"),
     re.compile(r"\bKABBAGE\b"),
     re.compile(r"\bBLUEVINE\b"),
     re.compile(r"\bONDECK\b"),
@@ -140,8 +142,14 @@ _PROCESSOR_BLOCK_PATTERNS: Tuple[re.Pattern[str], ...] = (
     re.compile(r"\bSTRIPE\b"),
     re.compile(r"\bSQUARE\b"),
     re.compile(r"\bSHOPIFY\s+PAYOUT\b"),
-    re.compile(r"\bTOAST\b"),
+    re.compile(r"\bTOAST\s+(?:PAYOUT|DEPOSIT|TAB|POS)\b"),
     re.compile(r"\bPAYPAL\s+(?:TRANSFER|INST\s+XFER|PAYOUT)\b"),
+    re.compile(r"\bINTUIT\s+PAYMENTS\b"),
+    re.compile(r"\bCLOVER\b"),
+    re.compile(r"\bADYEN\b"),
+    re.compile(r"\bBRAINTREE\b"),
+    re.compile(r"\bAMAZON\s+SELLER\b"),
+    re.compile(r"\bETSY\b"),
 )
 
 _PROCESSOR_DEPOSIT_PATTERNS: Tuple[re.Pattern[str], ...] = (
@@ -150,9 +158,15 @@ _PROCESSOR_DEPOSIT_PATTERNS: Tuple[re.Pattern[str], ...] = (
     re.compile(r"(?:^|\b)SQ\s*\*"),
     re.compile(r"\bSHOPIFY\b"),
     re.compile(r"(?:^|\b)SP\s*\*"),
-    re.compile(r"\bTOAST\b"),
+    re.compile(r"\bTOAST\s+(?:PAYOUT|DEPOSIT|TAB|POS)\b"),
     re.compile(r"(?:^|\b)TST\s*\*"),
     re.compile(r"\bPAYPAL\b"),
+    re.compile(r"\bINTUIT\s+PAYMENTS\b"),
+    re.compile(r"\bCLOVER\b"),
+    re.compile(r"\bADYEN\b"),
+    re.compile(r"\bBRAINTREE\b"),
+    re.compile(r"\bAMAZON\s+SELLER\b"),
+    re.compile(r"\bETSY\b"),
 )
 
 _AMBIGUOUS_RETAIL_PATTERNS: Tuple[re.Pattern[str], ...] = (
@@ -227,7 +241,12 @@ def _matches_any(patterns: Tuple[re.Pattern[str], ...], *texts: str) -> bool:
 def _is_ambiguous_retail(norm_upper: str, raw_upper: str) -> bool:
     if _matches_any(_AMBIGUOUS_RETAIL_PATTERNS, norm_upper, raw_upper):
         return True
-    if not (_AWS_RE.search(norm_upper) or _AWS_RE.search(raw_upper)):
+    if not (
+        _AWS_RE.search(norm_upper)
+        or _AWS_RE.search(raw_upper)
+        or _AMAZON_SELLER_RE.search(norm_upper)
+        or _AMAZON_SELLER_RE.search(raw_upper)
+    ):
         if _matches_any(_AMAZON_RETAIL_PATTERNS, norm_upper, raw_upper):
             return True
     return False
@@ -272,6 +291,13 @@ def has_transfer_signal(
     is_wire, is_internal_wire = _classify_wire(norm_upper, raw_upper)
     if is_wire:
         return is_internal_wire
+    # Prioritize known 1099-K payment-processor deposits over generic ACH TRANSFER / TRANSFER FROM
+    if (
+        signed_cents > 0
+        and kind != "credit_card"
+        and _matches_any(_PROCESSOR_DEPOSIT_PATTERNS, norm_upper, raw_upper)
+    ):
+        return False
     if _matches_any(_TRANSFER_PATTERNS, norm_upper, raw_upper):
         return True
     if (
@@ -301,6 +327,11 @@ def is_auto_approve_blocked(norm_payee: str, raw_description: str = "") -> Tuple
             True,
             "Wire transaction cannot be auto-approved; verify vendor purpose, 1099-NEC eligibility, or fixed-asset capitalization.",
         )
+    if not is_internal_wire and _matches_any(_PROCESSOR_BLOCK_PATTERNS, norm_upper, raw_upper):
+        return (
+            True,
+            "Payment processor transaction cannot be auto-approved; verify 1099-K gross-up for merchant fees.",
+        )
     if is_internal_wire or (not is_wire and _matches_any(_TRANSFER_PATTERNS, norm_upper, raw_upper)):
         return (
             True,
@@ -321,11 +352,6 @@ def is_auto_approve_blocked(norm_payee: str, raw_description: str = "") -> Tuple
             True,
             "Loan servicer payment cannot be auto-approved; requires principal (2500) vs. interest (6162) split.",
         )
-    if _matches_any(_PROCESSOR_BLOCK_PATTERNS, norm_upper, raw_upper):
-        return (
-            True,
-            "Payment processor transaction cannot be auto-approved; verify 1099-K gross-up for merchant fees.",
-        )
     if _is_ambiguous_retail(norm_upper, raw_upper):
         return (
             True,
@@ -344,6 +370,7 @@ def detect_guardrails(
     norm_payee: str,
     signed_cents: int,
     bank_kind: str = "checking",
+    threshold_cents: Optional[int] = None,
 ) -> Dict[str, Any]:
     """
     Evaluate deterministic CPA accounting & tax guardrails for a single bank/card statement line.
@@ -351,9 +378,18 @@ def detect_guardrails(
     Uses LocalCPA's universal cash-flow sign convention:
       - signed_cents < 0: Outflow / Spend / Card Purchase / Fee
       - signed_cents > 0: Inflow / Deposit / Refund / Credit-Card Payoff
+
+    `threshold_cents` overrides the default $2,500.00 (250_000 cents) de minimis safe harbor
+    threshold (e.g., 500_000 cents for AFS $5,000 election per Treas. Reg. § 1.263(a)-1(f)).
     """
     if isinstance(signed_cents, bool) or not isinstance(signed_cents, int):
         raise ValueError("signed_cents must be an integer (exact cents).")
+    if threshold_cents is None:
+        eff_threshold_cents = DE_MINIMIS_SAFE_HARBOR_CENTS
+    else:
+        eff_threshold_cents = strict_int(threshold_cents, "threshold_cents")
+        if eff_threshold_cents <= 0:
+            raise ValueError("threshold_cents must be a positive integer (exact cents).")
 
     raw_upper = " ".join((raw_description or "").upper().split())
     norm_upper = " ".join((norm_payee or "").upper().split())
@@ -463,17 +499,19 @@ def detect_guardrails(
             "Multi-category retailer, P2P transfer, paper check, or ATM transaction: requires CPA review to verify business purpose, split, or 1099-NEC eligibility."
         )
 
-    # 7. $2,500+ de minimis safe harbor capitalization review on non-transfer/non-tax/non-payroll outflows
+    # 7. De minimis safe harbor capitalization review on non-transfer/non-tax/non-payroll outflows
+    #    Strictly > threshold_cents per Treas. Reg. § 1.263(a)-1(f) ($2,500.00 exact is expensed; $2,500.01+ flagged)
     if (
-        signed_cents <= -DE_MINIMIS_SAFE_HARBOR_CENTS
+        signed_cents < -eff_threshold_cents
         and not is_transfer
         and not is_tax
         and not is_payroll
     ):
         flags.append("de_minimis_2500_review")
         de_minimis_flag = True
+        thresh_fmt = fmt_money(Decimal(eff_threshold_cents) / Decimal("100"))
         explanations.append(
-            "Outflow meets or exceeds the $2,500 de minimis safe harbor threshold (Treas. Reg. § 1.263(a)-1(f)): review for fixed-asset capitalization vs. immediate expense."
+            f"Outflow exceeds the {thresh_fmt} de minimis safe harbor threshold (Treas. Reg. § 1.263(a)-1(f)): review for fixed-asset capitalization vs. immediate expense."
         )
 
     return {

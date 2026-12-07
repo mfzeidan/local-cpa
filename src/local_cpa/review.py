@@ -2071,6 +2071,11 @@ def resolve_client_answer(
             if target_account_code is not None
             else None
         )
+        if acct_code is not None and acct_code == str(row["bank_account_code"]):
+            raise ValueError(
+                f"Self-referencing account {acct_code!r} rejected on bank_txn #{bid}: "
+                "cannot code a bank/card line directly to its own GL account (use mark_transfer for transfers)."
+            )
         vid = _ensure_vendor_exists(con, vendor_id)
         final_vid = vid if vid is not None else row["vendor_id"]
 
@@ -2597,71 +2602,167 @@ def post_ready_transactions(
                 inflow, outflow = (row, other) if cents_a > 0 else (other, row)
                 abs_cents = int(inflow["signed_cents"])
                 fp_min, fp_max = sorted([row["fingerprint"], other["fingerprint"]])
-                ref = f"XFER:{fp_min}:{fp_max}"
-                edate = min(row["txn_date"], other["txn_date"])
                 label = outflow["norm_payee"] or outflow["raw_description"]
-                desc = f"Transfer {outflow['bank_account_code']} -> {inflow['bank_account_code']}: {label}"
-                norm_lines = [
-                    {
-                        "account_code": inflow["bank_account_code"],
-                        "debit_cents": abs_cents,
-                        "credit_cents": 0,
-                        "memo": f"Transfer in: {inflow['raw_description']}",
-                    },
-                    {
-                        "account_code": outflow["bank_account_code"],
-                        "debit_cents": 0,
-                        "credit_cents": abs_cents,
-                        "memo": f"Transfer out: {outflow['raw_description']}",
-                    },
-                ]
-                je_res = _insert_entry_tx(
-                    con,
-                    entry_date=edate,
-                    fund_code=fund_code,
-                    description=desc,
-                    norm_lines=norm_lines,
-                    dr_sum=abs_cents,
-                    reference=ref,
-                )
-                entry_id = int(je_res["entry_id"])
 
-                for side in (row, other):
-                    sid = int(side["bank_txn_id"])
-                    before = _review_snapshot(side)
-                    con.execute(
-                        """
-                        INSERT INTO entry_links(
-                            entry_id, bank_txn_id, source_document_id, vendor_id, link_type, created_at
-                        ) VALUES (?, ?, ?, ?, 'transfer_pair', ?)
-                        """,
-                        (entry_id, sid, side["source_document_id"], side["vendor_id"], now),
+                if outflow["txn_date"] == inflow["txn_date"]:
+                    ref = f"XFER:{fp_min}:{fp_max}"
+                    edate = outflow["txn_date"]
+                    desc = f"Transfer {outflow['bank_account_code']} -> {inflow['bank_account_code']}: {label}"
+                    norm_lines = [
+                        {
+                            "account_code": inflow["bank_account_code"],
+                            "debit_cents": abs_cents,
+                            "credit_cents": 0,
+                            "memo": f"Transfer in: {inflow['raw_description']}",
+                        },
+                        {
+                            "account_code": outflow["bank_account_code"],
+                            "debit_cents": 0,
+                            "credit_cents": abs_cents,
+                            "memo": f"Transfer out: {outflow['raw_description']}",
+                        },
+                    ]
+                    je_res = _insert_entry_tx(
+                        con,
+                        entry_date=edate,
+                        fund_code=fund_code,
+                        description=desc,
+                        norm_lines=norm_lines,
+                        dr_sum=abs_cents,
+                        reference=ref,
                     )
-                    _propagate_receipt_links(con, sid, entry_id, side["vendor_id"], now)
-                    con.execute(
-                        """
-                        UPDATE txn_review
-                        SET status = 'posted',
-                            posted_entry_id = ?,
-                            updated_at = ?
-                        WHERE bank_txn_id = ?
-                        """,
-                        (entry_id, now, sid),
-                    )
-                    after = _review_snapshot(_fetch_txn_and_review(con, sid))
-                    _log_review_event(con, sid, actor_clean, "post", before, after, now)
-                    visited.add(sid)
-                    posted_txn_ids.append(sid)
+                    entry_id = int(je_res["entry_id"])
 
-                paired_transfers_count += 1
-                entries_posted.append(
-                    {
-                        **je_res,
-                        "reference": ref,
-                        "bank_txn_ids": [bid, other_id],
-                        "link_type": "transfer_pair",
-                    }
-                )
+                    for side in (row, other):
+                        sid = int(side["bank_txn_id"])
+                        before = _review_snapshot(side)
+                        con.execute(
+                            """
+                            INSERT INTO entry_links(
+                                entry_id, bank_txn_id, source_document_id, vendor_id, link_type, created_at
+                            ) VALUES (?, ?, ?, ?, 'transfer_pair', ?)
+                            """,
+                            (entry_id, sid, side["source_document_id"], side["vendor_id"], now),
+                        )
+                        _propagate_receipt_links(con, sid, entry_id, side["vendor_id"], now)
+                        con.execute(
+                            """
+                            UPDATE txn_review
+                            SET status = 'posted',
+                                posted_entry_id = ?,
+                                updated_at = ?
+                            WHERE bank_txn_id = ?
+                            """,
+                            (entry_id, now, sid),
+                        )
+                        after = _review_snapshot(_fetch_txn_and_review(con, sid))
+                        _log_review_event(con, sid, actor_clean, "post", before, after, now)
+                        visited.add(sid)
+                        posted_txn_ids.append(sid)
+
+                    paired_transfers_count += 1
+                    entries_posted.append(
+                        {
+                            **je_res,
+                            "reference": ref,
+                            "bank_txn_ids": [bid, other_id],
+                            "link_type": "transfer_pair",
+                        }
+                    )
+                else:
+                    # Cross-date paired transfer: post two balanced JEs through 1099 (Transfers Clearing)
+                    # on each leg's respective txn_date so period-end bank balances never distort across cutoffs.
+                    clearing_acct = _ensure_account_exists(con, "1099")
+                    legs = [
+                        (
+                            outflow["txn_date"],
+                            0,
+                            outflow,
+                            f"XFER:{fp_min}:{fp_max}:OUT",
+                            f"Transfer out {outflow['bank_account_code']} -> {clearing_acct} ({inflow['bank_account_code']}): {label}",
+                            [
+                                {
+                                    "account_code": clearing_acct,
+                                    "debit_cents": abs_cents,
+                                    "credit_cents": 0,
+                                    "memo": f"Transfer out to clearing: {outflow['raw_description']}",
+                                },
+                                {
+                                    "account_code": outflow["bank_account_code"],
+                                    "debit_cents": 0,
+                                    "credit_cents": abs_cents,
+                                    "memo": f"Transfer out: {outflow['raw_description']}",
+                                },
+                            ],
+                        ),
+                        (
+                            inflow["txn_date"],
+                            1,
+                            inflow,
+                            f"XFER:{fp_min}:{fp_max}:IN",
+                            f"Transfer in {clearing_acct} -> {inflow['bank_account_code']} ({outflow['bank_account_code']}): {label}",
+                            [
+                                {
+                                    "account_code": inflow["bank_account_code"],
+                                    "debit_cents": abs_cents,
+                                    "credit_cents": 0,
+                                    "memo": f"Transfer in: {inflow['raw_description']}",
+                                },
+                                {
+                                    "account_code": clearing_acct,
+                                    "debit_cents": 0,
+                                    "credit_cents": abs_cents,
+                                    "memo": f"Transfer in from clearing: {inflow['raw_description']}",
+                                },
+                            ],
+                        ),
+                    ]
+                    legs.sort(key=lambda item: (item[0], item[1]))
+                    for leg_date, _ord, side, leg_ref, leg_desc, leg_lines in legs:
+                        sid = int(side["bank_txn_id"])
+                        je_res = _insert_entry_tx(
+                            con,
+                            entry_date=leg_date,
+                            fund_code=fund_code,
+                            description=leg_desc,
+                            norm_lines=leg_lines,
+                            dr_sum=abs_cents,
+                            reference=leg_ref,
+                        )
+                        entry_id = int(je_res["entry_id"])
+                        before = _review_snapshot(side)
+                        con.execute(
+                            """
+                            INSERT INTO entry_links(
+                                entry_id, bank_txn_id, source_document_id, vendor_id, link_type, created_at
+                            ) VALUES (?, ?, ?, ?, 'transfer_pair', ?)
+                            """,
+                            (entry_id, sid, side["source_document_id"], side["vendor_id"], now),
+                        )
+                        _propagate_receipt_links(con, sid, entry_id, side["vendor_id"], now)
+                        con.execute(
+                            """
+                            UPDATE txn_review
+                            SET status = 'posted',
+                                posted_entry_id = ?,
+                                updated_at = ?
+                            WHERE bank_txn_id = ?
+                            """,
+                            (entry_id, now, sid),
+                        )
+                        after = _review_snapshot(_fetch_txn_and_review(con, sid))
+                        _log_review_event(con, sid, actor_clean, "post", before, after, now)
+                        visited.add(sid)
+                        posted_txn_ids.append(sid)
+                        entries_posted.append(
+                            {
+                                **je_res,
+                                "reference": leg_ref,
+                                "bank_txn_ids": [sid],
+                                "link_type": "transfer_pair",
+                            }
+                        )
+                    paired_transfers_count += 1
                 continue
 
             # Case 2: Algebraic mixed-sign splits
@@ -2672,6 +2773,13 @@ def post_ready_transactions(
 
             if splits:
                 norm_splits = _validate_and_normalize_splits(con, splits, sc)
+                bank_acct_code = str(row["bank_account_code"])
+                for s in norm_splits:
+                    if s["account_code"] == bank_acct_code:
+                        raise ValueError(
+                            f"Self-referencing split account {bank_acct_code!r} rejected on bank_txn #{bid}: "
+                            "split lines cannot target the transaction's own bank/card GL account."
+                        )
                 norm_lines = []
                 if sc > 0:
                     norm_lines.append(
@@ -2797,6 +2905,11 @@ def post_ready_transactions(
                     f"Ready bank_txn #{bid} has no target_account_code, splits, or paired_bank_txn_id."
                 )
             _ensure_account_exists(con, target_acct)
+            if str(target_acct) == str(row["bank_account_code"]):
+                raise ValueError(
+                    f"Self-referencing account {target_acct!r} rejected on bank_txn #{bid}: "
+                    "cannot post a bank/card line directly to its own GL account (use mark_transfer for transfers)."
+                )
 
             abs_cents = abs(sc)
             if sc < 0:
@@ -2960,6 +3073,15 @@ def reclass_posted_entry(
         if orig_je is None:
             raise ValueError(f"Journal entry #{orig_id} not found.")
 
+        rev_row = con.execute(
+            "SELECT id FROM journal_entries WHERE reverses_entry_id = ?",
+            (orig_id,),
+        ).fetchone()
+        if rev_row is not None:
+            raise ValueError(
+                f"Cannot reclass journal entry #{orig_id}: it has already been reversed by entry #{rev_row['id']}."
+            )
+
         from_acct = _ensure_account_exists(con, from_account_code)
         to_acct = _ensure_account_exists(con, to_account_code)
         if from_acct == to_acct:
@@ -2981,32 +3103,51 @@ def reclass_posted_entry(
                 f"Journal entry #{orig_id} has no lines on account '{from_acct}'."
             )
 
+        prior_reclass = con.execute(
+            """
+            SELECT COALESCE(SUM(jl.credit_cents), 0) AS moved_dr,
+                   COALESCE(SUM(jl.debit_cents), 0) AS moved_cr
+            FROM journal_lines jl
+            JOIN journal_entries je ON je.id = jl.entry_id
+            WHERE je.reference = ?
+              AND jl.account_code = ?
+              AND NOT EXISTS (
+                  SELECT 1 FROM journal_entries rv WHERE rv.reverses_entry_id = je.id
+              )
+            """,
+            (f"RECLASS:{orig_id}", from_acct),
+        ).fetchone()
+        moved_dr = int(prior_reclass["moved_dr"])
+        moved_cr = int(prior_reclass["moved_cr"])
+        rem_dr = max(0, orig_dr - moved_dr)
+        rem_cr = max(0, orig_cr - moved_cr)
+
         if explicit_side is not None:
             resolved_side = explicit_side
-            if resolved_side == "DR" and amt > orig_dr:
+            if resolved_side == "DR" and amt > rem_dr:
                 raise ValueError(
                     f"Cannot reclass {amt} debit cents from '{from_acct}' on entry #{orig_id} "
-                    f"(only {orig_dr} debit cents posted)."
+                    f"(original={orig_dr}, already reclassed={moved_dr}, remaining={rem_dr})."
                 )
-            if resolved_side == "CR" and amt > orig_cr:
+            if resolved_side == "CR" and amt > rem_cr:
                 raise ValueError(
                     f"Cannot reclass {amt} credit cents from '{from_acct}' on entry #{orig_id} "
-                    f"(only {orig_cr} credit cents posted)."
+                    f"(original={orig_cr}, already reclassed={moved_cr}, remaining={rem_cr})."
                 )
         else:
             if orig_dr > 0 and orig_cr == 0:
                 resolved_side = "DR"
-                if amt > orig_dr:
+                if amt > rem_dr:
                     raise ValueError(
                         f"Cannot reclass {amt} cents from '{from_acct}' on entry #{orig_id} "
-                        f"(only {orig_dr} debit cents posted)."
+                        f"(original={orig_dr}, already reclassed={moved_dr}, remaining={rem_dr})."
                     )
             elif orig_cr > 0 and orig_dr == 0:
                 resolved_side = "CR"
-                if amt > orig_cr:
+                if amt > rem_cr:
                     raise ValueError(
                         f"Cannot reclass {amt} cents from '{from_acct}' on entry #{orig_id} "
-                        f"(only {orig_cr} credit cents posted)."
+                        f"(original={orig_cr}, already reclassed={moved_cr}, remaining={rem_cr})."
                     )
             else:
                 raise ValueError(
@@ -3162,15 +3303,20 @@ def reverse_and_reopen_txn(
         ensure_smb_schema(con)
 
         policy = get_workspace_policy(con)
-        if policy.get("require_two_step_signoff", False) and reviewed_by is not None:
-            rev_clean = str(reviewed_by).strip()
-            if rev_clean and rev_clean.lower() == actor_clean.lower():
+        if policy.get("require_two_step_signoff", False):
+            rev_clean = str(reviewed_by or "").strip()
+            if not rev_clean:
+                raise ValueError(
+                    "Two-step sign-off required by workspace policy: pass a distinct `reviewed_by` "
+                    "actor to reverse and reopen a posted transaction."
+                )
+            if rev_clean.lower() == actor_clean.lower():
                 raise ValueError(
                     f"Segregation of duties violation: reviewer ({rev_clean!r}) must be distinct from preparer ({actor_clean!r})."
                 )
 
         row = con.execute(
-            "SELECT status, posted_entry_id FROM txn_review WHERE bank_txn_id = ?",
+            "SELECT status, posted_entry_id, paired_bank_txn_id FROM txn_review WHERE bank_txn_id = ?",
             (bid,),
         ).fetchone()
         if row is None:
@@ -3181,73 +3327,95 @@ def reverse_and_reopen_txn(
             )
         posted_entry_id = int(row["posted_entry_id"])
 
-        rev_res = _reverse_entry_tx(
-            con,
-            entry_id=posted_entry_id,
-            reversal_date=rdate,
-            reason=reason_clean,
-        )
-        rev_entry_id = int(rev_res["entry_id"])
-
-        linked_rows = con.execute(
-            """
-            SELECT bt.id AS bank_txn_id, bt.batch_id, bt.bank_account_id, bt.txn_date,
-                   bt.raw_description, bt.norm_payee, bt.signed_cents, bt.fingerprint,
-                   ba.account_code AS bank_account_code, ba.kind AS bank_kind,
-                   ib.source_document_id,
-                   tr.status, tr.target_account_code, tr.vendor_id, tr.splits_json,
-                   tr.paired_bank_txn_id, tr.suggestion_source, tr.confidence, tr.reason,
-                   tr.guardrail_flags_json, tr.de_minimis_flag, tr.client_question,
-                   tr.client_answer, tr.posted_entry_id, tr.updated_at
-            FROM txn_review tr
-            JOIN bank_txns bt ON bt.id = tr.bank_txn_id
-            JOIN bank_accounts ba ON ba.id = bt.bank_account_id
-            JOIN import_batches ib ON ib.id = bt.batch_id
-            WHERE tr.posted_entry_id = ?
-            ORDER BY bt.id ASC
-            """,
-            (posted_entry_id,),
-        ).fetchall()
+        entries_to_reverse: List[int] = [posted_entry_id]
+        if row["paired_bank_txn_id"] is not None:
+            cp = con.execute(
+                "SELECT status, posted_entry_id FROM txn_review WHERE bank_txn_id = ?",
+                (int(row["paired_bank_txn_id"]),),
+            ).fetchone()
+            if (
+                cp is not None
+                and cp["status"] == "posted"
+                and cp["posted_entry_id"] is not None
+                and int(cp["posted_entry_id"]) != posted_entry_id
+            ):
+                entries_to_reverse.append(int(cp["posted_entry_id"]))
 
         now = _utc_now_iso()
         reopened_ids: List[int] = []
-        for r in linked_rows:
-            rid = int(r["bank_txn_id"])
-            before = _review_snapshot(r)
-            con.execute(
-                """
-                UPDATE txn_review
-                SET status = 'needs_review',
-                    posted_entry_id = NULL,
-                    reviewed_by = '',
-                    reviewed_at = '',
-                    reason = ?,
-                    updated_at = ?
-                WHERE bank_txn_id = ?
-                """,
-                (f"Reopened after reversal #{rev_entry_id}: {reason_clean}", now, rid),
-            )
-            after = _review_snapshot(_fetch_txn_and_review(con, rid))
-            _log_review_event(con, rid, actor_clean, "reverse_and_reopen", before, after, now)
-            con.execute(
-                """
-                INSERT INTO entry_links(
-                    entry_id, bank_txn_id, source_document_id, vendor_id, link_type, created_at
-                ) VALUES (?, ?, ?, ?, 'reversal', ?)
-                """,
-                (rev_entry_id, rid, r["source_document_id"], r["vendor_id"], now),
-            )
-            reopened_ids.append(rid)
+        primary_rev_res: Optional[Dict[str, Any]] = None
+        primary_rev_entry_id = 0
 
+        for target_entry_id in entries_to_reverse:
+            rev_res_i = _reverse_entry_tx(
+                con,
+                entry_id=target_entry_id,
+                reversal_date=rdate,
+                reason=reason_clean,
+            )
+            rev_entry_id_i = int(rev_res_i["entry_id"])
+            if primary_rev_res is None:
+                primary_rev_res = rev_res_i
+                primary_rev_entry_id = rev_entry_id_i
+
+            linked_rows = con.execute(
+                """
+                SELECT bt.id AS bank_txn_id, bt.batch_id, bt.bank_account_id, bt.txn_date,
+                       bt.raw_description, bt.norm_payee, bt.signed_cents, bt.fingerprint,
+                       ba.account_code AS bank_account_code, ba.kind AS bank_kind,
+                       ib.source_document_id,
+                       tr.status, tr.target_account_code, tr.vendor_id, tr.splits_json,
+                       tr.paired_bank_txn_id, tr.suggestion_source, tr.confidence, tr.reason,
+                       tr.guardrail_flags_json, tr.de_minimis_flag, tr.client_question,
+                       tr.client_answer, tr.posted_entry_id, tr.updated_at
+                FROM txn_review tr
+                JOIN bank_txns bt ON bt.id = tr.bank_txn_id
+                JOIN bank_accounts ba ON ba.id = bt.bank_account_id
+                JOIN import_batches ib ON ib.id = bt.batch_id
+                WHERE tr.posted_entry_id = ?
+                ORDER BY bt.id ASC
+                """,
+                (target_entry_id,),
+            ).fetchall()
+
+            for r in linked_rows:
+                rid = int(r["bank_txn_id"])
+                before = _review_snapshot(r)
+                con.execute(
+                    """
+                    UPDATE txn_review
+                    SET status = 'needs_review',
+                        posted_entry_id = NULL,
+                        reviewed_by = '',
+                        reviewed_at = '',
+                        reason = ?,
+                        updated_at = ?
+                    WHERE bank_txn_id = ?
+                    """,
+                    (f"Reopened after reversal #{rev_entry_id_i}: {reason_clean}", now, rid),
+                )
+                after = _review_snapshot(_fetch_txn_and_review(con, rid))
+                _log_review_event(con, rid, actor_clean, "reverse_and_reopen", before, after, now)
+                con.execute(
+                    """
+                    INSERT INTO entry_links(
+                        entry_id, bank_txn_id, source_document_id, vendor_id, link_type, created_at
+                    ) VALUES (?, ?, ?, ?, 'reversal', ?)
+                    """,
+                    (rev_entry_id_i, rid, r["source_document_id"], r["vendor_id"], now),
+                )
+                reopened_ids.append(rid)
+
+        reopened_ids.sort()
         con.execute("COMMIT")
         in_tx = False
         return {
-            "reversal_entry_id": rev_entry_id,
+            "reversal_entry_id": primary_rev_entry_id,
             "reversed_entry_id": posted_entry_id,
             "reopened_bank_txn_ids": reopened_ids,
             "reversal_date": rdate,
             "reason": reason_clean,
-            "reversal_entry": rev_res,
+            "reversal_entry": primary_rev_res,
         }
     except Exception:
         _safe_rollback(con, in_tx)

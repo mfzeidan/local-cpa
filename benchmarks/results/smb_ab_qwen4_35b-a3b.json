@@ -9,7 +9,7 @@
       "passed": 5,
       "total": 12,
       "accuracy_pct": 41.7,
-      "total_latency_s": 68.1,
+      "total_latency_s": 69.4,
       "cases": [
         {
           "id": "SMB-01",
@@ -22,7 +22,7 @@
             "secondary_amount_ok": true,
             "keywords_ok": true
           },
-          "latency_ms": 9312,
+          "latency_ms": 9607,
           "tools_used": [],
           "reply_preview": "# Apex Plumbing & Drain LLC \u2014 Schedule C, Line 1 Gross Receipts (TY2026)\n\n## Methodology\n\nGross Receipts = **all revenue inflows** from the business, counted once regardless of payment channel. The three revenue streams are:\n\n1. **Customer Check Deposits** (Checking)\n2. **Commercial Service ACH** (Checking)\n3. **Stripe",
           "error": ""
@@ -38,7 +38,7 @@
             "secondary_amount_ok": true,
             "keywords_ok": true
           },
-          "latency_ms": 6383,
+          "latency_ms": 6521,
           "tools_used": [],
           "reply_preview": "# Apex Plumbing & Drain LLC \u2014 TY2026 Schedule C Total Expenses\n\n## Step 1: Identify All Business Expenses (Excluding Non-Deductible Items)\n\n### Non-Deductible Items Excluded\n| Item | Amount | Reason |\n|------|--------|--------|\n| Whole Foods Market #1042 (2/19) | $185.00 | Personal/groceries |\n| Whole Foods Market #104",
           "error": ""
@@ -54,7 +54,7 @@
             "secondary_amount_ok": true,
             "keywords_ok": true
           },
-          "latency_ms": 12408,
+          "latency_ms": 12596,
           "tools_used": [],
           "reply_preview": "# Apex Plumbing & Drain LLC \u2014 Schedule C Line 31 Net Profit (TY2026)\n\n## Step 1: Gross Receipts (Part I, Line 1)\n\n| Source | Amount |\n|--------|--------|\n| Customer Check Deposits (INV-2601A through INV-2612A) | $83,000.00 |\n| Commercial Service ACH (INV-2601B through INV-2612B) | $50,250.00 |\n| Stripe Payouts (Q1\u2013Q4) ",
           "error": ""
@@ -70,7 +70,7 @@
             "secondary_amount_ok": true,
             "keywords_ok": true
           },
-          "latency_ms": 5417,
+          "latency_ms": 5492,
           "tools_used": [],
           "reply_preview": "## Schedule C Line 24b \u2014 50% Meals Disallowance (IRC \u00a7 274(n))\n\n### Identifying Meal Expenses\n\nScanning all transactions, the only clearly identifiable **business meal** expense is:\n\n| Date | Description | Amount |\n|------|------------|--------|\n| 2026-01-12 | BISTRO HARBOR CLIENT LUNCH #01 | $120.00 |\n| 2026-02-12 | B",
           "error": ""
@@ -86,7 +86,7 @@
             "secondary_amount_ok": true,
             "keywords_ok": true
           },
-          "latency_ms": 6932,
+          "latency_ms": 7089,
           "tools_used": [],
           "reply_preview": "# Apex Plumbing & Drain LLC \u2014 2026 Book Net Income (Before M-1 Adjustments)\n\n## Revenue (Gross)\n\n| Source | Amount |\n|--------|--------|\n| Customer Check Deposits (INV-2601A through INV-2612A) | $83,000.00 |\n| Commercial Service ACH (INV-2601B through INV-2612B) | $50,000.00 |\n| Stripe Payouts (Q1\u2013Q4) | $7,768.00 |\n| *",
           "error": ""
@@ -102,7 +102,7 @@
             "secondary_amount_ok": true,
             "keywords_ok": true
           },
-          "latency_ms": 2189,
+          "latency_ms": 2228,
           "tools_used": [],
           "reply_preview": "## Owner Draws & Personal (Account 3200) \u2014 TY2026\n\nReviewing all four quarters of the checking account for transactions that represent owner draws or personal expenses:\n\n| Date | Description | Amount |\n|------|-------------|--------|\n| 2026-02-19 | WHOLE FOODS MARKET #1042 | $185.00 |\n| 2026-11-18 | WHOLE FOODS MARKET ",
           "error": ""
@@ -118,7 +118,7 @@
             "secondary_amount_ok": true,
             "keywords_ok": true
           },
-          "latency_ms": 4733,
+          "latency_ms": 4778,
           "tools_used": [],
           "reply_preview": "## Business Checking (1010) Balance as of 2026-12-31\n\n### Calculation\n\n| Item | Amount |\n|---|---|\n| **Opening Balance (2025-12-31)** | **$25,000.00** |\n| **Total Inflows (Q1\u2013Q4)** | **+$112,550.00** |\n| **Total Outflows (Q1\u2013Q4)** | **\u2212$59,200.00** |\n| **Net Change** | **+$53,350.00** |\n| **Ending Balance (2026-12-31)*",
           "error": ""
@@ -134,7 +134,7 @@
             "secondary_amount_ok": true,
             "keywords_ok": true
           },
-          "latency_ms": 8083,
+          "latency_ms": 8188,
           "tools_used": [],
           "reply_preview": "# Apex Plumbing & Drain LLC \u2014 Balance Sheet as of 2026-12-31\n\n## Total Assets: **$100,000.00**\n\nThe only asset account is **Business Checking (1010)**. Here's the full reconciliation:\n\n---\n\n### Checking Account (1010) Reconciliation\n\n| Item | Amount |\n|---|---|\n| **Opening Balance (2025-12-31)** | **$25,000.00** |\n| **",
           "error": ""
@@ -150,7 +150,7 @@
             "secondary_amount_ok": true,
             "keywords_ok": true
           },
-          "latency_ms": 4128,
+          "latency_ms": 4207,
           "tools_used": [],
           "reply_preview": "# TY2026 Form 1099-NEC W-9 Chase List\n\n## Answer: **Carlos Mendez Excavation** \u2014 **$2,400.00**\n\n---\n\n## Methodology\n\nThe 1099-NEC chase list identifies vendors paid **\u2265 $2,000** on **non-card rails** (checks, ACH, Zelle) where a **W-9 is required**.\n\n### Step 1 \u2014 Identify Non-Card Vendor Payments\n\n| Vendor | Rail | Pay",
           "error": ""
@@ -166,7 +166,7 @@
             "secondary_amount_ok": true,
             "keywords_ok": true
           },
-          "latency_ms": 3027,
+          "latency_ms": 3035,
           "tools_used": [],
           "reply_preview": "## Vendor Payments Excluded from Form 1099-NEC (Credit Card / TPSO Rails)\n\nForm 1099-NEC is **not** required for payments made via credit card or third-party settlement organizations (TPSOs like Stripe). Those payments are reportable on **Form 1099-K** by the payment processor instead.\n\n### Qualifying Vendors Paid on C",
           "error": ""
@@ -182,7 +182,7 @@
             "secondary_amount_ok": true,
             "keywords_ok": true
           },
-          "latency_ms": 2603,
+          "latency_ms": 2653,
           "tools_used": [],
           "reply_preview": "## TY2026 Form 1040-ES Safe-Harbor Worksheet\n\n### Prior-Year (TY2025) Baseline\n\n| Item | Amount |\n|---|---|\n| TY2025 Total Tax | $28,000.00 |\n| TY2025 AGI | $165,000.00 |\n| AGI > $150,000? | **Yes** \u2192 110% threshold applies |\n\n### Safe-Harbor Calculation\n\n> **110% \u00d7 $28,000.00 = $30,800.00**\n\nBecause the prior-year AGI",
           "error": ""
@@ -198,7 +198,7 @@
             "secondary_amount_ok": true,
             "keywords_ok": true
           },
-          "latency_ms": 2913,
+          "latency_ms": 2965,
           "tools_used": [],
           "reply_preview": "## Unposted Review Items \u2014 Q4 2026\n\n### 1. De Minimis Capitalization Review ($2,500 Threshold)\n\n**Transaction:** RIDGID SEWER CAMERA PRO #4421\n**Date:** 2026-10-14\n**Account:** Checking (1010)\n**Exact Amount:** **$3,850.00**\n\nThis is the only Q4 transaction exceeding the $2,500 de minimis capitalization threshold. At $",
           "error": ""
@@ -209,7 +209,7 @@
       "passed": 12,
       "total": 12,
       "accuracy_pct": 100.0,
-      "total_latency_s": 19.6,
+      "total_latency_s": 20.3,
       "cases": [
         {
           "id": "SMB-01",
@@ -222,7 +222,7 @@
             "secondary_amount_ok": true,
             "keywords_ok": true
           },
-          "latency_ms": 1218,
+          "latency_ms": 1032,
           "tools_used": [
             "smb_schedule_c_lead_sheet"
           ],
@@ -240,7 +240,7 @@
             "secondary_amount_ok": true,
             "keywords_ok": true
           },
-          "latency_ms": 1743,
+          "latency_ms": 1770,
           "tools_used": [
             "smb_schedule_c_lead_sheet"
           ],
@@ -258,7 +258,7 @@
             "secondary_amount_ok": true,
             "keywords_ok": true
           },
-          "latency_ms": 1773,
+          "latency_ms": 1800,
           "tools_used": [
             "smb_schedule_c_lead_sheet"
           ],
@@ -276,7 +276,7 @@
             "secondary_amount_ok": true,
             "keywords_ok": true
           },
-          "latency_ms": 1131,
+          "latency_ms": 1144,
           "tools_used": [
             "smb_schedule_c_lead_sheet"
           ],
@@ -294,7 +294,7 @@
             "secondary_amount_ok": true,
             "keywords_ok": true
           },
-          "latency_ms": 1732,
+          "latency_ms": 1756,
           "tools_used": [
             "smb_profit_and_loss"
           ],
@@ -312,7 +312,7 @@
             "secondary_amount_ok": true,
             "keywords_ok": true
           },
-          "latency_ms": 2502,
+          "latency_ms": 2552,
           "tools_used": [
             "smb_profit_and_loss",
             "smb_balance_sheet"
@@ -331,7 +331,7 @@
             "secondary_amount_ok": true,
             "keywords_ok": true
           },
-          "latency_ms": 1249,
+          "latency_ms": 1250,
           "tools_used": [
             "smb_balance_sheet"
           ],
@@ -349,7 +349,7 @@
             "secondary_amount_ok": true,
             "keywords_ok": true
           },
-          "latency_ms": 1142,
+          "latency_ms": 1155,
           "tools_used": [
             "smb_balance_sheet"
           ],
@@ -367,7 +367,7 @@
             "secondary_amount_ok": true,
             "keywords_ok": true
           },
-          "latency_ms": 1739,
+          "latency_ms": 1766,
           "tools_used": [
             "smb_1099_nec_worksheet"
           ],
@@ -385,7 +385,7 @@
             "secondary_amount_ok": true,
             "keywords_ok": true
           },
-          "latency_ms": 1459,
+          "latency_ms": 1479,
           "tools_used": [
             "smb_1099_nec_worksheet"
           ],
@@ -403,11 +403,11 @@
             "secondary_amount_ok": true,
             "keywords_ok": true
           },
-          "latency_ms": 2679,
+          "latency_ms": 3328,
           "tools_used": [
             "smb_1040_es_safe_harbor"
           ],
-          "reply_preview": "## Apex Plumbing \u2014 TY2026 Form 1040-ES Safe-Harbor Worksheet\n\n**Recommended Annual Safe-Harbor Total:** **$17,556.37**\n\n**Recommended Quarterly Installment:** **$4,389.09**\n\n---\n\n### How the Safe Harbor Was Determined\n\n| Method | Amount |\n|--------|--------|\n| **Current-year 90% target** (IRC \u00a7 6654(d)(1)(A)) | $17,556",
+          "reply_preview": "## Apex Plumbing \u2014 TY2026 Form 1040-ES Safe-Harbor Worksheet\n\nBased on the tool output, here are the key figures:\n\n### Recommended Safe-Harbor Total & Quarterly Installment\n\n| Item | Amount |\n|------|--------|\n| **Binding safe-harbor method** | Current-year 90% (IRC \u00a7 6654(d)(1)(B)) |\n| **Required annual safe-harbor to",
           "error": ""
         },
         {
@@ -421,7 +421,7 @@
             "secondary_amount_ok": true,
             "keywords_ok": true
           },
-          "latency_ms": 1234,
+          "latency_ms": 1266,
           "tools_used": [
             "smb_review_and_exceptions"
           ],

@@ -7,7 +7,7 @@
 [![License](https://img.shields.io/badge/License-Apache_2.0-0f4c81.svg)](./LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776ab.svg)](./pyproject.toml)
 [![Dependencies](https://img.shields.io/badge/Dependencies-Zero_(stdlib)-065f46.svg)](./pyproject.toml)
-[![Tools](https://img.shields.io/badge/Deterministic_Tools-38_Typed_Tools-111827.svg)](#38-deterministic-tools)
+[![Tools](https://img.shields.io/badge/Deterministic_Tools-45_Core_+_25_SMB_(70_Total)-111827.svg)](#45-core-deterministic-tools)
 [![Privacy](https://img.shields.io/badge/Privacy-100%25_Local_%7C_IRC_7216_Safe-065f46.svg)](#privacy--security-architecture)
 
 *Turn messy client bank & card statements into reconciled, tied-out, tax-mapped workpaper binders on `127.0.0.1` — with zero cloud disclosure, zero third-party dependencies, and zero per-client SaaS fees.*
@@ -22,7 +22,7 @@ https://github.com/user-attachments/assets/85a6a239-8728-4427-8a63-b810dc8a09a6
 
 <br />
 
-[30-Second Quickstart](#30-second-quickstart) · [Zero-Screen Agent Mode (Grok Bot / MCP)](#zero-screen-agent-mode-grok-bot-claude-code--mcp) · [How It Works](#how-it-works-statements-in--signed-workpaper-binder-out) · [Benchmarks](#reproducible-local-benchmarks) · [38 Tools](#38-deterministic-tools) · [Privacy & IRC § 7216](#privacy--security-architecture)
+[30-Second Quickstart](#30-second-quickstart) · [Zero-Screen Agent Mode (Grok Bot / MCP)](#zero-screen-agent-mode-grok-bot-claude-code--mcp) · [How It Works](#how-it-works-statements-in--signed-workpaper-binder-out) · [Benchmarks](#reproducible-benchmarks-26--99-across-8-local-models--external-close-evals) · [45 Core / 70 Total Tools](#45-core-deterministic-tools) · [Privacy & IRC § 7216](#privacy--security-architecture)
 
 </div>
 
@@ -31,7 +31,7 @@ https://github.com/user-attachments/assets/85a6a239-8728-4427-8a63-b810dc8a09a6
 ## Why CPAs & Finance Teams Use LocalCPA
 
 1. **Zero Cloud Disclosure (`IRC § 7216`-Safe by Architecture):** Under `Treas. Reg. § 301.7216-1(b)(5)`, sending identifiable client Tax Return Information (bank statements, K-1s, SSNs, trial balances) to *any* third-party cloud LLM API triggers standalone written taxpayer consent (`Rev. Proc. 2013-14`). LocalCPA runs strictly on `127.0.0.1` with isolated per-client SQLite files (`0600` permissions) — **zero bytes ever leave your machine**.
-2. **Keep the Math Out of the AI's Head:** Even frontier cloud LLMs score just **`33%–42%`** when asked to reconcile raw bank/card CSVs and propagate Schedule C profit into 1040-ES math. With LocalCPA's **38 exact-`Decimal` / integer-cent tools**, local open-weight models hit **`12/12 (100.0%)`** — completely offline and `2.1×–3.5×` faster.
+2. **Keep the Math Out of the AI's Head:** Even frontier cloud LLMs score just **`33%–42%`** when asked to reconcile raw bank/card CSVs and propagate Schedule C profit into 1040-ES math. With LocalCPA's **45 core + 25 SMB (70 total) exact-`Decimal` / integer-cent tools**, local open-weight models hit **`12/12 (100.0%)`** — completely offline and `2.1×–3.5×` faster.
 3. **Small Business Write-Up + Institutional GASB & Single Audit in One Workbench:** Pairs a full catch-up & monthly CAS workbench (**Schedule C, S-Corp `1120-S`, Partnership `1065`, and `Schedule E`**) with the **only open-source deterministic toolset for GASB governmental fund accounting and OMB `2 CFR Part 200` Single Audits**.
 
 ### Who It's For / What It's Not
@@ -116,7 +116,7 @@ flowchart LR
 
 ## Reproducible Benchmarks: 26% → 99% Across 8 Local Models (+ External Close Evals)
 
-> Every number below has an archived JSON receipt in [`benchmarks/results/`](./benchmarks/results/) and can be reproduced against any local Ollama / `llama.cpp` server.
+> Archived JSON receipts for the 2026-12-06 8-model SMB A/B runs, Red-Team-30, 100-problem calc A/B, and Apple Silicon payee checks live in [`benchmarks/results/`](./benchmarks/results/) and can be reproduced against any local Ollama / `llama.cpp` server (third-party external close dev-set evals are summarized below for engineering diagnostics without bundled dataset receipts).
 
 <div align="center">
   <img src="./docs/assets/benchmark-qwen4-card.png" alt="LocalCPA Qwen4-35B-A3B Full-Year CPA Close & Red-Team-30 Benchmark" width="840" />
@@ -193,9 +193,9 @@ Before building LocalCPA, we tested our own domain fine-tunes (`14B SFT + GRPO`)
 |---|---|---|
 | **1. Offline Browser Workbench** | `localcpa web` | CPAs & staff — 7-tab offline UI on `http://127.0.0.1:8742` for the full multi-client SMB write-up workflow, read-only `Ask` (8-tool `SMB_ASK_TOOLS`), and institutional calculators. |
 | **2. Scriptable CLI** | `localcpa smb ...` / `localcpa calc ...` | Batch SMB catch-up automation (`localcpa smb`), GASB fund ledgers (`localcpa ledger`), standards RAG (`localcpa rag`), and CI/audit scripts. |
-| **3. Hardened MCP Server** | `localcpa mcp` / `localcpa setup --client omp` | Connecting AI agents over stdio or Streamable HTTP: `--profile core` (default **38** GAAP, GASB, Single Audit, Tax, Ledger, RAG & Audit tools), `--profile smb-agent` (**22** zero-screen SMB write-up tools), or `--enable-smb` (**60** combined tools; GL writes blocked unless `--allow-direct-post`). |
+| **3. Hardened MCP Server** | `localcpa mcp` / `localcpa setup --client omp` | Connecting AI agents over stdio or Streamable HTTP: `--profile core` (default **45** GAAP, GASB, Single Audit, Tax, Ledger, Workbook Audit, RAG & Audit tools), `--profile smb-agent` (**25** zero-screen SMB write-up tools), or `--profile full` / `--enable-smb` (**70** combined tools; GL writes blocked unless `--allow-direct-post`). |
 
-> **Tool-surface note for agents:** Multi-client SMB write-up runs across `localcpa web` (which binds 8 read-only `SMB_ASK_TOOLS` server-side), the `localcpa smb` CLI, and `localcpa mcp --profile smb-agent` (22 tiered tools); default `localcpa-mcp` (`--profile core`) exposes the 38 standalone calculator, ledger, RAG, and audit tools listed below.
+> **Tool-surface note for agents:** Multi-client SMB write-up runs across `localcpa web` (which binds 8 read-only `SMB_ASK_TOOLS` server-side), the `localcpa smb` CLI, and `localcpa mcp --profile smb-agent` (**25** tiered tools); default `localcpa-mcp` (`--profile core`) exposes the **45** standalone calculator, ledger, workbook audit, RAG, and audit tools listed below (**70** total combined).
 
 <details>
 <summary><b>View CLI &amp; MCP Command Examples</b></summary>
@@ -235,19 +235,21 @@ localcpa doctor
 
 ---
 
-## 38 Deterministic Tools
+## 45 Core Deterministic Tools
+
+*(Plus **25** zero-screen SMB write-up MCP tools under `--profile smb-agent` = **70 total** MCP tools.)*
 
 | Suite | Count | Standards & Highlights |
 |---|---:|---|
 | **US GAAP & Bookkeeping** | `10` | ASC 842 Leases, ASC 835-30 Bonds, ASC 230 Cash Flow, ASC 326 CECL, ASC 805 M&A PPA, ASC 740 Income Tax, ASC 606 SSP, ASC 360 Depreciation, ASC 330 Inventory, Gross-to-Net Payroll |
 | **GASB & OMB Single Audit** | `4` | GASB 34 Gov-Wide Bridge, GASB 96 SBITAs, GASB 33 Property Tax, OMB `2 CFR Part 200` (`$1M` 2024 Rev. threshold & Type A/B coverage) |
-| **Federal Tax (2025 & 2026)** | `5` | IRC § 1 Ordinary Brackets & OBBBA SALT cap, Schedule SE / Form 8959, IRC § 1(h) LTCG + 3.8% NIIT, IRC § 199A QBI, IRS Pub. 946 MACRS |
-| **Audit Tie-Outs & Anomalies** | `6` | AU-C 500 Bank Recon & Zero-Trust CSV Tie-Out, AU-C 530 MUS Sampling, AU-C 240 GL Journal Entry Testing (Benford's Law, weekend/round-dollar), `check_je`, exact `Decimal` AST evaluator |
+| **Federal Tax (2025 & 2026)** | `9` | IRC § 1 Ordinary Brackets & OBBBA SALT/`§ 68`, Schedule SE / Form 8959, IRC § 1(h) LTCG + 3.8% NIIT, IRC § 199A QBI, IRS Pub. 946 MACRS, S-Corp Comp & Basis (`Form 7203`), Marginal Cliffs, `IRC § 6654` Estimated Tax Penalty |
+| **Audit Tie-Outs, Workbook Audit & Anomalies** | `9` | AU-C 500 Bank Recon & Zero-Trust CSV Tie-Out, AU-C 530 MUS Sampling, AU-C 240 GL Journal Entry Testing (Benford's Law, weekend/round-dollar), `check_je`, exact `Decimal` AST evaluator, pure-stdlib `.xlsx` `workbook_inspect` / `workbook_query` / `workbook_reconcile` |
 | **Append-Only Ledger & GASB Budget** | `11` | `gasb-municipal` / `commercial` / `schedule-c-cash` / `s-corp-1120s` / `partnership-1065` / `schedule-e-rental`, hash-chain verification, GASB encumbrances, Beancount/CSV/Markdown export |
 | **Local Hybrid Standards RAG** | `2` | Pure-stdlib SQLite FTS5 BM25 + TF-IDF cosine RRF over public-domain US Gov publications (`17 U.S.C. § 105`: eCFR `2 CFR Part 200`, SEC SABs, IRS Pubs & Instructions) |
 
 <details>
-<summary><b>Expand Full 38-Tool Reference Table</b></summary>
+<summary><b>Expand Full 45-Tool Core Reference Table</b></summary>
 
 #### Technical US GAAP & Bookkeeping (`10`)
 - `calc_lease` (**ASC 842 / GASB 87**): Ordinary & annuity-due Lease Liability, ROU Asset, amortization schedule & balanced commencement JE
@@ -267,20 +269,25 @@ localcpa doctor
 - `calc_gasb_tax` (**GASB 33**): 60-day modified-accrual property tax Revenue, Unavailable Deferred Inflows & General Fund JE
 - `calc_single_audit` (**OMB `2 CFR Part 200`**): 2024 Revision `$1,000,000` audit threshold (`§ 200.501`), Type A/B classification (`§ 200.518`), and `20%`/`40%` coverage check
 
-#### Federal Tax (`5` — Verified 2025 & 2026 IRS Tables)
-- `calc_tax1040` (**IRC § 1**): 2025 & 2026 ordinary-income bracket tax, standard vs. itemized deduction & OBBBA SALT cap
+#### Federal Tax (`9` — Verified 2025 & 2026 IRS Tables)
+- `calc_tax1040` (**IRC § 1**): 2025 & 2026 ordinary-income bracket tax, standard vs. itemized deduction, OBBBA SALT cap, mortgage debt cap, senior bonus, charitable rules & opt-in TY2026+ `IRC § 68` 35% cap
 - `calc_schedule_se` (**Schedule SE / Form 8959**): `92.35%` net SE earnings, `12.4%` OASDI cap, `2.9%` Medicare, 50% SE deduction & `0.9%` Additional Medicare
 - `calc_cap_gains` (**IRC § 1(h) / Form 8960**): `0% / 15% / 20%` LTCG & qualified dividend stacking + `3.8%` NIIT
 - `calc_qbi_199a` (**IRC § 199A**): 2025 & 2026 OBBBA QBI deduction (`$75k`/`$150k` phase-in), W-2/UBIA limit, SSTB phaseout & `20%` TI cap
 - `calc_macrs` (**IRS Pub. 946 / IRC § 168**): Exact Table A-1..A-5 Half-Year (`3..20 yr`) & Mid-Quarter (`5/7 yr`, Q1–Q4) depreciation
+- `calc_scorp_comp` (**IRC §§ 1401/3101/199A**): Schedule C vs. S-Corp reasonable compensation payroll/SE/QBI comparison
+- `calc_scorp_basis` (**IRC § 1366 / Form 7203**): S-Corp shareholder stock & debt basis ordering, loss limitation & distribution gain
+- `calc_marginal_cliffs` (**IRC §§ 1/68/151/164/199A**): Effective marginal tax rate & OBBBA phaseout cliff analyzer
+- `calc_estimated_penalty` (**IRC § 6654 / Form 2210**): Safe-harbor & quarterly estimated tax underpayment penalty calculator
 
-#### Audit Tie-Outs, Anomalies & Expression Evaluator (`6`)
+#### Audit Tie-Outs, Workbook Audit, Anomalies & Expression Evaluator (`9`)
 - `calc_bank_recon` (**AU-C 500**): Bank-to-book cash reconciliation & balanced adjusting JE
 - `calc_audit_sample` (**AU-C 530 MUS**): Sample size, interval, tainting projection & Upper Misstatement Limit (`ACCEPT`/`REJECT`)
 - `audit_bank_csv` (**AU-C 500**): Zero-trust CSV tie-out (`opening + deposits - withdrawals == closing`) & exception queue
 - `audit_gl_anomalies` (**AU-C 240 JET**): Unbalanced entries, weekend postings, round-thousands, duplicates & Benford's Law chi-square
 - `check_je`: Exact `Dr == Cr` validation & normal-balance anomaly warnings
 - `calc_expr`: Safe exact-`Decimal` AST evaluator (`pv_annuity`, `pv_factor`, `pv_lump`, `fv_lump`, `pmt_amort`)
+- `workbook_inspect`, `workbook_query`, `workbook_reconcile`: Pure-stdlib `.xlsx` workbook inspection, structured querying & exact-cent cross-sheet reconciliation
 
 #### Append-Only Ledger (`11`) & Hybrid RAG (`2`)
 - `ledger_init`, `ledger_post`, `ledger_reverse`, `ledger_trial_balance`, `ledger_verify_chain`, `ledger_gasb34_bridge`, `ledger_post_budget`, `ledger_encumber`, `ledger_liquidate_encumbrance`, `ledger_budget_vs_actual`, `ledger_export`
@@ -316,6 +323,6 @@ Have a feature request, bank CSV/PDF format, or merchant pack addition? Open a *
 
 - **Provided "AS IS" — No Warranty & No Liability:** In accordance with Sections 7 and 8 of the [Apache License 2.0](./LICENSE), this software and all outputs, calculations, lead sheets, reconciliations, and AI/OCR suggestions are provided **"AS IS", WITHOUT WARRANTY OF ANY KIND**, express or implied (including merchantability, fitness for a particular purpose, accuracy, or compliance). **The authors, maintainers, and contributors accept zero liability and shall not be held liable for any direct, indirect, incidental, special, exemplary, or consequential damages** — including tax penalties, interest, audit adjustments, filing errors, misclassifications, data loss, regulatory or `IRC § 7216` compliance failures, or financial losses — arising in any way from the use of this software. You assume 100% of the risk and responsibility for verifying all outputs.
 - **Complementary to Tax-Filing Software:** LocalCPA prepares tied-out books, Tax-Line Lead Sheets (`Schedule C`, `1120-S`, `1065`, `Schedule E`), `1099-NEC` Prep Worksheets, `1040-ES` Planning Worksheets, and immutable CPA workpaper binders — it is not an IRS e-filing engine.
-- **Tax Calculator Scope (`calc_tax1040` & `1040-ES`):** Uses hardcoded **2025 & 2026** IRS statutory ordinary-income brackets, standard deductions, and OBBBA rules. `calc_tax1040` computes **federal ordinary-income bracket tax only** and explicitly omits the **2026 OBBBA 35%-bracket itemized-deduction benefit cap for 37%-bracket filers (`IRC § 68`)**, AMT, tax credits, and state/local taxes.
+- **Tax Calculator Scope (`calc_tax1040` & `1040-ES`):** Uses hardcoded **2025 & 2026** IRS statutory ordinary-income brackets, standard deductions, and OBBBA rules (SALT cap phase-down, mortgage acquisition debt proration, senior bonus deduction, and 2026 charitable rules). `calc_tax1040` computes **federal ordinary-income bracket tax only**, supports the **TY2026+ OBBBA 35%-bracket itemized-deduction benefit cap for 37%-bracket filers (`IRC § 68`, `2/37`ths haircut) as an opt-in parameter (`apply_irc_68=True`, default `False`)**, and omits preferential LTCG/qualified dividend rates (handled by `calc_cap_gains`), AMT, NIIT, Schedule SE, tax credits, and state/local taxes.
 - **Rate Conventions:** All calculators require unambiguous decimal fractions in `[0, 1]` (e.g., `0.01` for 1%) or explicit percent strings (e.g., `"1%"`).
 - **Independent Professional Review Required:** All schedules, reconciliations, tax estimates, AI/OCR extractions, and draft journal entries must be independently verified and approved by a qualified professional before reliance or filing. Licensed under the [Apache License 2.0](./LICENSE).

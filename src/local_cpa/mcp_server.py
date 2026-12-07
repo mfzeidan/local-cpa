@@ -269,14 +269,20 @@ def load_system_prompt() -> str:
     return "You are LocalCPA, a rigorous local accounting assistant. Offload all calculations to deterministic tools."
 
 
-def resolve_confined_db_path(raw: Optional[str], default_path: Path, allow_unconfined: bool = False) -> Path:
+def resolve_confined_db_path(
+    raw: Optional[str],
+    default_path: Path,
+    allow_unconfined: bool = False,
+    *,
+    data_dir: Optional[Path] = None,
+) -> Path:
     """
-    Confine any model/client-supplied db_path strictly inside LOCAL_CPA_HOME.
+    Confine any model/client-supplied db_path strictly inside LOCAL_CPA_HOME (or explicit data_dir).
     Prevents arbitrary directory/file creation or path traversal outside the LocalCPA workspace.
     """
     if not raw:
         return default_path
-    root = get_data_dir().resolve()
+    root = (Path(data_dir).expanduser() if data_dir is not None else get_data_dir()).resolve()
     cand = Path(raw).expanduser()
     if not cand.is_absolute():
         cand = (root / cand).resolve()
@@ -292,14 +298,19 @@ def resolve_confined_db_path(raw: Optional[str], default_path: Path, allow_uncon
     return cand
 
 
-def resolve_confined_workbook_path(raw: Optional[str], *, allow_unconfined: bool = False) -> Path:
+def resolve_confined_workbook_path(
+    raw: Optional[str],
+    *,
+    allow_unconfined: bool = False,
+    data_dir: Optional[Path] = None,
+) -> Path:
     """
-    Confine any model/client-supplied workbook path strictly inside LOCAL_CPA_HOME.
+    Confine any model/client-supplied workbook path strictly inside LOCAL_CPA_HOME (or explicit data_dir).
     Prevents arbitrary host file reads or path traversal outside the LocalCPA workspace.
     """
     if not raw or not isinstance(raw, str) or not raw.strip():
         raise ValueError("Missing required argument: 'path'.")
-    root = get_data_dir().resolve()
+    root = (Path(data_dir).expanduser() if data_dir is not None else get_data_dir()).resolve()
     cand = Path(raw).expanduser()
     if not cand.is_absolute():
         cand = (root / cand).resolve()
@@ -323,6 +334,7 @@ def handle_tool_call(
     allow_unconfined_paths: bool = False,
     default_ledger_path: Optional[Path] = None,
     default_rag_path: Optional[Path] = None,
+    data_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     if not isinstance(args, dict):
         return {"error": "Tool arguments must be a JSON object."}
@@ -339,11 +351,21 @@ def handle_tool_call(
             )
         }
 
-    base_ledger = default_ledger_path or get_default_ledger_path()
-    base_rag = default_rag_path or get_default_rag_db_path()
+    eff_data_dir = Path(data_dir).expanduser().resolve() if data_dir is not None else None
+    base_ledger = default_ledger_path or (
+        eff_data_dir / "ledger.sqlite" if eff_data_dir is not None else get_default_ledger_path()
+    )
+    base_rag = default_rag_path or (
+        eff_data_dir / "rag_index.sqlite" if eff_data_dir is not None else get_default_rag_db_path()
+    )
 
     if name.startswith("ledger_"):
-        db = resolve_confined_db_path(args.get("db_path"), base_ledger, allow_unconfined=allow_unconfined_paths)
+        db = resolve_confined_db_path(
+            args.get("db_path"),
+            base_ledger,
+            allow_unconfined=allow_unconfined_paths,
+            data_dir=eff_data_dir,
+        )
         if name == "ledger_init":
             return init_ledger(db, template=args.get("template", "gasb-municipal"))
         if name == "ledger_post":
@@ -423,7 +445,12 @@ def handle_tool_call(
             return {"error": f"Unsupported export format: {fmt}"}
 
     if name.startswith("rag_"):
-        rdb = resolve_confined_db_path(args.get("db_path"), base_rag, allow_unconfined=allow_unconfined_paths)
+        rdb = resolve_confined_db_path(
+            args.get("db_path"),
+            base_rag,
+            allow_unconfined=allow_unconfined_paths,
+            data_dir=eff_data_dir,
+        )
         if name == "rag_search":
             hits = search_index(
                 query=args["query"],
@@ -451,7 +478,16 @@ def handle_tool_call(
             return {"error": f"{type(exc).__name__}: {exc}"}
     if name == "audit_gl_anomalies":
         csv_text = args.get("csv_text")
-        db = None if csv_text is not None else resolve_confined_db_path(args.get("db_path"), base_ledger, allow_unconfined=allow_unconfined_paths)
+        db = (
+            None
+            if csv_text is not None
+            else resolve_confined_db_path(
+                args.get("db_path"),
+                base_ledger,
+                allow_unconfined=allow_unconfined_paths,
+                data_dir=eff_data_dir,
+            )
+        )
         try:
             return audit_gl_anomalies(
                 db_path=db,
@@ -465,7 +501,7 @@ def handle_tool_call(
     if name == "workbook_inspect":
         try:
             wb_path = resolve_confined_workbook_path(
-                args.get("path"), allow_unconfined=allow_unconfined_paths
+                args.get("path"), allow_unconfined=allow_unconfined_paths, data_dir=eff_data_dir
             )
             return inspect_workbook(
                 wb_path,
@@ -477,7 +513,7 @@ def handle_tool_call(
     if name == "workbook_query":
         try:
             wb_path = resolve_confined_workbook_path(
-                args.get("path"), allow_unconfined=allow_unconfined_paths
+                args.get("path"), allow_unconfined=allow_unconfined_paths, data_dir=eff_data_dir
             )
             return query_sheet_exact(
                 wb_path,
@@ -494,11 +530,13 @@ def handle_tool_call(
     if name == "workbook_reconcile":
         try:
             wb_path = resolve_confined_workbook_path(
-                args.get("path"), allow_unconfined=allow_unconfined_paths
+                args.get("path"), allow_unconfined=allow_unconfined_paths, data_dir=eff_data_dir
             )
             right_raw = args.get("right_path")
             right_wb_path = (
-                resolve_confined_workbook_path(right_raw, allow_unconfined=allow_unconfined_paths)
+                resolve_confined_workbook_path(
+                    right_raw, allow_unconfined=allow_unconfined_paths, data_dir=eff_data_dir
+                )
                 if right_raw is not None
                 else None
             )
@@ -530,6 +568,7 @@ def handle_jsonrpc_message(
     req: Any,
     *,
     allow_ledger_writes: bool = True,
+    data_dir: Optional[Path] = None,
 ) -> Optional[Dict[str, Any]]:
     """Process one parsed JSON-RPC 2.0 frame. Returns response dict, or None for notifications."""
     if not isinstance(req, dict):
@@ -595,7 +634,7 @@ def handle_jsonrpc_message(
         tname = params.get("name", "")
         targs = params.get("arguments") or {}
         try:
-            res = handle_tool_call(tname, targs, allow_ledger_writes=allow_ledger_writes)
+            res = handle_tool_call(tname, targs, allow_ledger_writes=allow_ledger_writes, data_dir=data_dir)
             is_err = isinstance(res, dict) and "error" in res
             return {
                 "jsonrpc": "2.0",
@@ -712,10 +751,21 @@ def main(argv: Optional[List[str]] = None) -> None:
         import secrets
         from .agent_mcp import serve_mcp_http
 
-        token = parsed.bearer_token or os.environ.get("LOCAL_CPA_MCP_TOKEN", "").strip() or None
+        env_token = os.environ.get("LOCAL_CPA_MCP_TOKEN", "").strip()
+        cli_token = (parsed.bearer_token or "").strip()
+        token = cli_token or env_token or None
+        token_generated = False
         if not token and (parsed.generate_token or not parsed.allow_unauthenticated_loopback):
             token = secrets.token_urlsafe(32)
+            token_generated = True
             print(f"Generated LocalCPA MCP Bearer token: {token}", file=sys.stderr, flush=True)
+        elif token:
+            source = "--bearer-token" if cli_token else "LOCAL_CPA_MCP_TOKEN"
+            print(
+                f"LocalCPA MCP Bearer auth enabled (token supplied via {source}; hidden from stderr).",
+                file=sys.stderr,
+                flush=True,
+            )
         print(
             "IRC § 7216 Privacy Notice: Sending identifiable client Tax Return Information to any cloud LLM "
             "(Grok Bot, Claude, ChatGPT) triggers standalone written taxpayer consent (Rev. Proc. 2013-14). "
@@ -723,7 +773,12 @@ def main(argv: Optional[List[str]] = None) -> None:
             file=sys.stderr,
             flush=True,
         )
-        auth_flag = f' --header "Authorization: Bearer {token}"' if token else ""
+        if token_generated:
+            auth_flag = f' --header "Authorization: Bearer {token}"'
+        elif token:
+            auth_flag = ' --header "Authorization: Bearer $LOCAL_CPA_MCP_TOKEN"'
+        else:
+            auth_flag = ""
         print(
             f"Grok CLI / Bot setup: grok mcp add --transport http{auth_flag} localcpa http://{parsed.host}:{parsed.port}/mcp",
             file=sys.stderr,

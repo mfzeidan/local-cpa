@@ -625,7 +625,8 @@ class TestStreamableHttpMcpForGrokBot(unittest.TestCase):
             self.assertEqual(ws["slug"], slug)
 
             # 2. Add Chase checking + Amex card
-            is_err, chase = client.call_tool(
+            # Non-zero opening_balance_cents posts an OPENING JE and must be blocked in draft-only mode
+            is_err, blocked_chase = client.call_tool(
                 "smb_add_bank_account",
                 {
                     "slug": slug,
@@ -636,6 +637,23 @@ class TestStreamableHttpMcpForGrokBot(unittest.TestCase):
                     "kind": "checking",
                     "sign_convention": "positive_inflow",
                     "opening_balance_cents": 1000000,  # $10,000.00
+                    "opening_date": "2026-01-01",
+                },
+            )
+            self.assertTrue(is_err, blocked_chase)
+            self.assertIn("--allow-direct-post", blocked_chase["error"])
+
+            is_err, chase = client.call_tool(
+                "smb_add_bank_account",
+                {
+                    "slug": slug,
+                    "account_code": "1010",
+                    "account_name": "Chase Business Checking",
+                    "institution": "Chase",
+                    "last4": "4010",
+                    "kind": "checking",
+                    "sign_convention": "positive_inflow",
+                    "opening_balance_cents": 0,
                     "opening_date": "2026-01-01",
                 },
             )
@@ -663,15 +681,15 @@ class TestStreamableHttpMcpForGrokBot(unittest.TestCase):
             #   +291550 Stripe net payout (will gross up: +300000 sales, -8450 fees)
             #   -100000 personal draw
             #   -14900  Amex card payment (paired with Amex payment on 2026-04-25)
-            # Net = +676650 -> closing = 1000000 + 676650 = 1676650
+            # Net = +676650 -> closing = 0 + 676650 = 676650
             is_err, chase_imp = client.call_tool(
                 "smb_import_feed",
                 {
                     "slug": slug,
                     "bank_account_id": chase["id"],
                     "source_name": "chase_apr_2026.json",
-                    "opening_balance_cents": 1000000,
-                    "closing_balance_cents": 1676650,
+                    "opening_balance_cents": 0,
+                    "closing_balance_cents": 676650,
                     "period_start": "2026-04-01",
                     "period_end": "2026-04-30",
                     "transactions": [
@@ -814,8 +832,8 @@ class TestStreamableHttpMcpForGrokBot(unittest.TestCase):
                     "bank_account_id": chase["id"],
                     "period_start": "2026-04-01",
                     "period_end": "2026-04-30",
-                    "opening_cents": 1000000,
-                    "closing_cents": 1676650,
+                    "opening_cents": 0,
+                    "closing_cents": 676650,
                     "note": "Draft staged by Grok Bot",
                 },
             )
@@ -832,8 +850,8 @@ class TestStreamableHttpMcpForGrokBot(unittest.TestCase):
                         "bank_account_id": chase["id"],
                         "period_start": "2026-04-01",
                         "period_end": "2026-04-30",
-                        "opening_cents": 1000000,
-                        "closing_cents": 1676650,
+                        "opening_cents": 0,
+                        "closing_cents": 676650,
                     },
                 ),
                 (
@@ -927,11 +945,11 @@ class TestStreamableHttpMcpForGrokBot(unittest.TestCase):
         self.assertEqual(st, 200)
         self.assertTrue(json.loads(raw.decode("utf-8"))["writes_enabled"])
 
-        # Post all ready transactions (6 txns -> 5 journal entries, including 1 paired transfer)
+        # Post all ready transactions (6 txns -> 6 journal entries, including 2-JE cross-date paired transfer via 1099)
         is_err, posted = wclient.call_tool("smb_post_ready", {"slug": slug, "actor": "cpa_reviewer"})
         self.assertFalse(is_err, posted)
         self.assertEqual(posted["posted_txns"], 6)
-        self.assertEqual(posted["posted_entries"], 5)
+        self.assertEqual(posted["posted_entries"], 6)
         self.assertEqual(posted["paired_transfers_posted"], 1)
 
         # Finalize reconciliation on both Chase checking & Amex card ($0.00 variance each)
@@ -942,8 +960,8 @@ class TestStreamableHttpMcpForGrokBot(unittest.TestCase):
                 "bank_account_id": chase["id"],
                 "period_start": "2026-04-01",
                 "period_end": "2026-04-30",
-                "opening_cents": 1000000,
-                "closing_cents": 1676650,
+                "opening_cents": 0,
+                "closing_cents": 676650,
                 "reconciled_by": "cpa_reviewer",
             },
         )

@@ -38,7 +38,10 @@ def _iif_safe_cell(val: Any) -> str:
     if val is None:
         return ""
     cleaned = _IIF_CTRL_RE.sub(" ", str(val))
-    return " ".join(cleaned.split()).strip()
+    collapsed = " ".join(cleaned.split()).strip()
+    if '"' in collapsed:
+        return '"' + collapsed.replace('"', '""') + '"'
+    return collapsed
 
 
 def _iso_to_qb_date(iso_date: str) -> str:
@@ -115,50 +118,53 @@ def _load_non_reversed_entries(
             return []
 
         entry_ids = [int(r["id"]) for r in entry_rows]
-        placeholders = ",".join("?" for _ in entry_ids)
-
-        line_rows = con.execute(
-            f"""
-            SELECT jl.id, jl.entry_id, jl.account_code, a.name AS account_name,
-                   jl.debit_cents, jl.credit_cents, jl.memo
-            FROM journal_lines jl
-            JOIN accounts a ON a.code = jl.account_code
-            WHERE jl.entry_id IN ({placeholders})
-            ORDER BY jl.entry_id ASC, jl.id ASC
-            """,
-            entry_ids,
-        ).fetchall()
-
         lines_by_entry: Dict[int, List[Dict[str, Any]]] = {}
-        for lr in line_rows:
-            lines_by_entry.setdefault(int(lr["entry_id"]), []).append(
-                {
-                    "id": int(lr["id"]),
-                    "account_code": str(lr["account_code"]),
-                    "account_name": str(lr["account_name"]),
-                    "debit_cents": int(lr["debit_cents"]),
-                    "credit_cents": int(lr["credit_cents"]),
-                    "memo": str(lr["memo"] or ""),
-                }
-            )
-
         vendor_by_entry: Dict[int, str] = {}
-        if smb:
-            v_rows = con.execute(
+
+        for i in range(0, len(entry_ids), 500):
+            chunk = entry_ids[i : i + 500]
+            placeholders = ",".join("?" for _ in chunk)
+
+            line_rows = con.execute(
                 f"""
-                SELECT el.entry_id, v.name AS vendor_name
-                FROM entry_links el
-                JOIN vendors v ON v.id = el.vendor_id
-                WHERE el.entry_id IN ({placeholders})
-                  AND el.vendor_id IS NOT NULL
-                ORDER BY el.id ASC
+                SELECT jl.id, jl.entry_id, jl.account_code, a.name AS account_name,
+                       jl.debit_cents, jl.credit_cents, jl.memo
+                FROM journal_lines jl
+                JOIN accounts a ON a.code = jl.account_code
+                WHERE jl.entry_id IN ({placeholders})
+                ORDER BY jl.entry_id ASC, jl.id ASC
                 """,
-                entry_ids,
+                chunk,
             ).fetchall()
-            for vr in v_rows:
-                eid = int(vr["entry_id"])
-                if eid not in vendor_by_entry and vr["vendor_name"]:
-                    vendor_by_entry[eid] = str(vr["vendor_name"])
+
+            for lr in line_rows:
+                lines_by_entry.setdefault(int(lr["entry_id"]), []).append(
+                    {
+                        "id": int(lr["id"]),
+                        "account_code": str(lr["account_code"]),
+                        "account_name": str(lr["account_name"]),
+                        "debit_cents": int(lr["debit_cents"]),
+                        "credit_cents": int(lr["credit_cents"]),
+                        "memo": str(lr["memo"] or ""),
+                    }
+                )
+
+            if smb:
+                v_rows = con.execute(
+                    f"""
+                    SELECT el.entry_id, v.name AS vendor_name
+                    FROM entry_links el
+                    JOIN vendors v ON v.id = el.vendor_id
+                    WHERE el.entry_id IN ({placeholders})
+                      AND el.vendor_id IS NOT NULL
+                    ORDER BY el.id ASC
+                    """,
+                    chunk,
+                ).fetchall()
+                for vr in v_rows:
+                    eid = int(vr["entry_id"])
+                    if eid not in vendor_by_entry and vr["vendor_name"]:
+                        vendor_by_entry[eid] = str(vr["vendor_name"])
 
         out: List[Dict[str, Any]] = []
         for er in entry_rows:

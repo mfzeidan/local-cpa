@@ -1,0 +1,176 @@
+{
+  "invariants": {
+    "total_rows": 257,
+    "checking_rows": 121,
+    "card_rows": 136,
+    "checking_closing_dollars": "+$84,622.92",
+    "card_closing_dollars": "-$1,200.00",
+    "monthly_tie_outs_verified": 24,
+    "autopay_pairs_verified": 12,
+    "stripe_net_deposits": 12,
+    "personal_draw_rows": 28,
+    "de_minimis_items": 1,
+    "within_batch_repeats": 2,
+    "ty2026_1099_nec_threshold_cents": 200000,
+    "ty2026_1099_nec_reportable": [
+      "Carlos Mendez Excavation"
+    ],
+    "ty2026_1099_k_card_excluded": [
+      "Summit Trenching Services"
+    ],
+    "uncovered_llm_payee_groups": 10
+  },
+  "evaluation": {
+    "model": "hf.co/Myyyyyyyyyyyyyy/qwen3-14b-bookkeeper-gguf:Q8_0",
+    "groups_scored": 10,
+    "strict_correct": 6,
+    "acceptable_correct": 9,
+    "unsure_count": 0,
+    "strict_accuracy": 0.6,
+    "acceptable_accuracy": 0.9,
+    "network_calls": 10,
+    "llm_runs_logged": 10,
+    "all_llm_rows_kept_needs_review": true,
+    "ledger_chain_valid": true,
+    "elapsed_ms": 25950,
+    "details": [
+      {
+        "payee_group": "VALLEY DIESEL REPAIR",
+        "predicted": "6210",
+        "canonical": "6090",
+        "acceptable": [
+          "6090",
+          "6210"
+        ],
+        "strict_match": false,
+        "acceptable_match": true,
+        "confidence": 0.2873,
+        "calibration_method": "logprob_margin",
+        "reason": "Valley Diesel Repair provides vehicle repair services, which is a business expense for Apex Plumbing & Drain LLC's indu\u2026"
+      },
+      {
+        "payee_group": "METRO PIPE SUPPLY",
+        "predicted": "5020",
+        "canonical": "5020",
+        "acceptable": [
+          "5020",
+          "5010",
+          "6220"
+        ],
+        "strict_match": true,
+        "acceptable_match": true,
+        "confidence": 0.7785,
+        "calibration_method": "logprob_margin",
+        "reason": "METRO PIPE SUPPLY provides plumbing materials and supplies for Apex Plumbing & Drain LLC's residential and commercial s\u2026"
+      },
+      {
+        "payee_group": "CASCADE BACKFLOW TESTING",
+        "predicted": "6110",
+        "canonical": "6210",
+        "acceptable": [
+          "6210",
+          "6110"
+        ],
+        "strict_match": false,
+        "acceptable_match": true,
+        "confidence": 0.9972,
+        "calibration_method": "logprob_margin",
+        "reason": "Cascade Backflow Testing is a service related to plumbing and sewer repair, a business expense for Apex Plumbing & Drai\u2026"
+      },
+      {
+        "payee_group": "RIVERBEND PROPANE CO",
+        "predicted": "5020",
+        "canonical": "6220",
+        "acceptable": [
+          "6220",
+          "5020",
+          "6250"
+        ],
+        "strict_match": false,
+        "acceptable_match": true,
+        "confidence": 0.9603,
+        "calibration_method": "logprob_margin",
+        "reason": "RIVERBEND PROPANE CO is a trade vendor providing propane for plumbing and sewer repair, a business expense for Apex Plu\u2026"
+      },
+      {
+        "payee_group": "NORTHSIDE TOOL SHARPENING",
+        "predicted": "6110",
+        "canonical": "6210",
+        "acceptable": [
+          "6210",
+          "6220"
+        ],
+        "strict_match": false,
+        "acceptable_match": false,
+        "confidence": 0.0074,
+        "calibration_method": "logprob_margin",
+        "reason": "NORTHSIDE TOOL SHARPENING provides tool sharpening services, which is a business expense for Apex Plumbing & Drain LLC'\u2026"
+      },
+      {
+        "payee_group": "NETFLIX.COM",
+        "predicted": "OWNER_DRAW",
+        "canonical": "OWNER_DRAW",
+        "acceptable": [
+          "OWNER_DRAW"
+        ],
+        "strict_match": true,
+        "acceptable_match": true,
+        "confidence": 0.9996,
+        "calibration_method": "logprob_margin",
+        "reason": "Netflix streaming plan is personal entertainment, not a business expense for a plumbing company."
+      },
+      {
+        "payee_group": "WHOLE FOODS MARKET",
+        "predicted": "OWNER_DRAW",
+        "canonical": "OWNER_DRAW",
+        "acceptable": [
+          "OWNER_DRAW"
+        ],
+        "strict_match": true,
+        "acceptable_match": true,
+        "confidence": 0.9995,
+        "calibration_method": "logprob_margin",
+        "reason": "The merchant is a supermarket, indicating personal/commingled spending unrelated to business operations."
+      },
+      {
+        "payee_group": "HARBOR PLUMBING PERMITS",
+        "predicted": "6230",
+        "canonical": "6230",
+        "acceptable": [
+          "6230"
+        ],
+        "strict_match": true,
+        "acceptable_match": true,
+        "confidence": 0.9997,
+        "calibration_method": "logprob_margin",
+        "reason": "HARBOR PLUMBING PERMITS are municipal permits required for the client's plumbing business operations."
+      },
+      {
+        "payee_group": "EASTSIDE PENNYSAVER ADS",
+        "predicted": "6080",
+        "canonical": "6080",
+        "acceptable": [
+          "6080"
+        ],
+        "strict_match": true,
+        "acceptable_match": true,
+        "confidence": 0.9999,
+        "calibration_method": "logprob_margin",
+        "reason": "The merchant provides advertising services for the plumbing business."
+      },
+      {
+        "payee_group": "TRADER JOES",
+        "predicted": "OWNER_DRAW",
+        "canonical": "OWNER_DRAW",
+        "acceptable": [
+          "OWNER_DRAW"
+        ],
+        "strict_match": true,
+        "acceptable_match": true,
+        "confidence": 0.9997,
+        "calibration_method": "logprob_margin",
+        "reason": "Grocery purchases at Trader Joe's are personal/commingled spending, not business expenses for a plumbing company."
+      }
+    ]
+  }
+}

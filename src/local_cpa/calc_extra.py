@@ -362,7 +362,12 @@ def calc_qbi_199a(
 
     final_ded = min(component, overall_cap)
     min_floor_applied = False
-    if year >= 2026 and is_active and qbi_d >= Decimal("1000.00"):
+    if (
+        year >= 2026
+        and is_active
+        and regime != "above_ceiling_sstb_disallowed"
+        and qbi_d >= Decimal("1000.00")
+    ):
         floor_amt = min(Decimal("400.00"), ti_d)
         if floor_amt > final_ded:
             final_ded = floor_amt

@@ -12,6 +12,7 @@ Zero copyrighted third-party standards or exam-prep content.
 from __future__ import annotations
 
 import json
+import re
 import urllib.request
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -20,6 +21,8 @@ from . import get_data_dir, get_default_rag_db_path
 from .rag import ingest_path
 
 UA = "LocalCPA/0.1 (local-rag; public-domain-fetcher)"
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+MAX_FETCH_BYTES = 50 * 1024 * 1024  # 50 MiB
 
 STATIC_PUBLIC_DOCS: List[Tuple[str, str, str]] = [
     ("tax", "irs_pub17_individual_tax.pdf", "https://www.irs.gov/pub/irs-pdf/p17.pdf"),
@@ -40,31 +43,53 @@ STATIC_PUBLIC_DOCS: List[Tuple[str, str, str]] = [
 ]
 
 
+def _sanitize_ecfr_date(raw: Optional[str]) -> str:
+    """Validate an eCFR up_to_date_as_of date strictly against YYYY-MM-DD (fallback 'unknown')."""
+    if isinstance(raw, str):
+        cleaned = raw.strip()
+        if _ISO_DATE_RE.fullmatch(cleaned):
+            return cleaned
+    return "unknown"
+
+
 def resolve_ecfr_title2_date() -> Optional[str]:
     """Query live eCFR versioner API for Title 2's current up_to_date_as_of date."""
     try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         req = urllib.request.Request("https://www.ecfr.gov/api/versioner/v1/titles.json", headers={"User-Agent": UA})
-        with urllib.request.urlopen(req, timeout=20) as r:
-            data = json.loads(r.read().decode("utf-8"))
+        with opener.open(req, timeout=20) as r:
+            raw_bytes = r.read(MAX_FETCH_BYTES + 1)
+            if len(raw_bytes) > MAX_FETCH_BYTES:
+                return None
+            data = json.loads(raw_bytes.decode("utf-8"))
         for t in data.get("titles", []):
             if t.get("number") == 2:
-                return t.get("up_to_date_as_of") or t.get("latest_issue_date")
+                cand = t.get("up_to_date_as_of") or t.get("latest_issue_date")
+                return _sanitize_ecfr_date(cand)
     except Exception:
         return None
     return None
 
 
-def fetch_url(url: str, dest: Path) -> bool:
-    if dest.exists() and dest.stat().st_size > 2_000:
+def fetch_url(url: str, dest: Path, *, root_dir: Optional[Path] = None) -> bool:
+    resolved_dest = dest.resolve()
+    if root_dir is not None:
+        resolved_root = root_dir.resolve()
+        try:
+            resolved_dest.relative_to(resolved_root)
+        except ValueError:
+            return False
+    if resolved_dest.exists() and resolved_dest.stat().st_size > 2_000:
         return True
-    dest.parent.mkdir(parents=True, exist_ok=True)
+    resolved_dest.parent.mkdir(parents=True, exist_ok=True)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     req = urllib.request.Request(url, headers={"User-Agent": UA})
     try:
-        with urllib.request.urlopen(req, timeout=60) as r:
-            data = r.read()
-        if len(data) < 1_000:
+        with opener.open(req, timeout=60) as r:
+            data = r.read(MAX_FETCH_BYTES + 1)
+        if len(data) < 1_000 or len(data) > MAX_FETCH_BYTES:
             return False
-        dest.write_bytes(data)
+        resolved_dest.write_bytes(data)
         return True
     except Exception:
         return False
@@ -76,12 +101,13 @@ def fetch_public_corpus(
     html_only: bool = False,
 ) -> Dict[str, object]:
     """Download public-domain US Gov accounting/tax/Single Audit sources and ingest into local RAG DB."""
-    cdir = Path(corpus_dir) if corpus_dir else (get_data_dir() / "corpus")
+    cdir = (Path(corpus_dir) if corpus_dir else (get_data_dir() / "corpus")).resolve()
     rag_db = Path(db_path) if db_path else get_default_rag_db_path()
 
     docs = list(STATIC_PUBLIC_DOCS)
-    t2_date = resolve_ecfr_title2_date()
-    if t2_date:
+    raw_t2_date = resolve_ecfr_title2_date()
+    t2_date: Optional[str] = _sanitize_ecfr_date(raw_t2_date) if raw_t2_date is not None else None
+    if t2_date and t2_date != "unknown":
         docs.extend([
             ("gasb", f"omb_2cfr200_subpart_f_audit_{t2_date}.html",
              f"https://www.ecfr.gov/api/renderer/v1/content/enhanced/{t2_date}/title-2?part=200&subpart=F"),
@@ -98,8 +124,15 @@ def fetch_public_corpus(
         if html_only and fname.endswith(".pdf"):
             skipped.append(fname)
             continue
-        dest = cdir / domain / fname
-        if not fetch_url(url, dest):
+        domain_dir = (cdir / domain).resolve()
+        dest = (domain_dir / fname).resolve()
+        try:
+            dest.relative_to(cdir)
+            dest.relative_to(domain_dir)
+        except ValueError:
+            errors.append(f"path confinement rejected: {fname}")
+            continue
+        if not fetch_url(url, dest, root_dir=domain_dir):
             errors.append(f"download failed: {fname}")
             continue
         try:

@@ -19,7 +19,7 @@ from . import __version__, get_data_dir, get_default_ledger_path, get_default_ra
 from .ledger import init_ledger, verify_chain
 from .rag import rag_stats
 
-CLOUD_MCP_CLIENTS = frozenset({"claude", "cursor"})
+CLOUD_MCP_CLIENTS = frozenset({"claude", "cursor", "grok", "codex"})
 
 
 def _cloud_egress_warning(client: str) -> str:
@@ -28,6 +28,7 @@ def _cloud_egress_warning(client: str) -> str:
         "claude": "Claude Desktop",
         "cursor": "Cursor",
         "grok": "Grok Bot / Grok CLI",
+        "codex": "OpenAI Codex / Claude Code",
     }
     label = label_map.get(c_norm, client)
     base = (

@@ -126,6 +126,19 @@ def _chmod_0600(path: Path) -> None:
         pass
 
 
+def _chmod_0700(path: Path) -> None:
+    try:
+        os.chmod(path, 0o700)
+    except OSError:
+        pass
+
+
+def _chmod_sqlite_files(path: Path) -> None:
+    for candidate in (path, Path(f"{path}-wal"), Path(f"{path}-shm")):
+        if candidate.exists():
+            _chmod_0600(candidate)
+
+
 def _books_root_for(data_dir: Optional[Path]) -> Path:
     if data_dir is not None:
         return (Path(data_dir).expanduser() / "books").resolve()
@@ -181,7 +194,10 @@ def open_firm_db(firm_db_path: Optional[Path] = None) -> sqlite3.Connection:
     initializing `firm_meta`, `workspaces_registry`, and `firm_rules`.
     """
     path = Path(firm_db_path).expanduser() if firm_db_path is not None else get_firm_db_path()
+    parent_existed = path.parent.exists()
     path.parent.mkdir(parents=True, exist_ok=True)
+    if not parent_existed:
+        _chmod_0700(path.parent)
     is_new = not path.exists()
 
     con = sqlite3.connect(path, timeout=15.0, isolation_level=None)
@@ -218,8 +234,7 @@ def open_firm_db(firm_db_path: Optional[Path] = None) -> sqlite3.Connection:
         con.close()
         raise
 
-    if is_new:
-        _chmod_0600(path)
+    _chmod_sqlite_files(path)
     return con
 
 
@@ -355,6 +370,9 @@ def create_workspace(
     paths.root_dir.mkdir(parents=True, exist_ok=True)
     paths.documents_dir.mkdir(parents=True, exist_ok=True)
     paths.exports_dir.mkdir(parents=True, exist_ok=True)
+    _chmod_0700(paths.root_dir)
+    _chmod_0700(paths.documents_dir)
+    _chmod_0700(paths.exports_dir)
 
     init_info = init_ledger(paths.books_db, template=canon_tpl)
     now = _utc_now_iso()

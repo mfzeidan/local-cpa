@@ -32,6 +32,15 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 from .ledger import _safe_rollback, _utc_now_iso
+from .net_guard import (
+    IPAddress,
+    _NoRedirectHandler,
+    _unwrap_ip,
+    build_pinned_opener,
+    is_loopback_host,
+    is_private_lan_ip,
+    resolve_and_validate_ip,
+)
 from .schema_smb import ensure_smb_schema, has_smb_schema
 from .tax_tables import canonical_template_name
 from .workspaces import open_workspace_ledger, open_workspace_ledger_ro
@@ -73,42 +82,15 @@ _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", flags=re.DOTALL | re.IGNOREC
 _CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", flags=re.IGNORECASE)
 _CHOICE_VAL_RE = re.compile(r'"choice"\s*:\s*"([^"]+)"')
 
-IPAddress = Union[ipaddress.IPv4Address, ipaddress.IPv6Address]
-
-
-class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
-        raise ValueError(f"Privacy guard blocked HTTP {code} redirect to '{newurl}'.")
-
-
-def _build_strict_loopback_opener() -> urllib.request.OpenerDirector:
-    """Return an opener that ignores http_proxy/https_proxy/ALL_PROXY and blocks all redirects."""
+def _build_strict_loopback_opener(
+    validated_ip: Optional[str] = None,
+    orig_host: Optional[str] = None,
+) -> urllib.request.OpenerDirector:
+    """Return an opener that ignores http_proxy/https_proxy/ALL_PROXY, blocks all redirects,
+    and pins TCP connections directly to `validated_ip` when supplied."""
+    if validated_ip and orig_host:
+        return build_pinned_opener(validated_ip, orig_host, block_redirects=True)
     return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
-
-
-def _unwrap_ip(addr: IPAddress) -> IPAddress:
-    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
-        return addr.ipv4_mapped
-    return addr
-
-
-def is_loopback_host(host: str) -> bool:
-    h = (host or "").strip().lower().strip("[]")
-    if h == "localhost":
-        return True
-    try:
-        ip = _unwrap_ip(ipaddress.ip_address(h))
-        return ip.is_loopback
-    except ValueError:
-        return False
-
-
-def is_private_lan_ip(addr: IPAddress) -> bool:
-    """Return True strictly for RFC-1918 IPv4 or IPv6 ULA addresses (excludes link-local/cloud metadata)."""
-    ip = _unwrap_ip(addr)
-    if isinstance(ip, ipaddress.IPv4Address):
-        return any(ip in net for net in _RFC1918_NETWORKS)
-    return ip in _IPV6_ULA_NETWORK
 
 
 def assert_allowed_llm_url(url: str, *, allow_private_lan: bool = False) -> None:
@@ -117,61 +99,7 @@ def assert_allowed_llm_url(url: str, *, allow_private_lan: bool = False) -> None
     or — ONLY when `allow_private_lan=True` — a private RFC-1918 / IPv6 ULA LAN host.
     Always blocks public IPs, link-local metadata (169.254.x.x), and non-HTTP(S) schemes.
     """
-    if not isinstance(url, str) or not url.strip():
-        raise ValueError("Privacy guard: invalid local LLM URL.")
-    parsed = urllib.parse.urlparse(url.strip())
-    if parsed.scheme not in ("http", "https") or not parsed.hostname:
-        raise ValueError("Privacy guard: invalid local LLM URL (expected http:// or https:// with hostname).")
-
-    host = parsed.hostname.strip().lower().strip("[]")
-    if not allow_private_lan and not is_loopback_host(host):
-        raise ValueError(
-            "Privacy guard: LocalCPA classifier only connects to loopback hosts "
-            "(127.0.0.1 / localhost / ::1) unless allow_private_lan=True for an office RFC-1918 LAN server."
-        )
-
-    # If hostname is a literal IP, validate it before getaddrinfo as well
-    try:
-        literal_ip = _unwrap_ip(ipaddress.ip_address(host))
-    except ValueError:
-        literal_ip = None
-
-    if literal_ip is not None:
-        if allow_private_lan:
-            if not (literal_ip.is_loopback or is_private_lan_ip(literal_ip)):
-                raise ValueError(
-                    f"Privacy guard: host '{host}' is not loopback or RFC-1918/ULA private LAN."
-                )
-        elif not literal_ip.is_loopback:
-            raise ValueError(
-                f"Privacy guard: host '{host}' is not a loopback address."
-            )
-
-    port = parsed.port or (443 if parsed.scheme == "https" else 80)
-    try:
-        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-    except OSError as exc:
-        raise ValueError(f"Could not resolve local LLM host '{host}': {exc}") from exc
-
-    if not infos:
-        raise ValueError(f"Could not resolve local LLM host '{host}'.")
-
-    for info in infos:
-        raw_addr = info[4][0]
-        # Strip IPv6 scope id (e.g. fe80::1%en0)
-        clean_addr = raw_addr.split("%", 1)[0]
-        resolved_ip = _unwrap_ip(ipaddress.ip_address(clean_addr))
-        if allow_private_lan:
-            if not (resolved_ip.is_loopback or is_private_lan_ip(resolved_ip)):
-                raise ValueError(
-                    f"Privacy guard: host '{host}' resolved to disallowed IP '{raw_addr}' "
-                    "(only loopback or RFC-1918/ULA private LAN allowed)."
-                )
-        else:
-            if not resolved_ip.is_loopback:
-                raise ValueError(
-                    f"Privacy guard: host '{host}' resolved to non-loopback IP '{raw_addr}'."
-                )
+    resolve_and_validate_ip(url, allow_private_lan=allow_private_lan)
 
 
 def assert_strict_loopback_url(url: str) -> None:
@@ -623,10 +551,10 @@ def _post_chat_completion(
     Ollama (`:11434` or `fp_ollama`), so Qwen3 small models never exhaust token caps thinking,
     and gracefully retries on HTTP 400 across OpenAI-compatible backends (`llama.cpp`, `LM Studio`).
     """
-    assert_allowed_llm_url(base_url, allow_private_lan=allow_private_lan)
+    validated_ip, orig_host, _port = resolve_and_validate_ip(base_url, allow_private_lan=allow_private_lan)
     parsed_base = urllib.parse.urlparse(base_url.strip())
     endpoint = base_url.rstrip("/") + "/chat/completions"
-    opener = _build_strict_loopback_opener()
+    opener = _build_strict_loopback_opener(validated_ip, orig_host)
 
     messages = [
         {"role": "system", "content": system_prompt},
@@ -986,22 +914,25 @@ def resolve_local_llm_target(
     except Exception:
         endpoints = []
 
+    def _ep_online(ep: Dict[str, Any]) -> bool:
+        return ep.get("status") == "online" or bool(ep.get("reachable"))
+
     chosen_ep: Optional[Dict[str, Any]] = None
     if url_clean:
         norm_url = url_clean.rstrip("/")
         for ep in endpoints:
-            if ep.get("reachable") and str(ep.get("base_url", "")).rstrip("/") == norm_url:
+            if _ep_online(ep) and str(ep.get("base_url", "")).rstrip("/") == norm_url:
                 chosen_ep = ep
                 break
     if chosen_ep is None:
-        # Prefer a reachable endpoint that already advertises models
+        # Prefer a reachable/online endpoint that already advertises models
         for ep in endpoints:
-            if ep.get("reachable") and ep.get("models"):
+            if _ep_online(ep) and ep.get("models"):
                 chosen_ep = ep
                 break
     if chosen_ep is None:
         for ep in endpoints:
-            if ep.get("reachable"):
+            if _ep_online(ep):
                 chosen_ep = ep
                 break
 
