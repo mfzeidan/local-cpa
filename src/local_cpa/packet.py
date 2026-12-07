@@ -110,6 +110,13 @@ def _evaluate_packet_readiness(
         )
     if int(blockers.get("unmapped_accounts_count", 0)) > 0:
         reasons.append(f"unmapped_tax_accounts:{blockers['unmapped_accounts_count']}")
+    k1_var_cents = blockers.get("k1_opening_equity_variance_cents")
+    if k1_var_cents is not None and int(k1_var_cents) != 0:
+        reasons.append(
+            f"k1_opening_equity_variance:{blockers.get('k1_opening_equity_variance_formatted', '$0.00')}"
+        )
+    if blockers.get("k1_partner_breakdown_mismatch"):
+        reasons.append("k1_partner_capital_breakdown_mismatch")
     verdict = "READY" if not reasons else "EXCEPTIONS_OPEN"
     return verdict, reasons
 
@@ -158,6 +165,15 @@ def _next_steps_for_blockers(blockers: List[str]) -> List[str]:
         elif item.startswith("unmapped_tax_accounts:"):
             cnt = item.split(":", 1)[1]
             steps.append(f"Assign tax-line mappings to {cnt} unmapped P&L account(s).")
+        elif item.startswith("k1_opening_equity_variance:"):
+            var_fmt = item.split(":", 1)[1]
+            steps.append(
+                f"Reconcile the {var_fmt} variance between opening ledger equity and filed prior-year Schedule K-1 / Schedule L ending capital before year-end close."
+            )
+        elif item == "k1_partner_capital_breakdown_mismatch":
+            steps.append(
+                "Reconcile partner/shareholder capital breakdown totals to the prior-year K-1 ending equity benchmark."
+            )
         else:
             steps.append(f"Resolve open readiness exception: {item}.")
     return steps
@@ -353,6 +369,18 @@ def _evaluate_workspace_close_readiness(
     )
     unmapped_accounts_count = len(lead.get("unmapped_accounts") or [])
 
+    from .roll_forward import verify_prior_year_k1_tieout
+
+    k1_tieout = verify_prior_year_k1_tieout(paths.slug, tax_year=yr, data_dir=data_dir)
+    k1_var_cents = k1_tieout.get("variance_cents")
+    k1_breakdown_mismatch = k1_tieout.get("partner_capital_breakdown_reconciles") is False
+    advisory_warnings: List[str] = []
+    if k1_tieout.get("status") == "UNCONFIGURED_PASSTHROUGH":
+        advisory_warnings.append(
+            f"Prior-year K-1 / Schedule L opening equity tie-out has not been recorded for this {ws_tpl} workspace. "
+            "Run `localcpa smb k1-tieout --slug <slug> --set-ending-equity <dollars>` before year-end close."
+        )
+
     counts: Dict[str, int] = {
         "needs_review_count": needs_review_count,
         "ready_unposted_count": ready_unposted_count,
@@ -369,6 +397,10 @@ def _evaluate_workspace_close_readiness(
     blockers: Dict[str, Any] = {
         **counts,
         "transfers_clearing_balance_formatted": _fmt_cents(transfers_clearing_balance_cents),
+        "k1_opening_equity_variance_cents": k1_var_cents,
+        "k1_opening_equity_variance_formatted": k1_tieout.get("variance_formatted"),
+        "k1_partner_breakdown_mismatch": k1_breakdown_mismatch,
+        "k1_tieout": k1_tieout,
     }
     readiness_verdict, readiness_reasons = _evaluate_packet_readiness(chain, bs, lead, blockers)
     return {
@@ -386,6 +418,8 @@ def _evaluate_workspace_close_readiness(
         "active_lock": active_lock,
         "counts": counts,
         "blockers": blockers,
+        "k1_tieout": k1_tieout,
+        "warnings": advisory_warnings,
         "readiness_verdict": readiness_verdict,
         "readiness_reasons": readiness_reasons,
     }
@@ -412,6 +446,8 @@ def get_close_readiness(
         "verdict": verdict,
         "ready": verdict == "READY",
         "blockers": reasons,
+        "warnings": list(ctx.get("warnings") or []),
+        "k1_tieout": ctx.get("k1_tieout"),
         "counts": dict(ctx["counts"]),
         "chain_valid": bool(ctx["chain"].get("valid")),
         "active_period_lock": dict(active_lock) if active_lock is not None else None,
@@ -753,6 +789,30 @@ def _render_positions_md(
                 "",
             ]
         )
+    if tpl_canon in ("s-corp-1120s", "partnership-1065"):
+        k1_to = blockers.get("k1_tieout") or {}
+        if k1_to.get("configured"):
+            lines.extend(
+                [
+                    "### Prior-Year Schedule K-1 / Opening Equity Tie-Out",
+                    "",
+                    f"- **Status:** `{k1_to.get('status')}` (Prior Year: `TY{k1_to.get('prior_year_k1_tax_year')}` | Ref: `{_md_escape(k1_to.get('prior_year_k1_reference') or 'manual')}`)",
+                    f"- **Prior-Year Filed K-1 / Schedule L Ending Equity:** `{k1_to.get('prior_year_k1_ending_equity_formatted')}`",
+                    f"- **Current-Year Opening Ledger Equity (`{k1_to.get('fiscal_year_start')}`):** `{k1_to.get('opening_ledger_equity_formatted')}`",
+                    f"- **Tie-Out Variance:** `{k1_to.get('variance_formatted')}`",
+                    "",
+                ]
+            )
+        else:
+            lines.extend(
+                [
+                    "### Prior-Year Schedule K-1 / Opening Equity Tie-Out",
+                    "",
+                    "- **Status:** `UNCONFIGURED_PASSTHROUGH` — Prior-year filed Schedule K-1 / Schedule L ending equity has not yet been recorded for tie-out verification.",
+                    "- **What Fact Would Change This:** Confirm ending capital/AAA/retained earnings from the prior-year filed return and run `localcpa smb k1-tieout` so opening balances tie out to `$0.00` before March 15.",
+                    "",
+                ]
+            )
     elif tpl_canon == "schedule-e-rental":
         lines.extend(
             [

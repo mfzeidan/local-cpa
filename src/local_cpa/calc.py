@@ -561,6 +561,12 @@ STD_DED = {
     2026: {"single": Decimal("16100"), "mfs": Decimal("16100"), "hoh": Decimal("24150"), "mfj": Decimal("32200")},
 }
 
+# IRC § 63(f) Regular Additional Standard Deduction per eligible individual age 65+ (Rev. Proc. 2024-40 / 2025-32)
+ADDITIONAL_STD_DED_65 = {
+    2025: {"single": Decimal("2000"), "hoh": Decimal("2000"), "mfj": Decimal("1600"), "mfs": Decimal("1600")},
+    2026: {"single": Decimal("2050"), "hoh": Decimal("2050"), "mfj": Decimal("1650"), "mfs": Decimal("1650")},
+}
+
 ORD_BRACKETS = {
     2025: {
         "single": [
@@ -613,10 +619,15 @@ def calc_tax1040(
     mortgage_acquisition_debt: Optional[Any] = None,
     strict_scope: Any = False,
     irs_form_rounding: Any = False,
+    seniors_65_plus: int = 0,
+    charitable_cash: Any = 0,
+    apply_irc_68: Any = False,
 ) -> Dict[str, Any]:
     """
     2025/2026 Federal Form 1040 ORDINARY INCOME bracket tax, standard vs. itemized deduction, SALT cap,
-    and IRC § 163(h)(3)(F) mortgage acquisition debt proration.
+    IRC § 163(h)(3)(F) mortgage acquisition debt proration, OBBBA enhanced senior deduction (IRC § 151(d)(5)(C)),
+    2026 OBBBA charitable rules (IRC § 170(p) $1k/$2k non-itemizer & 0.5% AGI itemizer floor),
+    and optional TY2026+ IRC § 68 35%-bracket itemized deduction cap (`apply_irc_68=True`).
     Requires either `taxable_income` or `agi`. Does NOT compute LTCG/qualified dividend rates, AMT, NIIT, SE tax, credits, or state tax.
     """
     if taxable_income is None and agi is None:
@@ -626,16 +637,43 @@ def calc_tax1040(
     if year not in ORD_BRACKETS or st not in ORD_BRACKETS[year]:
         raise ValueError(f"Unsupported year={year} / status={status}")
 
+    seniors = strict_int(seniors_65_plus, "seniors_65_plus")
+    max_seniors = 2 if st == "mfj" else 1
+    if seniors < 0 or seniors > max_seniors:
+        raise ValueError(f"seniors_65_plus must be between 0 and {max_seniors} for filing status '{st}' (got {seniors}).")
+    char_cash = r2(D(charitable_cash))
+    if char_cash < Decimal("0.00"):
+        raise ValueError("charitable_cash cannot be negative")
+
     use_strict_scope = to_bool(strict_scope)
     use_irs_round = to_bool(irs_form_rounding)
+    use_apply_irc_68 = to_bool(apply_irc_68)
 
     scope_limitations = (
         "Computes federal ordinary-income bracket tax, standard vs. itemized deduction, SALT cap, "
-        "and IRC § 163(h)(3)(F) mortgage interest cap only. "
-        "Excludes the 2026 OBBBA 35%-bracket itemized-deduction benefit cap for 37%-bracket filers (IRC § 68), "
-        "preferential LTCG/qualified dividend rates, AMT, NIIT (3.8%), Additional Medicare (0.9%), "
+        "IRC § 163(h)(3)(F) mortgage interest cap, OBBBA senior bonus deduction (IRC § 151(d)(5)(C)), "
+        "and 2026 OBBBA charitable rules (IRC § 170(p) & 0.5% AGI floor). "
+        + (
+            "Applies TY2026+ OBBBA IRC § 68 (2/37ths 35%-cap itemized limitation). "
+            if use_apply_irc_68
+            else "Excludes the 2026 OBBBA 35%-bracket itemized-deduction benefit cap for 37%-bracket filers (IRC § 68) unless apply_irc_68=true; "
+        )
+        + "Excludes preferential LTCG/qualified dividend rates, AMT, NIIT (3.8%), Additional Medicare (0.9%), "
         "Schedule SE self-employment tax, tax credits (CTC/EITC), and state/local taxes."
     )
+
+    if taxable_income is not None and agi is None and (seniors > 0 or char_cash > Decimal("0.00")):
+        return {
+            "status": "NEEDS_FACTS",
+            "missing_facts": ["agi"],
+            "standard": f"OBBBA IRC § 151(d)(5)(C) / § 170 ({year}, {st.upper()})",
+            "error": (
+                "NEEDS_FACTS: Supply `agi` (not just `taxable_income`) when `seniors_65_plus > 0` or "
+                "`charitable_cash > 0` so the OBBBA senior MAGI phaseout ($75k/$150k) and 2026 charitable "
+                "0.5% AGI floor can be computed accurately."
+            ),
+            "scope_limitations": scope_limitations,
+        }
 
     # IRC § 163(h)(3)(F): Home mortgage acquisition debt cap ($750,000; $375,000 MFS)
     allowed_mortgage_interest = Decimal("0.00")
@@ -669,18 +707,47 @@ def calc_tax1040(
             else:
                 allowed_mortgage_interest = mort_int
 
-    std_ded = STD_DED[year][st]
+    base_std_ded = STD_DED[year][st]
+    addl_std_65 = r2(ADDITIONAL_STD_DED_65[year][st] * Decimal(seniors))
+    std_ded = r2(base_std_ded + addl_std_65)
     salt_allowed = Decimal("0")
     deduction_used = Decimal("0")
     ded_type = "direct_taxable_income"
+    senior_bonus_ded = Decimal("0.00")
+    senior_mfs_note: Optional[str] = None
+    charitable_deduction_used = Decimal("0.00")
+    charitable_floor_disallowed = Decimal("0.00")
+    non_itemizer_charity_used = Decimal("0.00")
+    irc_68_applied = False
+    irc_68_haircut_applied = Decimal("0.00")
+    irc_68_warning: Optional[str] = None
+    irc_68_estimated_haircut: Optional[Decimal] = None
+    irc_68_estimated_tax_impact: Optional[Decimal] = None
+    thresh_37 = D(ORD_BRACKETS[year][st][-2][0])
 
     if taxable_income is not None:
         ti = max(Decimal("0"), r2(D(taxable_income)))
     else:
         agi_d = D(agi)
-        base_cap = Decimal("40400") if year == 2026 else Decimal("40000")
+        # OBBBA Enhanced Senior Bonus Deduction (IRC § 151(d)(5)(C), TY2025-2028)
+        # $6,000 per eligible individual age 65+, reduced by 6% of MAGI over $75,000 ($150,000 MFJ); MFS ineligible.
+        if seniors > 0:
+            if st == "mfs":
+                senior_mfs_note = (
+                    "Married Filing Separately (MFS) filers are statutorily ineligible for the OBBBA "
+                    "$6,000 enhanced senior bonus deduction (IRC § 151(d)(5)(C) joint-return requirement); "
+                    "only the regular IRC § 63(f) additional standard deduction applies."
+                )
+            else:
+                s_thresh = Decimal("150000") if st == "mfj" else Decimal("75000")
+                per_senior_red = r2(max(Decimal("0"), agi_d - s_thresh) * Decimal("0.06"))
+                per_senior_allowed = max(Decimal("0.00"), Decimal("6000.00") - per_senior_red)
+                senior_bonus_ded = r2(per_senior_allowed * Decimal(seniors))
+
+        # OBBBA SALT Cap ($40,000 TY25 / $40,400 TY26; 30% phaseout over $500k/$505k down to $10k; half for MFS)
+        base_cap = Decimal("40400") if year >= 2026 else Decimal("40000")
         floor_cap = Decimal("10000")
-        phase_thresh = Decimal("505000") if year == 2026 else Decimal("500000")
+        phase_thresh = Decimal("505000") if year >= 2026 else Decimal("500000")
         if st == "mfs":
             base_cap /= Decimal("2")
             floor_cap /= Decimal("2")
@@ -688,47 +755,94 @@ def calc_tax1040(
         excess = max(Decimal("0"), agi_d - phase_thresh)
         eff_salt_cap = max(floor_cap, base_cap - r2(excess * Decimal("0.30")))
         salt_allowed = min(D(salt_paid), eff_salt_cap)
-        tot_itemized = r2(D(itemized_other) + salt_allowed + allowed_mortgage_interest)
-        if tot_itemized > std_ded:
-            deduction_used = tot_itemized
-            ded_type = "itemized"
-        else:
-            deduction_used = std_ded
-            ded_type = "standard"
-        ti = max(Decimal("0"), r2(agi_d - deduction_used - D(qbi_deduction)))
 
-    # TY2026+ OBBBA IRC § 68 35%-cap itemized-deduction limitation (2/37ths haircut for 37%-bracket filers)
-    thresh_37 = D(ORD_BRACKETS[year][st][-2][0])
-    irc_68_warning: Optional[str] = None
-    irc_68_estimated_haircut: Optional[Decimal] = None
-    irc_68_estimated_tax_impact: Optional[Decimal] = None
-    if year >= 2026 and ded_type == "itemized":
-        pre_itemized_ti = max(Decimal("0.00"), r2(D(agi) - D(qbi_deduction)))
-        if ti > thresh_37 or pre_itemized_ti > thresh_37:
+        # 2026+ OBBBA Charitable Rules: IRC § 170(p) non-itemizer ($1k/$2k) & 0.5% AGI itemizer floor
+        if year >= 2026:
+            non_item_cap = Decimal("2000.00") if st == "mfj" else Decimal("1000.00")
+            non_item_charity = min(char_cash, non_item_cap)
+            agi_floor = r2(max(Decimal("0"), agi_d) * Decimal("0.005"))
+            itemized_charity = max(Decimal("0.00"), r2(char_cash - agi_floor))
+            charity_floor_lost = r2(char_cash - itemized_charity)
+        else:
+            non_item_charity = Decimal("0.00")
+            itemized_charity = char_cash
+            charity_floor_lost = Decimal("0.00")
+
+        gross_itemized = r2(D(itemized_other) + salt_allowed + allowed_mortgage_interest + itemized_charity)
+        std_package = r2(std_ded + non_item_charity)
+        pre_itemized_ti = max(Decimal("0.00"), r2(agi_d - D(qbi_deduction) - senior_bonus_ded))
+
+        if year >= 2026 and use_apply_irc_68:
             ti_in_37_pre_cap = max(Decimal("0.00"), pre_itemized_ti - thresh_37)
-            itemized_in_37 = min(deduction_used, ti_in_37_pre_cap)
-            irc_68_estimated_haircut = r2((Decimal("2") / Decimal("37")) * itemized_in_37)
-            irc_68_estimated_tax_impact = r2(itemized_in_37 * Decimal("0.02"))
-            irc_68_warning = (
-                f"TY{year} OBBBA IRC § 68 applies: itemized deductions ({fmt_money(deduction_used)}) "
-                f"for a 37%-bracket filer (above {fmt_money(thresh_37)} {st.upper()}) are reduced by 2/37ths "
-                f"(35% benefit cap; est. deduction haircut {fmt_money(irc_68_estimated_haircut)}, "
-                f"est. tax understatement {fmt_money(irc_68_estimated_tax_impact)}). "
-                "Verify final Form 1040 tax with full IRC § 68 limitation worksheet."
+            itemized_in_37 = min(gross_itemized, ti_in_37_pre_cap)
+            potential_haircut = (
+                r2((Decimal("2") / Decimal("37")) * itemized_in_37)
+                if itemized_in_37 > Decimal("0.00")
+                else Decimal("0.00")
             )
-            if use_strict_scope:
-                return {
-                    "status": "OUT_OF_SCOPE",
-                    "standard": f"IRC § 68 OBBBA 35%-Cap Itemized Limitation ({year}, {st.upper()})",
-                    "taxable_income_pre_irc_68": float(ti),
-                    "itemized_deductions": float(deduction_used),
-                    "bracket_37_threshold": float(thresh_37),
-                    "irc_68_estimated_haircut": float(irc_68_estimated_haircut),
-                    "irc_68_estimated_tax_impact": float(irc_68_estimated_tax_impact),
-                    "irc_68_obbba_warning": irc_68_warning,
-                    "error": f"OUT_OF_SCOPE: {irc_68_warning}",
-                    "scope_limitations": scope_limitations,
-                }
+            net_itemized = r2(gross_itemized - potential_haircut)
+            if net_itemized > std_package:
+                deduction_used = net_itemized
+                ded_type = "itemized"
+                charitable_deduction_used = itemized_charity
+                charitable_floor_disallowed = charity_floor_lost
+                if potential_haircut > Decimal("0.00"):
+                    irc_68_applied = True
+                    irc_68_haircut_applied = potential_haircut
+                    irc_68_estimated_haircut = potential_haircut
+                    irc_68_estimated_tax_impact = r2(itemized_in_37 * Decimal("0.02"))
+            else:
+                deduction_used = std_ded
+                ded_type = "standard"
+                non_itemizer_charity_used = non_item_charity
+                charitable_deduction_used = non_item_charity
+            ti = max(
+                Decimal("0"),
+                r2(agi_d - deduction_used - non_itemizer_charity_used - D(qbi_deduction) - senior_bonus_ded),
+            )
+        else:
+            if gross_itemized > std_package:
+                deduction_used = gross_itemized
+                ded_type = "itemized"
+                charitable_deduction_used = itemized_charity
+                charitable_floor_disallowed = charity_floor_lost
+            else:
+                deduction_used = std_ded
+                ded_type = "standard"
+                non_itemizer_charity_used = non_item_charity
+                charitable_deduction_used = non_item_charity
+            ti = max(
+                Decimal("0"),
+                r2(agi_d - deduction_used - non_itemizer_charity_used - D(qbi_deduction) - senior_bonus_ded),
+            )
+
+            # TY2026+ OBBBA IRC § 68 35%-cap itemized-deduction warning / strict_scope refusal
+            if year >= 2026 and ded_type == "itemized":
+                if ti > thresh_37 or pre_itemized_ti > thresh_37:
+                    ti_in_37_pre_cap = max(Decimal("0.00"), pre_itemized_ti - thresh_37)
+                    itemized_in_37 = min(deduction_used, ti_in_37_pre_cap)
+                    irc_68_estimated_haircut = r2((Decimal("2") / Decimal("37")) * itemized_in_37)
+                    irc_68_estimated_tax_impact = r2(itemized_in_37 * Decimal("0.02"))
+                    irc_68_warning = (
+                        f"TY{year} OBBBA IRC § 68 applies: itemized deductions ({fmt_money(deduction_used)}) "
+                        f"for a 37%-bracket filer (above {fmt_money(thresh_37)} {st.upper()}) are reduced by 2/37ths "
+                        f"(35% benefit cap; est. deduction haircut {fmt_money(irc_68_estimated_haircut)}, "
+                        f"est. tax understatement {fmt_money(irc_68_estimated_tax_impact)}). "
+                        "Pass apply_irc_68=true to apply the exact IRC § 68 limitation."
+                    )
+                    if use_strict_scope:
+                        return {
+                            "status": "OUT_OF_SCOPE",
+                            "standard": f"IRC § 68 OBBBA 35%-Cap Itemized Limitation ({year}, {st.upper()})",
+                            "taxable_income_pre_irc_68": float(ti),
+                            "itemized_deductions": float(deduction_used),
+                            "bracket_37_threshold": float(thresh_37),
+                            "irc_68_estimated_haircut": float(irc_68_estimated_haircut),
+                            "irc_68_estimated_tax_impact": float(irc_68_estimated_tax_impact),
+                            "irc_68_obbba_warning": irc_68_warning,
+                            "error": f"OUT_OF_SCOPE: {irc_68_warning}",
+                            "scope_limitations": scope_limitations,
+                        }
 
     # Optional IRS Form 1040 Tax Table (IRC § 3) midpoint lookup for 0 < taxable_income < $100,000
     tax_table_midpoint: Optional[Decimal] = None
@@ -800,9 +914,25 @@ def calc_tax1040(
     if mortgage_interest is not None:
         out["mortgage_debt_cap"] = float(mortgage_debt_cap)
         out["mortgage_interest_prorated"] = mortgage_prorated
+    if seniors > 0:
+        out["seniors_65_plus"] = seniors
+        out["additional_std_deduction_65"] = float(addl_std_65)
+        out["obbba_senior_bonus_deduction"] = float(senior_bonus_ded)
+        if senior_mfs_note is not None:
+            out["senior_deduction_note"] = senior_mfs_note
+    if char_cash > Decimal("0.00"):
+        out["charitable_cash_paid"] = float(char_cash)
+        out["charitable_deduction_used"] = float(charitable_deduction_used)
+        out["non_itemizer_charitable_deduction"] = float(non_itemizer_charity_used)
+        out["charitable_agi_floor_disallowed"] = float(charitable_floor_disallowed)
     if tax_table_midpoint is not None:
         out["tax_table_midpoint"] = float(tax_table_midpoint)
-    if irc_68_warning is not None:
+    if irc_68_applied:
+        out["irc_68_applied"] = True
+        out["irc_68_haircut_applied"] = float(irc_68_haircut_applied)
+        out["irc_68_estimated_haircut"] = float(irc_68_estimated_haircut)  # type: ignore[arg-type]
+        out["irc_68_estimated_tax_impact"] = float(irc_68_estimated_tax_impact)  # type: ignore[arg-type]
+    elif irc_68_warning is not None:
         out["irc_68_obbba_warning"] = irc_68_warning
         out["irc_68_estimated_haircut"] = float(irc_68_estimated_haircut)  # type: ignore[arg-type]
         out["irc_68_estimated_tax_impact"] = float(irc_68_estimated_tax_impact)  # type: ignore[arg-type]
@@ -1339,7 +1469,7 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     },
     {
         "name": "calc_tax1040",
-        "description": "2025/2026 Form 1040 federal ORDINARY income bracket tax, standard vs. itemized deduction, SALT cap, IRC § 163(h)(3)(F) mortgage debt cap, TY2026 IRC § 68 guard, and optional IRS Tax Table rounding (< $100k). Requires taxable_income or agi.",
+        "description": "2025/2026 Form 1040 ordinary tax, std vs itemized, SALT, mortgage cap, OBBBA senior bonus (65+), 2026 charity ($1k/$2k & 0.5% floor), IRC § 68 (apply_irc_68).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1350,24 +1480,13 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 "itemized_other": {"type": "number"},
                 "salt_paid": {"type": "number"},
                 "qbi_deduction": {"type": "number"},
-                "mortgage_interest": {
-                    "type": "number",
-                    "description": "Home mortgage interest paid (IRC § 163(h)(3)(F)). Requires mortgage_acquisition_debt when > 0.",
-                },
-                "mortgage_acquisition_debt": {
-                    "type": "number",
-                    "description": "Average home acquisition debt balance to verify the $750,000 ($375,000 MFS) statutory cap.",
-                },
-                "strict_scope": {
-                    "type": "boolean",
-                    "default": False,
-                    "description": "When true, returns OUT_OF_SCOPE instead of an understated quote if TY2026+ OBBBA IRC § 68 applies.",
-                },
-                "irs_form_rounding": {
-                    "type": "boolean",
-                    "default": False,
-                    "description": "When true, applies IRS Form 1040 Tax Table ($50/$25 midpoints rounded to $1) for taxable income < $100,000.",
-                },
+                "mortgage_interest": {"type": "number", "description": "Requires mortgage_acquisition_debt when > 0."},
+                "mortgage_acquisition_debt": {"type": "number", "description": "Avg mortgage balance ($750k / $375k MFS cap)."},
+                "seniors_65_plus": {"type": "integer", "default": 0, "description": "Count age 65+ (0-1 single/hoh/mfs, 0-2 mfj)."},
+                "charitable_cash": {"type": "number", "default": 0},
+                "apply_irc_68": {"type": "boolean", "default": False},
+                "strict_scope": {"type": "boolean", "default": False},
+                "irs_form_rounding": {"type": "boolean", "default": False},
             },
         },
     },
@@ -1526,6 +1645,7 @@ def dispatch_calc(op: str, params: Dict[str, Any]) -> Dict[str, Any]:
         "je_check": lambda p: check_journal_entry(p["lines"]),
     }
     ops.update(EXTRA_OPS)
+    ops.update(TAX_PLANNING_OPS)
     if norm_op not in ops:
         return {"error": f"Unknown calculator op: {op}"}
     try:
@@ -1535,5 +1655,7 @@ def dispatch_calc(op: str, params: Dict[str, Any]) -> Dict[str, Any]:
 
 
 from .calc_extra import EXTRA_OPS, EXTRA_TOOL_DEFINITIONS  # noqa: E402
+from .tax_planning import TAX_PLANNING_OPS, TAX_PLANNING_TOOL_DEFINITIONS  # noqa: E402
 
 TOOL_DEFINITIONS.extend(EXTRA_TOOL_DEFINITIONS)
+TOOL_DEFINITIONS.extend(TAX_PLANNING_TOOL_DEFINITIONS)

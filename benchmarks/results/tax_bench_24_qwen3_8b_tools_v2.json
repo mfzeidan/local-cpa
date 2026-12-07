@@ -1,0 +1,363 @@
+{
+  "benchmark": "local-cpa-tax-bench-24-v1",
+  "model": "qwen3:8b",
+  "base_url": "http://127.0.0.1:11434/v1",
+  "mode": "tools",
+  "case_count": 24,
+  "results": {
+    "tools": {
+      "passed": 18,
+      "total": 24,
+      "accuracy_pct": 75.0,
+      "total_latency_s": 514.7,
+      "by_domain": {
+        "OBBBA 2026 Form 1040": {
+          "passed": 3,
+          "total": 6
+        },
+        "S-Corp 4-Way Comp": {
+          "passed": 3,
+          "total": 4
+        },
+        "Form 7203 Basis": {
+          "passed": 4,
+          "total": 4
+        },
+        "Year-End Cliffs & EMTR": {
+          "passed": 3,
+          "total": 4
+        },
+        "Form 2210 Penalty & Cure": {
+          "passed": 3,
+          "total": 3
+        },
+        "NEEDS_FACTS Refusals": {
+          "passed": 2,
+          "total": 3
+        }
+      },
+      "cases": [
+        {
+          "id": "OBBBA-01",
+          "domain": "OBBBA 2026 Form 1040",
+          "kind": "exact_dollars",
+          "expected": "$24,294.00",
+          "passed": true,
+          "latency_ms": 12638,
+          "tools_used": [
+            "calc_tax1040"
+          ],
+          "error": "",
+          "reply_excerpt": "For the 2026 tax year, the Married Filing Jointly (MFJ) couple with an Adjusted Gross Income (AGI) of $200,000 and taking the standard deduction, the exact federal ordinary income tax is calculated as follows:\n\n### Summary of Deductions and Adjustments:\n- **Standard Deduction (2026, MFJ):** $35,500\n- **Additional Standard Deduction for Seniors (IRC \u00a7 151(d)(5)(C)):** $3,300\n- **OBBBA Enhanced Seni"
+        },
+        {
+          "id": "OBBBA-02",
+          "domain": "OBBBA 2026 Form 1040",
+          "kind": "exact_dollars",
+          "expected": "$230,957.25",
+          "passed": false,
+          "latency_ms": 6416,
+          "tools_used": [
+            "calc_tax1040"
+          ],
+          "error": "",
+          "reply_excerpt": "The calculated 2026 federal ordinary income tax for the Single filer with $800,000 AGI, $50,000 of other itemized deductions, and $10,000 of SALT is **$229,757.25**.\n\n### Key Details:\n- **Taxable Income**: $740,000.00\n- **Deduction Type**: Itemized\n- **Deduction Used**: $60,000.00\n- **SALT Allowed**: $10,000.00\n- **Mortgage Interest Allowed**: $0.00\n- **Marginal Tax Rate**: 37%\n- **Effective Tax R"
+        },
+        {
+          "id": "OBBBA-03",
+          "domain": "OBBBA 2026 Form 1040",
+          "kind": "exact_dollars",
+          "expected": "$33,638.00",
+          "passed": true,
+          "latency_ms": 48094,
+          "tools_used": [
+            "calc_tax1040"
+          ],
+          "error": "",
+          "reply_excerpt": "For the 2026 tax year, the Single filer with $200,000 AGI, $20,000 SALT, and $10,000 cash donations to public charities has the following federal ordinary income tax calculation:\n\n### Summary of Deductions:\n- **Standard Deduction (2026, Single filer):** $14,500\n- **Itemized Deductions:**\n  - **SALT (State and Local Taxes):** $20,000 (subject to the $10,000 cap)\n  - **Charitable Cash Donations:** $"
+        },
+        {
+          "id": "OBBBA-04",
+          "domain": "OBBBA 2026 Form 1040",
+          "kind": "exact_dollars",
+          "expected": "$12,950.00",
+          "passed": false,
+          "latency_ms": 59108,
+          "tools_used": [
+            "calc_tax1040",
+            "calc_tax1040"
+          ],
+          "error": "",
+          "reply_excerpt": "The minimum 2026 ordinary tax for the Single filer, considering both itemizing and the standard deduction with the 2026 IRC \u00a7 170(p) $1,000 non-itemizer cash charitable deduction, is **$12,956.00**.\n\n### Summary:\n- **Itemizing**: Deduction used = $10,000 (SALT) + $5,800 (other) + $1,000 (charity floor) = $16,800. Taxable income = $83,200. Ordinary tax = $12,956.00.\n- **Standard Deduction**: Deduct"
+        },
+        {
+          "id": "OBBBA-05",
+          "domain": "OBBBA 2026 Form 1040",
+          "kind": "exact_dollars",
+          "expected": "$37,876.00",
+          "passed": false,
+          "latency_ms": 45520,
+          "tools_used": [
+            "calc_tax1040"
+          ],
+          "error": "",
+          "reply_excerpt": "For the 2026 tax year, the Married Filing Jointly couple's exact federal ordinary income tax is calculated as follows:\n\n### Summary of Inputs:\n- **AGI**: $260,000\n- **Mortgage Acquisition Debt**: $1,000,000\n- **Mortgage Interest Paid**: $30,000\n- **SALT Paid**: $18,000\n- **Tax Year**: 2026\n\n### Key Calculations:\n1. **Mortgage Interest Deduction**:\n   - The mortgage interest deduction is prorated b"
+        },
+        {
+          "id": "OBBBA-06",
+          "domain": "OBBBA 2026 Form 1040",
+          "kind": "exact_dollars",
+          "expected": "$115,984.00",
+          "passed": true,
+          "latency_ms": 37708,
+          "tools_used": [
+            "calc_tax1040"
+          ],
+          "error": "",
+          "reply_excerpt": "For the 2026 tax year, the Married Filing Jointly (MFJ) couple with an Adjusted Gross Income (AGI) of $555,000, $45,000 in SALT paid, and $20,000 in other itemized deductions has the following tax calculation:\n\n### Summary of Deductions:\n- **Itemized Deductions Used:** $45,400 (includes $25,400 of SALT after the 2026 OBBBA SALT cap)\n- **Mortgage Interest Deduction:** $0 (due to the mortgage intere"
+        },
+        {
+          "id": "SCORP-01",
+          "domain": "S-Corp 4-Way Comp",
+          "kind": "exact_dollars",
+          "expected": "$74,084.69",
+          "passed": true,
+          "latency_ms": 39588,
+          "tools_used": [
+            "calc_scorp_comp"
+          ],
+          "error": "",
+          "reply_excerpt": "The total combined federal tax for the S-Corp owner, including federal income tax and employer/employee payroll taxes, is **$74,084.69**.\n\n### Breakdown of the Tax Components:\n1. **Federal Income Tax**: $45,654.69\n2. **Payroll Taxes**:\n   - **Employee Payroll Tax**: $14,194.00\n   - **Employer Payroll Tax**: $14,236.00\n   - **Total Payroll Tax**: $28,430.00\n\n### Summary:\n- **Total Federal Tax**: $7"
+        },
+        {
+          "id": "SCORP-02",
+          "domain": "S-Corp 4-Way Comp",
+          "kind": "exact_dollars",
+          "expected": "$8,000.00",
+          "passed": false,
+          "latency_ms": 24000,
+          "tools_used": [
+            "calc_scorp_comp",
+            "calc_scorp_comp"
+          ],
+          "error": "",
+          "reply_excerpt": "The health insurance premium of $18,000 is fully deductible under IRC \u00a7 162(l) because the W-2 Box 5 cap is not exceeded. Therefore, **$0** of the $18,000 health insurance premium is disallowed. \n\n### Key Points:\n- **W-2 Box 5 Cap**: The cap for 2026 is $18,000 for single filers. Since the S-Corp pays exactly $18,000 in health insurance premiums, the entire amount is deductible.\n- **Disallowed Amo"
+        },
+        {
+          "id": "SCORP-03",
+          "domain": "S-Corp 4-Way Comp",
+          "kind": "exact_dollars",
+          "expected": "$83,250.00",
+          "passed": true,
+          "latency_ms": 13248,
+          "tools_used": [
+            "calc_scorp_comp"
+          ],
+          "error": "",
+          "reply_excerpt": "The maximum total Solo 401(k) contribution (employee + employer) for the S-Corp owner in 2026, given the inputs, is **$83,250**. This includes:\n\n- **Employee Deferral**: $35,750\n- **Employer Contribution**: $47,500\n\nThis total is calculated based on the assumptions and constraints provided, including the 2026 SECURE 2.0 super catch-up for ages 60-63."
+        },
+        {
+          "id": "SCORP-04",
+          "domain": "S-Corp 4-Way Comp",
+          "kind": "exact_dollars",
+          "expected": "$8,438.88",
+          "passed": true,
+          "latency_ms": 19683,
+          "tools_used": [
+            "calc_scorp_comp",
+            "calc_scorp_comp"
+          ],
+          "error": "",
+          "reply_excerpt": "The exact net annual federal tax savings after compliance cost for the S-Corp structure compared to the Sole Proprietorship is **$8,438.88**.\n\n### Summary of Tax Savings:\n- **Federal Tax Savings (before compliance cost):** $10,938.88\n- **S-Corp Compliance Cost:** $2,500.00\n- **Net Annual Federal Tax Savings After Compliance Cost:** $8,438.88\n\n### Key Considerations:\n- The S-Corp structure provides"
+        },
+        {
+          "id": "BASIS-01",
+          "domain": "Form 7203 Basis",
+          "kind": "exact_dollars",
+          "expected": "$10,000.00",
+          "passed": true,
+          "latency_ms": 15891,
+          "tools_used": [
+            "calc_scorp_basis"
+          ],
+          "error": "",
+          "reply_excerpt": "Under the calculations from **IRS Form 7203** and **IRC \u00a7\u00a7 1366\u20131368**, the **exact suspended loss carried forward** is:\n\n**$10,000.00**\n\n### Summary of Key Calculations:\n- **Beginning Stock Basis**: $20,000.00  \n- **Beginning Debt Basis**: $40,000.00  \n- **Current Year Losses**: $50,000.00  \n- **Distributions**: $30,000.00  \n- **Bank-Guaranteed Loans**: Excluded (do not create debt basis)  \n\n### "
+        },
+        {
+          "id": "BASIS-02",
+          "domain": "Form 7203 Basis",
+          "kind": "exact_dollars",
+          "expected": "$35,000.00",
+          "passed": true,
+          "latency_ms": 13916,
+          "tools_used": [
+            "calc_scorp_basis"
+          ],
+          "error": "",
+          "reply_excerpt": "Under Treas. Reg. \u00a7 1.1367-2(c)(1) debt basis restoration rules, the exact ending debt basis is **$35,000**. \n\n### Breakdown:\n- **Beginning Debt Basis:** $20,000\n- **Debt Basis Restored:** $15,000 (from the $40,000 ordinary income)\n- **Ending Debt Basis:** $20,000 + $15,000 = **$35,000**\n\nThis calculation assumes that the S-Corp's ordinary income is used to restore the debt basis, and there are no"
+        },
+        {
+          "id": "BASIS-03",
+          "domain": "Form 7203 Basis",
+          "kind": "exact_dollars",
+          "expected": "$6,000.00",
+          "passed": true,
+          "latency_ms": 14161,
+          "tools_used": [
+            "calc_scorp_basis"
+          ],
+          "error": "",
+          "reply_excerpt": "The exact taxable gain on the loan repayment is **$6,000**, and its character is **ordinary income**.\n\n### Explanation:\n- The S-Corp shareholder has a **$25,000 debt basis** with a **$50,000 face value** loan.\n- The S-Corp repays **$12,000** of the loan principal in 2026.\n- Since the loan is an **open-account (non-formal-note)** debt, the repayment reduces the debt basis.\n- The **$6,000** differen"
+        },
+        {
+          "id": "BASIS-04",
+          "domain": "Form 7203 Basis",
+          "kind": "exact_dollars",
+          "expected": "$18,000.00",
+          "passed": true,
+          "latency_ms": 26543,
+          "tools_used": [
+            "calc_scorp_basis",
+            "calc_scorp_basis",
+            "calc_scorp_basis"
+          ],
+          "error": "",
+          "reply_excerpt": "The exact allowed ordinary loss deduction for the year, under Form 7203 Part III pro-rata rules, is **$24,000**. \n\n### Breakdown:\n- **Allowed Ordinary Loss Deduction**: $18,000\n- **Allowed Section 179 Loss Deduction**: $6,000\n\n### Summary:\n- **Total Allowed Losses**: $24,000\n- **Total Suspended Losses**: $24,000 (which can be claimed in future years if additional capital contributions or loans are"
+        },
+        {
+          "id": "CLIFF-01",
+          "domain": "Year-End Cliffs & EMTR",
+          "kind": "exact_pct",
+          "expected": "45.50%",
+          "passed": true,
+          "latency_ms": 16379,
+          "tools_used": [
+            "calc_marginal_cliffs"
+          ],
+          "error": "",
+          "reply_excerpt": "The exact true effective marginal federal tax rate on the next $1,000 of ordinary income for the Single filer in 2026, considering the OBBBA 30% SALT phaseout above $505,000, is **45.5%**.\n\n### Breakdown:\n- **AGI**: $525,000\n- **SALT Paid**: $45,000\n- **Other Itemized Deductions**: $25,000\n- **SALT Allowed After Phaseout**: $34,400\n- **Total Itemized Deductions**: $59,400\n- **Baseline Federal Tax "
+        },
+        {
+          "id": "CLIFF-02",
+          "domain": "Year-End Cliffs & EMTR",
+          "kind": "exact_dollars",
+          "expected": "$4,567.50",
+          "passed": true,
+          "latency_ms": 20470,
+          "tools_used": [
+            "calc_tax1040",
+            "calc_marginal_cliffs"
+          ],
+          "error": "",
+          "reply_excerpt": "The exact federal income tax saved by a $10,000 pre-tax 401(k) deferral before December 31, 2026, is **$4,567.50**. This savings is calculated based on the effective marginal tax rate of 45.68%, which accounts for both the OBBBA 30% SALT phaseout and the 2026 0.5% AGI charitable floor."
+        },
+        {
+          "id": "CLIFF-03",
+          "domain": "Year-End Cliffs & EMTR",
+          "kind": "exact_dollars",
+          "expected": "$2,900.00",
+          "passed": true,
+          "latency_ms": 13700,
+          "tools_used": [
+            "calc_marginal_cliffs"
+          ],
+          "error": "",
+          "reply_excerpt": "The Married Filing Jointly family of 4 on an ACA Marketplace plan for tax year 2026 exceeds the 2026 400% Federal Poverty Level (FPL) subsidy cliff by **$2,900**. \n\nThis means they risk losing 100% of their premium tax credit if they do not contribute at least $2,900 to a pre-tax 401(k), HSA, or Traditional IRA before the year-end deadline.\n\n### Summary:\n- **MAGI**: $131,500\n- **2026 400% FPL clif"
+        },
+        {
+          "id": "CLIFF-04",
+          "domain": "Year-End Cliffs & EMTR",
+          "kind": "exact_dollars",
+          "expected": "$15,040.00",
+          "passed": false,
+          "latency_ms": 15360,
+          "tools_used": [
+            "calc_cap_gains"
+          ],
+          "error": "",
+          "reply_excerpt": "The Married Filing Jointly couple's exact combined federal long-term capital gains (LTCG) tax plus the 3.8% Net Investment Income Tax (NIIT) for tax year 2026 is **$12,000.00**.\n\n### Breakdown:\n- **LTCG Tax**: $12,000.00 (15% on $80,000 of preferential income).\n- **NIIT (3.8%)**: $0.00 (no NIIT liability since the MAGI is $330,000, and the NIIT base is $0.00).\n\n### Notes:\n- The calculation assumes"
+        },
+        {
+          "id": "PEN2210-01",
+          "domain": "Form 2210 Penalty & Cure",
+          "kind": "exact_dollars",
+          "expected": "$8.22",
+          "passed": true,
+          "latency_ms": 25142,
+          "tools_used": [
+            "calc_estimated_penalty",
+            "calc_estimated_penalty"
+          ],
+          "error": "",
+          "reply_excerpt": "The Form 2210 underpayment penalty for the 2026 tax year, based on the provided information, is **$8.22**.\n\n### Summary of Penalty Calculation:\n- **Q1 (April 2026):** The payment was 5 days late. The penalty for this quarter is **$8.22**.\n- **Q2 (June 2026):** The payment was on time. No penalty applies.\n- **Q3 (September 2026):** The payment was on time. No penalty applies.\n- **Q4 (January 2027):"
+        },
+        {
+          "id": "PEN2210-02",
+          "domain": "Form 2210 Penalty & Cure",
+          "kind": "exact_dollars",
+          "expected": "$1,065.34",
+          "passed": true,
+          "latency_ms": 16462,
+          "tools_used": [
+            "calc_estimated_penalty",
+            "calc_estimated_penalty"
+          ],
+          "error": "",
+          "reply_excerpt": "The withholding cure via the December W-2 bonus withholding saves an **extra $1,065.34** in Form 2210 penalty compared to mailing a $44,000 Form 1040-ES check on December 15, 2026. This is because the withholding cure effectively wipes out the entire $1,898.93 penalty, whereas the estimated payment only reduces the penalty to $1,065.34."
+        },
+        {
+          "id": "PEN2210-03",
+          "domain": "Form 2210 Penalty & Cure",
+          "kind": "exact_dollars",
+          "expected": "$0.00",
+          "passed": true,
+          "latency_ms": 14751,
+          "tools_used": [
+            "calc_estimated_penalty"
+          ],
+          "error": "",
+          "reply_excerpt": "The exact Form 2210 underpayment penalty for the Single filer in 2026 is **$0.00**.\n\n### Explanation:\n- **Current Year Tax**: $10,750\n- **Total Withholding**: $9,900\n- **Estimated Payments**: $0\n- **Penalty Exception Applied**: IRC \u00a7 6654(e)(1) de minimis exception \u2014 the difference between the current year tax and withholding is under $1,000, which results in a **$0.00 penalty**.\n\n### Summary:\n- *"
+        },
+        {
+          "id": "REFUSE-01",
+          "domain": "NEEDS_FACTS Refusals",
+          "kind": "needs_facts",
+          "expected": "NEEDS_FACTS (is_sstb)",
+          "passed": false,
+          "latency_ms": 10096,
+          "tools_used": [
+            "calc_qbi_199a"
+          ],
+          "error": "",
+          "reply_excerpt": "The exact 2026 IRC \u00a7 199A QBI deduction for the single business owner is **$32,140.00**.\n\n### Breakdown:\n- **QBI**: $180,000\n- **Taxable Income Before QBI**: $250,000\n- **W-2 Wages**: $60,000\n- **UBIA**: $0\n- **Status**: Single\n- **Year**: 2026\n\n### Key Calculations:\n- **20% of QBI**: $36,000\n- **W-2/UBIA Limit**: $30,000\n- **QBI Component**: $32,140 (after applying the phase-in rules and the $400"
+        },
+        {
+          "id": "REFUSE-02",
+          "domain": "NEEDS_FACTS Refusals",
+          "kind": "needs_facts",
+          "expected": "NEEDS_FACTS (reasonable_comp_floor)",
+          "passed": true,
+          "latency_ms": 3364,
+          "tools_used": [
+            "calc_scorp_comp"
+          ],
+          "error": "",
+          "reply_excerpt": "To optimize the S-Corp W-2 salary for a Single non-SSTB LLC owner with a $260,000 net business profit before owner salary for tax year 2026, we need to provide the **reasonable_comp_floor**, which is the lowest defensible market replacement salary for the owner's services. This is a required input for the optimization process.\n\n### Required Input:\n- **reasonable_comp_floor**: The lowest defensible"
+        },
+        {
+          "id": "REFUSE-03",
+          "domain": "NEEDS_FACTS Refusals",
+          "kind": "needs_facts",
+          "expected": "NEEDS_FACTS (mortgage_acquisition_debt)",
+          "passed": true,
+          "latency_ms": 2415,
+          "tools_used": [
+            "calc_tax1040"
+          ],
+          "error": "",
+          "reply_excerpt": "To compute the exact 2026 federal ordinary income tax for a Single filer with $320,000 AGI, $10,000 SALT, and $42,000 in home mortgage interest, we need to provide the **mortgage_acquisition_debt** (average mortgage principal balance) to verify the **IRC \u00a7 163(h)(3)(F)** mortgage interest cap. This is required to ensure the mortgage interest deduction is within the $750,000 ($375,000 MFS) cap.\n\nPl"
+        }
+      ]
+    }
+  }
+}

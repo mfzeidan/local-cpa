@@ -71,7 +71,7 @@ from .setup_wizard import configure_mcp_client, run_doctor
 from .pdf_intake import PdfIntakeDependencyError, import_bank_pdf
 from .receipt_ocr import DEFAULT_OLLAMA_URL, ocr_receipt
 from .receipts import attach_receipt, list_receipts, match_receipts
-from .roll_forward import roll_forward_workspace
+from .roll_forward import roll_forward_workspace, set_prior_year_k1_tieout, verify_prior_year_k1_tieout
 from .smb_chat_tools import seed_demo_workspace
 from .smb_intake import import_bank_csv, import_bank_feed_json, list_import_batches
 from .tax_1099 import compute_1099_nec_worksheet, export_ask_client_sheet
@@ -529,6 +529,19 @@ def main(argv: Optional[List[str]] = None) -> None:
         help="Require an active soft_lock or hard_lock through source fiscal_year_end before rolling forward",
     )
 
+    sp = _add_smb_parser(
+        "k1-tieout",
+        help="Verify (or record) prior-year Schedule K-1 / Schedule L opening equity tie-out ($0.00 check)",
+    )
+    sp.add_argument("slug_pos", nargs="?", default=None, metavar="slug", help="Client workspace slug (optional if --slug is provided)")
+    sp.add_argument("--slug", dest="slug", default=None, help="Client workspace slug")
+    sp.add_argument("--set-ending-equity", default=None, help="Record prior-year filed K-1 / Schedule L ending equity in dollars (e.g. 125000.00)")
+    sp.add_argument("--prior-tax-year", type=int, default=None, help="Prior tax year of the filed K-1 / return")
+    sp.add_argument("--partner-capital-json", default=None, help="Optional JSON object mapping partner/shareholder name -> ending capital dollars")
+    sp.add_argument("--reference", default="", help="Optional reference note (e.g. 'TY2025 Form 1065 Sch L')")
+    sp.add_argument("--actor", default="cpa", help="CPA actor name recorded on update")
+    sp.add_argument("--tax-year", type=int, default=None, help="Tax year to verify (defaults to workspace tax_year)")
+
     for status_alias in ("status", "workspace"):
         sp = _add_smb_parser(
             status_alias,
@@ -878,6 +891,21 @@ def main(argv: Optional[List[str]] = None) -> None:
                 require_closed=bool(args.require_closed),
                 data_dir=ddir,
             )
+        elif sc == "k1-tieout":
+            slug = _resolve_slug_arg(p, args)
+            if args.set_ending_equity is not None:
+                breakdown = json.loads(args.partner_capital_json) if args.partner_capital_json else None
+                res = set_prior_year_k1_tieout(
+                    slug,
+                    ending_equity_dollars=args.set_ending_equity,
+                    prior_tax_year=args.prior_tax_year,
+                    partner_capital_breakdown=breakdown,
+                    k1_reference=args.reference,
+                    actor=args.actor,
+                    data_dir=ddir,
+                )
+            else:
+                res = verify_prior_year_k1_tieout(slug, tax_year=args.tax_year, data_dir=ddir)
         elif sc in ("list-clients", "list-workspaces"):
             res = list_workspaces(data_dir=ddir)
         elif sc == "seed-demo":

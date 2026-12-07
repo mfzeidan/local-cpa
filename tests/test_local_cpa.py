@@ -259,7 +259,7 @@ class TestCalculatorsAndEdgeCases(unittest.TestCase):
         ])
         self.assertFalse(bad["balanced"])
         self.assertGreaterEqual(len(bad["warnings"]), 2)
-        self.assertEqual(len(TOOL_DEFINITIONS), 23)
+        self.assertEqual(len(TOOL_DEFINITIONS), 27)
         self.assertEqual(dispatch_calc("calc_expr", {"expr": "2 + 2"})["rounded_2"], 4.0)
 
     def test_schedule_se_cap_gains_and_qbi_199a(self):
@@ -563,7 +563,7 @@ class TestMCPAndSecurity(unittest.TestCase):
         self.assertEqual(lines[1]["error"]["code"], -32600)
         self.assertEqual(lines[2]["error"]["code"], -32600)
         self.assertEqual(lines[3]["result"], {})
-        self.assertEqual(len(lines[4]["result"]["tools"]), 38)
+        self.assertEqual(len(lines[4]["result"]["tools"]), 42)
 
     def test_web_security_csrf_host_origin_redirect_proxy_and_bind(self):
         # Low finding: refuse non-loopback bind without explicit flag

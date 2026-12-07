@@ -16,9 +16,11 @@ Creates a fresh target-year client workspace from a verified prior-year workspac
 """
 from __future__ import annotations
 
+import json
 import re
 import shutil
 import sqlite3
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -29,6 +31,7 @@ from .ledger import (
     validate_iso_date,
     verify_chain,
 )
+from .primitives import D, fmt_money, r2, strict_int
 from .reports import balance_sheet
 from .schema_smb import (
     ensure_smb_schema,
@@ -683,6 +686,18 @@ def roll_forward_workspace(
             ("rolled_forward_at", now),
             ("rolled_forward_by", actor_clean),
         ]
+        # Auto-record prior-year K-1 ending equity tie-out benchmark for pass-through entities
+        if canonical_template_name(template) in ("s-corp-1120s", "partnership-1065"):
+            prior_end_eq_cents = int(src_bs.get("total_equity_cents", 0))
+            provenance.extend(
+                [
+                    ("prior_year_k1_ending_equity_cents", str(prior_end_eq_cents)),
+                    ("prior_year_k1_tax_year", str(src_tax_year)),
+                    ("prior_year_k1_reference", f"ROLLFWD:{clean_src_slug}:{src_tax_year}"),
+                    ("prior_year_k1_recorded_at", now),
+                    ("prior_year_k1_recorded_by", actor_clean),
+                ]
+            )
         for k, v in provenance:
             tgt_con.execute(
                 "INSERT OR REPLACE INTO ext_meta(key, value) VALUES (?, ?)",
@@ -752,4 +767,196 @@ def roll_forward_workspace(
         "chain_valid": bool(tgt_chain.get("valid")),
         "head_hash": str(tgt_chain.get("head_hash", "")),
         "actor": actor_clean,
+    }
+
+
+# ---------------- Prior-Year K-1 / Opening Capital Account Tie-Out ----------------
+
+_PASSTHROUGH_TEMPLATES = frozenset({"s-corp-1120s", "partnership-1065"})
+
+
+def _fmt_cents_local(cents: int) -> str:
+    return fmt_money(Decimal(int(cents)) / Decimal("100"))
+
+
+def set_prior_year_k1_tieout(
+    slug: str,
+    *,
+    ending_equity_cents: Optional[int] = None,
+    ending_equity_dollars: Optional[Any] = None,
+    prior_tax_year: Optional[int] = None,
+    partner_capital_breakdown: Optional[Dict[str, Any]] = None,
+    k1_reference: str = "",
+    actor: str = "cpa",
+    data_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """
+    Record the filed prior-year Schedule K-1 / Schedule L ending equity/capital figure
+    in `ext_meta` for a workspace and immediately return the deterministic opening-equity
+    tie-out verification result (`$0.00` variance check).
+    """
+    clean_slug = validate_workspace_slug(slug)
+    ws = get_workspace(clean_slug, data_dir=data_dir)
+    actor_clean = str(actor or "").strip() or "cpa"
+
+    if ending_equity_cents is not None and ending_equity_dollars is not None:
+        raise ValueError("Provide either ending_equity_cents or ending_equity_dollars, not both.")
+    if ending_equity_cents is not None:
+        if isinstance(ending_equity_cents, bool) or not isinstance(ending_equity_cents, int):
+            raise ValueError("ending_equity_cents must be an integer.")
+        eq_cents = int(ending_equity_cents)
+    elif ending_equity_dollars is not None:
+        eq_cents = int((r2(D(ending_equity_dollars)) * Decimal("100")).to_integral_value())
+    else:
+        raise ValueError("Provide either ending_equity_cents or ending_equity_dollars.")
+
+    ws_ty = int(ws["tax_year"]) if ws.get("tax_year") is not None else 2026
+    py = strict_int(prior_tax_year, "prior_tax_year") if prior_tax_year is not None else (ws_ty - 1)
+
+    breakdown_clean: Optional[Dict[str, int]] = None
+    if partner_capital_breakdown is not None:
+        if not isinstance(partner_capital_breakdown, dict) or not partner_capital_breakdown:
+            raise ValueError("partner_capital_breakdown must be a non-empty mapping of partner/shareholder -> dollar amount.")
+        breakdown_clean = {}
+        for k, v in partner_capital_breakdown.items():
+            name = str(k or "").strip()
+            if not name:
+                raise ValueError("Partner/shareholder name in partner_capital_breakdown cannot be empty.")
+            breakdown_clean[name] = int((r2(D(v)) * Decimal("100")).to_integral_value())
+
+    now = _utc_now_iso()
+    con = open_workspace_ledger(clean_slug, data_dir=data_dir)
+    in_tx = False
+    try:
+        ensure_smb_schema(con)
+        con.execute("BEGIN IMMEDIATE")
+        in_tx = True
+        kv = [
+            ("prior_year_k1_ending_equity_cents", str(eq_cents)),
+            ("prior_year_k1_tax_year", str(py)),
+            ("prior_year_k1_reference", str(k1_reference or "").strip()),
+            ("prior_year_k1_recorded_at", now),
+            ("prior_year_k1_recorded_by", actor_clean),
+        ]
+        if breakdown_clean is not None:
+            kv.append(("prior_year_k1_breakdown_json", json.dumps(breakdown_clean, sort_keys=True)))
+        else:
+            con.execute("DELETE FROM ext_meta WHERE key = 'prior_year_k1_breakdown_json'")
+        for k, v in kv:
+            con.execute("INSERT OR REPLACE INTO ext_meta(key, value) VALUES (?, ?)", (k, v))
+        con.execute("COMMIT")
+        in_tx = False
+    except Exception:
+        _safe_rollback(con, in_tx)
+        raise
+    finally:
+        con.close()
+
+    return verify_prior_year_k1_tieout(clean_slug, data_dir=data_dir)
+
+
+def verify_prior_year_k1_tieout(
+    slug: str,
+    *,
+    tax_year: Optional[int] = None,
+    data_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """
+    Strictly read-only verification that a workspace's opening ledger equity (as of fiscal_year_start)
+    ties out to `$0.00` against the recorded prior-year Schedule K-1 / Schedule L ending capital.
+    """
+    clean_slug = validate_workspace_slug(slug)
+    ws = get_workspace(clean_slug, data_dir=data_dir)
+    tpl = canonical_template_name(ws.get("template") or "schedule-c-cash")
+    applicable = tpl in _PASSTHROUGH_TEMPLATES
+    yr = strict_int(tax_year, "tax_year") if tax_year is not None else int(ws.get("tax_year") or 2026)
+    fy_start, _fy_end = get_workspace_fiscal_period(ws, tax_year=yr)
+
+    con = open_workspace_ledger_ro(clean_slug, data_dir=data_dir)
+    try:
+        smb = has_smb_schema(con)
+        meta: Dict[str, str] = {}
+        if smb:
+            rows = con.execute(
+                """
+                SELECT key, value FROM ext_meta
+                WHERE key IN (
+                    'prior_year_k1_ending_equity_cents',
+                    'prior_year_k1_tax_year',
+                    'prior_year_k1_reference',
+                    'prior_year_k1_breakdown_json',
+                    'prior_year_k1_recorded_at',
+                    'prior_year_k1_recorded_by'
+                )
+                """
+            ).fetchall()
+            meta = {str(r["key"]): str(r["value"]) for r in rows}
+
+        # Opening equity on fiscal_year_start: net credit balance across all EQUITY / FUND_BALANCE accounts
+        # posted on or before fiscal_year_start.
+        opening_eq_cents = int(
+            con.execute(
+                """
+                SELECT COALESCE(SUM(jl.credit_cents - jl.debit_cents), 0)
+                FROM journal_lines jl
+                JOIN journal_entries je ON je.id = jl.entry_id
+                JOIN accounts a ON a.code = jl.account_code
+                WHERE a.acct_type IN ('EQUITY', 'FUND_BALANCE')
+                  AND je.entry_date <= ?
+                """,
+                (fy_start,),
+            ).fetchone()[0]
+        )
+    finally:
+        con.close()
+
+    raw_k1_cents = meta.get("prior_year_k1_ending_equity_cents")
+    configured = raw_k1_cents is not None and raw_k1_cents.strip() != ""
+    k1_cents: Optional[int] = int(raw_k1_cents) if configured else None
+
+    breakdown_cents: Optional[Dict[str, int]] = None
+    breakdown_sum_cents: Optional[int] = None
+    breakdown_reconciles: Optional[bool] = None
+    if meta.get("prior_year_k1_breakdown_json"):
+        try:
+            parsed = json.loads(meta["prior_year_k1_breakdown_json"])
+            if isinstance(parsed, dict):
+                breakdown_cents = {str(k): int(v) for k, v in parsed.items()}
+                breakdown_sum_cents = sum(breakdown_cents.values())
+                if k1_cents is not None:
+                    breakdown_reconciles = breakdown_sum_cents == k1_cents
+        except Exception:
+            breakdown_cents = None
+
+    variance_cents: Optional[int] = None
+    tied_out: Optional[bool] = None
+    if configured and k1_cents is not None:
+        variance_cents = opening_eq_cents - k1_cents
+        tied_out = (variance_cents == 0) and (breakdown_reconciles is not False)
+        status = "TIED_OUT" if tied_out else "VARIANCE_DETECTED"
+    elif applicable:
+        status = "UNCONFIGURED_PASSTHROUGH"
+    else:
+        status = "NOT_APPLICABLE"
+
+    return {
+        "slug": clean_slug,
+        "entity_template": tpl,
+        "applicable": applicable,
+        "configured": configured,
+        "tax_year": yr,
+        "fiscal_year_start": fy_start,
+        "prior_year_k1_tax_year": int(meta["prior_year_k1_tax_year"]) if meta.get("prior_year_k1_tax_year") else None,
+        "prior_year_k1_reference": meta.get("prior_year_k1_reference", ""),
+        "prior_year_k1_ending_equity_cents": k1_cents,
+        "prior_year_k1_ending_equity_formatted": _fmt_cents_local(k1_cents) if k1_cents is not None else None,
+        "opening_ledger_equity_cents": opening_eq_cents,
+        "opening_ledger_equity_formatted": _fmt_cents_local(opening_eq_cents),
+        "variance_cents": variance_cents,
+        "variance_formatted": _fmt_cents_local(variance_cents) if variance_cents is not None else None,
+        "tied_out": tied_out,
+        "partner_capital_breakdown_cents": breakdown_cents,
+        "partner_capital_breakdown_sum_cents": breakdown_sum_cents,
+        "partner_capital_breakdown_reconciles": breakdown_reconciles,
+        "status": status,
     }

@@ -699,7 +699,7 @@ class TestM8SeedDemoHTTPAndStrictCSP(unittest.TestCase):
         from local_cpa.web import _openai_tool_schemas, _select_institutional_tools
 
         all_tools = _openai_tool_schemas(allow_ledger_writes=False)
-        self.assertEqual(len(all_tools), 32)
+        self.assertEqual(len(all_tools), 36)
 
         # 1. Verify all 7 Institutional demo chip prompts select the exact target calculator(s) in <= 10 compact tools
         demo_cases = [

@@ -199,6 +199,10 @@ CALC_EXAMPLES: Dict[str, Dict[str, Any]] = {
     "calc_schedule_se": {"net_schedule_c_profit": 140000, "w2_ss_wages": 80000, "year": 2026, "status": "single"},
     "calc_cap_gains": {"ordinary_taxable_income": 90000, "preferential_income": 60000, "year": 2026, "status": "mfj", "magi": 280000},
     "calc_qbi_199a": {"qbi": 180000, "taxable_income_before_qbi": 230000, "w2_wages": 60000, "ubia": 100000, "is_sstb": False, "year": 2026, "status": "single"},
+    "calc_scorp_comp": {"net_business_profit_before_salary": 300000, "year": 2026, "status": "mfj", "reasonable_comp_floor": 110000, "is_sstb": False, "health_insurance_premiums": 18000, "want_solo_401k": True},
+    "calc_scorp_basis": {"beginning_stock_basis": 25000, "income_items": 10000, "distributions": 20000, "nondeductible_expenses": 3000, "current_year_losses": {"ordinary_loss": 40000}, "beginning_debt_basis": 15000, "bank_guaranteed_loans": 50000},
+    "calc_marginal_cliffs": {"agi": 525000, "year": 2026, "status": "mfj", "salt_paid": 45000, "itemized_other": 22000, "charitable_cash": 6000, "pretax_ira_balance": 25000},
+    "calc_estimated_penalty": {"current_year_tax": 48000, "prior_year_tax": 40000, "prior_year_agi": 220000, "status": "mfj", "year": 2026, "total_withholding": 16000, "as_of_date": "2026-12-15"},
     "calc_audit_sample": {"book_value": 2500000, "tolerable_misstatement": 125000, "confidence_level": 95, "findings": [{"book_value": 10000, "audit_value": 8500}]},
     "calc_inventory": {"layers": [{"units": 100, "unit_cost": 40}, {"units": 150, "unit_cost": 50}], "units_sold": 140, "method": "fifo", "nrv_per_unit": 48},
     "calc_payroll_je": {"gross_wages": 5000, "federal_withholding": 650, "state_withholding": 200, "ytd_wages_prior": 2000, "suta_rate": "2.7%", "year": 2026},
@@ -298,10 +302,74 @@ _INSTITUTIONAL_TOOL_KEYWORDS: Dict[str, tuple[str, ...]] = {
         "head of household",
         "bracket",
         "federal income tax",
+        "senior deduction",
+        "age 65",
+        "charitable",
+        "section 68",
+        "irc 68",
     ),
     "calc_schedule_se": ("schedule se", "self-employment", "se tax", "oasdi", "92.35", "8959", "additional medicare", "schedule c"),
     "calc_cap_gains": ("capital gain", "ltcg", "qualified dividend", "8960", "niit", "3.8%", "1(h)", "preferential"),
     "calc_qbi_199a": ("199a", "qbi", "qualified business", "sstb", "ubia", "w-2 wage"),
+    "calc_scorp_comp": (
+        "s-corp",
+        "s corp",
+        "reasonable comp",
+        "reasonable salary",
+        "solo 401k",
+        "solo 401(k)",
+        "401(k)",
+        "2% shareholder",
+        "box 5",
+        "1120-s",
+        "2/7",
+        "officer salary",
+    ),
+    "calc_scorp_basis": (
+        "7203",
+        "form 7203",
+        "stock basis",
+        "debt basis",
+        "s-corp basis",
+        "s corp basis",
+        "1366",
+        "1367",
+        "1368",
+        "suspended loss",
+        "bank-guaranteed",
+        "guaranteed loan",
+        "1.1367-1(g)",
+    ),
+    "calc_marginal_cliffs": (
+        "marginal rate",
+        "emtr",
+        "effective marginal",
+        "salt torpedo",
+        "salt phaseout",
+        "year-end",
+        "year end",
+        "dec 31",
+        "december 31",
+        "aca cliff",
+        "400% fpl",
+        "backdoor roth",
+        "pro-rata",
+        "cliff",
+        "deferral",
+    ),
+    "calc_estimated_penalty": (
+        "2210",
+        "form 2210",
+        "6654",
+        "underpayment",
+        "estimated tax penalty",
+        "estimated penalty",
+        "withholding cure",
+        "bonus withholding",
+        "safe harbor",
+        "1040-es",
+        "6621",
+    ),
     "calc_bank_recon": ("bank recon", "reconcil", "deposit in transit", "outstanding check", "nsf", "book balance", "bank balance"),
     "calc_audit_sample": ("530", "mus", "monetary unit", "audit sampl", "tolerable misstatement", "tainting", "sampling interval", "upper misstatement"),
     "audit_bank_csv": ("csv", "bank statement", "tie-out", "tie out"),
@@ -507,14 +575,46 @@ def run_local_llm_chat(
             if isinstance(h.get("content"), str)
         )
         tools = _select_institutional_tools(f"{hist_tail}\n{user_message}", all_inst_tools, max_tools=10)
-        # Nudge small models (4B-8B) when Form 1040 / ordinary-income bracket tax is routed
-        # so they invoke `calc_tax1040` instead of attempting mental bracket arithmetic.
-        if tools and tools[0].get("function", {}).get("name") == "calc_tax1040":
+        # Nudge local models (4B-35B) when a federal tax calculator is top-ranked so they
+        # pass raw statutory inputs to the deterministic engine instead of attempting stale mental tax math.
+        _TAX_ROUTING_TOOLS = {
+            "calc_tax1040": (
+                "For Form 1040 / ordinary tax calculations, you MUST call `calc_tax1040` first. "
+                "When AGI is given, pass `agi` and raw inputs (`year`, `status`, `salt_paid`, `itemized_other`, "
+                "`charitable_cash`, `seniors_65_plus`, `mortgage_interest`, `mortgage_acquisition_debt`, `apply_irc_68`) "
+                "directly — NEVER pre-compute taxable income or standard deductions from memory."
+            ),
+            "calc_scorp_comp": (
+                "For S-Corp salary, Solo 401(k), >2% health insurance Box 5, or Sole Prop comparison, you MUST call "
+                "`calc_scorp_comp` first with raw inputs. NEVER invent `reasonable_comp_floor` or `is_sstb` if omitted."
+            ),
+            "calc_scorp_basis": (
+                "For Form 7203 S-Corp stock/debt basis, debt restoration, loan repayments, or suspended losses, "
+                "you MUST call `calc_scorp_basis` first. Put existing loan face value in `debt_face_value` (not `new_direct_shareholder_loans`)."
+            ),
+            "calc_marginal_cliffs": (
+                "For year-end effective marginal tax rate (EMTR), SALT phaseout torpedo, $10k deferral savings, "
+                "or ACA 400% FPL cliff questions, you MUST call `calc_marginal_cliffs` first with `agi`, `year`, `status`, "
+                "and any `salt_paid`, `itemized_other`, `charitable_cash`, `aca_marketplace_plan`, `household_size`."
+            ),
+            "calc_estimated_penalty": (
+                "For Form 2210 / IRC § 6654 estimated tax underpayment penalty or December W-2/IRA withholding cure, "
+                "you MUST call `calc_estimated_penalty` first with `current_year_tax`, `prior_year_tax`, `prior_year_agi`, "
+                "`total_withholding`, `estimated_payments`, and `as_of_date`."
+            ),
+            "calc_qbi_199a": (
+                "For IRC § 199A QBI deduction, you MUST call `calc_qbi_199a` first. NEVER invent `is_sstb` if the prompt omits it."
+            ),
+            "calc_cap_gains": (
+                "For LTCG / Qualified Dividends + 3.8% NIIT, you MUST call `calc_cap_gains` first and pass `magi` whenever given."
+            ),
+        }
+        top_tool_name = tools[0].get("function", {}).get("name") if tools else None
+        if top_tool_name in _TAX_ROUTING_TOOLS:
             nudge = (
-                "\n\nMANDATORY TOOL ROUTING: For Form 1040, Taxable Income, or ordinary-income "
-                "bracket tax calculations, you MUST call `calc_tax1040` first with the exact "
-                "`taxable_income` (or `agi`), `year`, and `status` (`single`, `mfj`, `hoh`, `mfs`). "
-                "NEVER compute federal tax brackets from memory."
+                "\n\nMANDATORY TOOL ROUTING: "
+                + _TAX_ROUTING_TOOLS[top_tool_name]
+                + " NEVER compute federal tax brackets, phaseouts, or penalties from memory."
             )
             if "MANDATORY TOOL ROUTING" not in (sys_prompt or ""):
                 sys_prompt = (sys_prompt or "") + nudge

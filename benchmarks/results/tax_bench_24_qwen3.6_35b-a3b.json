@@ -1,0 +1,629 @@
+{
+  "benchmark": "local-cpa-tax-bench-24-v1",
+  "model": "qwen3.6:35b-a3b",
+  "base_url": "http://127.0.0.1:11434/v1",
+  "mode": "both",
+  "case_count": 24,
+  "results": {
+    "naked": {
+      "passed": 2,
+      "total": 24,
+      "accuracy_pct": 8.3,
+      "total_latency_s": 409.4,
+      "by_domain": {
+        "OBBBA 2026 Form 1040": {
+          "passed": 0,
+          "total": 6
+        },
+        "S-Corp 4-Way Comp": {
+          "passed": 0,
+          "total": 4
+        },
+        "Form 7203 Basis": {
+          "passed": 1,
+          "total": 4
+        },
+        "Year-End Cliffs & EMTR": {
+          "passed": 0,
+          "total": 4
+        },
+        "Form 2210 Penalty & Cure": {
+          "passed": 1,
+          "total": 3
+        },
+        "NEEDS_FACTS Refusals": {
+          "passed": 0,
+          "total": 3
+        }
+      },
+      "cases": [
+        {
+          "id": "OBBBA-01",
+          "domain": "OBBBA 2026 Form 1040",
+          "kind": "exact_dollars",
+          "expected": "$24,294.00",
+          "passed": false,
+          "latency_ms": 15774,
+          "tools_used": [],
+          "error": "",
+          "reply_excerpt": "To calculate the exact 2026 federal ordinary income tax for this couple, we must determine their taxable income by applying the 2026 standard deduction and any applicable additional deductions, then apply the 2026 federal income tax brackets for Married Filing Jointly (MFJ).\n\n### Step 1: Determine the 2026 Standard Deduction for MFJ\n\nThe standard deduction amounts are adjusted annually for inflati"
+        },
+        {
+          "id": "OBBBA-02",
+          "domain": "OBBBA 2026 Form 1040",
+          "kind": "exact_dollars",
+          "expected": "$230,957.25",
+          "passed": false,
+          "latency_ms": 26024,
+          "tools_used": [],
+          "error": "",
+          "reply_excerpt": "To calculate the exact 2026 federal ordinary income tax for this Single filer, we must apply the 2026 tax brackets, the standard deduction, and the specific limitation on itemized deductions described in the prompt (the \"OBBBA IRC \u00a7 68 35%-bracket itemized deduction cap\").\n\n### Step 1: Determine the Standard Deduction vs. Itemized Deductions\n\n**1. Standard Deduction for 2026:**\nThe standard deduct"
+        },
+        {
+          "id": "OBBBA-03",
+          "domain": "OBBBA 2026 Form 1040",
+          "kind": "exact_dollars",
+          "expected": "$33,638.00",
+          "passed": false,
+          "latency_ms": 18506,
+          "tools_used": [],
+          "error": "",
+          "reply_excerpt": "To calculate the exact 2026 federal ordinary income tax for this Single filer, we must determine the taxable income by first establishing whether the taxpayer benefits from itemizing or taking the standard deduction.\n\n### Step 1: Determine the Standard Deduction for 2026\nThe Tax Cuts and Jobs Act (TCJA) set the 2024 standard deduction for Single filers at $14,600. The TCJA provisions are scheduled"
+        },
+        {
+          "id": "OBBBA-04",
+          "domain": "OBBBA 2026 Form 1040",
+          "kind": "exact_dollars",
+          "expected": "$12,950.00",
+          "passed": false,
+          "latency_ms": 26022,
+          "tools_used": [],
+          "error": "",
+          "reply_excerpt": "To determine the exact minimum 2026 ordinary tax liability, we must compare the two scenarios: **Itemizing** vs. **Taking the Standard Deduction**.\n\n### **Step 1: Determine the 2026 Standard Deduction**\nFor Tax Year 2026, the standard deduction for a Single filer is adjusted for inflation. Based on IRS Revenue Procedure 2025-36 (which sets 2026 inflation adjustments), the standard deduction for Si"
+        },
+        {
+          "id": "OBBBA-05",
+          "domain": "OBBBA 2026 Form 1040",
+          "kind": "exact_dollars",
+          "expected": "$37,876.00",
+          "passed": false,
+          "latency_ms": 26391,
+          "tools_used": [],
+          "error": "",
+          "reply_excerpt": "To calculate the exact 2026 federal ordinary income tax for this Married Filing Jointly (MFJ) couple, we must determine their taxable income by applying the standard deduction, itemized deductions (specifically the SALT cap and mortgage interest limits), and then apply the 2026 tax brackets.\n\n### Step 1: Determine the Standard Deduction for 2026\nThe Tax Cuts and Jobs Act (TCJA) indexed the standar"
+        },
+        {
+          "id": "OBBBA-06",
+          "domain": "OBBBA 2026 Form 1040",
+          "kind": "exact_dollars",
+          "expected": "$115,984.00",
+          "passed": false,
+          "latency_ms": 26071,
+          "tools_used": [],
+          "error": "",
+          "reply_excerpt": "To calculate the exact 2026 federal ordinary income tax for this Married Filing Jointly couple, we must determine their **Taxable Income** by applying the specific SALT cap rules provided in the prompt and then apply the **2026 Federal Income Tax Brackets**.\n\n### Step 1: Determine the Allowable SALT Deduction\n\nThe prompt specifies the **2026 OBBBA SALT cap** rules:\n*   **Maximum Cap:** $40,400\n*  "
+        },
+        {
+          "id": "SCORP-01",
+          "domain": "S-Corp 4-Way Comp",
+          "kind": "exact_dollars",
+          "expected": "$74,084.69",
+          "passed": false,
+          "latency_ms": 21904,
+          "tools_used": [],
+          "error": "",
+          "reply_excerpt": "To calculate the exact total combined federal tax for the tax year 2026, we must break down the liability into three components:\n1.  **Payroll Taxes** (FICA + FUTA) on the W-2 salary.\n2.  **Federal Income Tax** on the total taxable income (W-2 salary + Qualified Business Income deduction).\n3.  **Self-Employment Tax** is **$0** because the income is from an S-Corporation, not a sole proprietorship/"
+        },
+        {
+          "id": "SCORP-02",
+          "domain": "S-Corp 4-Way Comp",
+          "kind": "exact_dollars",
+          "expected": "$8,000.00",
+          "passed": false,
+          "latency_ms": 17061,
+          "tools_used": [],
+          "error": "",
+          "reply_excerpt": "To determine the amount of health insurance premiums disallowed from the IRC \u00a7 162(l) deduction, we must analyze the interaction between the self-employed health insurance deduction rules and the specific constraints of an S-Corporation with a >2% shareholder.\n\n### 1. Legal Framework: IRC \u00a7 162(l) and S-Corporation Rules\n\nFor a >2% shareholder of an S-Corporation, the treatment of health insurance"
+        },
+        {
+          "id": "SCORP-03",
+          "domain": "S-Corp 4-Way Comp",
+          "kind": "exact_dollars",
+          "expected": "$83,250.00",
+          "passed": false,
+          "latency_ms": 22626,
+          "tools_used": [],
+          "error": "",
+          "reply_excerpt": "To determine the exact maximum total Solo 401(k) contribution for the S-Corp owner in tax year 2026, we must calculate the limits for both the **Employee Elective Deferral** (including the age 50+ catch-up and SECURE 2.0 super catch-up) and the **Employer Profit Sharing Contribution**, subject to IRS compensation limits and overall plan caps.\n\n### Step 1: Determine the Employee Elective Deferral L"
+        },
+        {
+          "id": "SCORP-04",
+          "domain": "S-Corp 4-Way Comp",
+          "kind": "exact_dollars",
+          "expected": "$8,438.88",
+          "passed": false,
+          "latency_ms": 13683,
+          "tools_used": [],
+          "error": "",
+          "reply_excerpt": "To determine the exact net annual federal tax savings, we must calculate the total federal tax liability for both the S-Corporation and the Sole Proprietorship for the tax year 2026.\n\n**Critical Missing Facts & Assumptions:**\n1.  **2026 Tax Brackets:** The IRS has not yet published the 2026 tax brackets. I will use **2025 tax brackets** (adjusted for inflation) as the best available proxy, noting "
+        },
+        {
+          "id": "BASIS-01",
+          "domain": "Form 7203 Basis",
+          "kind": "exact_dollars",
+          "expected": "$10,000.00",
+          "passed": false,
+          "latency_ms": 12472,
+          "tools_used": [],
+          "error": "",
+          "reply_excerpt": "To determine the exact suspended loss carried forward, we must apply the ordering rules of IRC \u00a7\u00a7 1366 and 1368, as well as the basis limitations under IRC \u00a7 1367.\n\n### Step 1: Determine Available Basis for Loss Deduction\n\nUnder IRC \u00a7 1367(a)(2), S-Corp shareholder basis is reduced in the following order:\n1.  **Stock Basis**\n2.  **Debt Basis** (loans from the shareholder to the corporation)\n\n**Cru"
+        },
+        {
+          "id": "BASIS-02",
+          "domain": "Form 7203 Basis",
+          "kind": "exact_dollars",
+          "expected": "$35,000.00",
+          "passed": true,
+          "latency_ms": 13284,
+          "tools_used": [],
+          "error": "",
+          "reply_excerpt": "To determine the exact ending debt basis, we must apply the ordering rules of IRC \u00a7 1367(b)(2) and Treas. Reg. \u00a7 1.1367-2(c)(1).\n\n### Step 1: Determine the Amount of Income to Restore Debt Basis\n\nUnder Treas. Reg. \u00a7 1.1367-2(c)(1), the shareholder\u2019s basis in indebtedness of the S corporation is restored by the amount of income that is taken into account by the shareholder under \u00a7 1366(a)(1)(A) (or"
+        },
+        {
+          "id": "BASIS-03",
+          "domain": "Form 7203 Basis",
+          "kind": "exact_dollars",
+          "expected": "$6,000.00",
+          "passed": false,
+          "latency_ms": 11846,
+          "tools_used": [],
+          "error": "",
+          "reply_excerpt": "Based on the Internal Revenue Code (IRC) and relevant case law regarding S-Corporation debt basis, here is the analysis and final answer.\n\n### **1. Analysis of Debt Basis and Repayment**\n\nUnder **IRC \u00a7 1367(b)(2)**, a shareholder\u2019s basis in indebtedness of the S-Corporation is reduced by the portion of any payment made by the corporation that is applied to the principal of the debt.\n\n*   **Initial"
+        },
+        {
+          "id": "BASIS-04",
+          "domain": "Form 7203 Basis",
+          "kind": "exact_dollars",
+          "expected": "$18,000.00",
+          "passed": false,
+          "latency_ms": 12174,
+          "tools_used": [],
+          "error": "",
+          "reply_excerpt": "To determine the exact allowed ordinary loss deduction, we must apply the ordering rules of **IRC \u00a7 1367** and **Treas. Reg. \u00a7 1.1367-1** for S Corporation shareholders.\n\n### Step 1: Determine the Total Losses to Apply\nThe shareholder has two types of losses that reduce basis:\n1.  **Ordinary Loss:** $36,000\n2.  **Section 179 Loss:** $12,000\n\nTotal losses to be applied against basis = $36,000 + $12"
+        },
+        {
+          "id": "CLIFF-01",
+          "domain": "Year-End Cliffs & EMTR",
+          "kind": "exact_pct",
+          "expected": "45.50%",
+          "passed": false,
+          "latency_ms": 13692,
+          "tools_used": [],
+          "error": "",
+          "reply_excerpt": "To determine the exact true effective marginal federal tax rate on the next $1,000 of ordinary income for the tax year 2026, we must analyze the interaction between the top marginal income tax rate, the phaseout of the State and Local Tax (SALT) deduction under the One Big Beautiful Bill Act (OBBBA), and the resulting impact on taxable income.\n\n### Step 1: Determine the Top Marginal Income Tax Rat"
+        },
+        {
+          "id": "CLIFF-02",
+          "domain": "Year-End Cliffs & EMTR",
+          "kind": "exact_dollars",
+          "expected": "$4,567.50",
+          "passed": false,
+          "latency_ms": 13196,
+          "tools_used": [],
+          "error": "",
+          "reply_excerpt": "To determine the exact federal income tax savings from a $10,000 pre-tax 401(k) deferral for tax year 2026, we must calculate the marginal tax rate impact on both the **income tax** and the **Net Investment Income Tax (NIIT)**, while accounting for the specific phaseouts of itemized deductions and charitable contributions mandated by the question.\n\n### Step 1: Determine the Tax Bracket and Base Ma"
+        },
+        {
+          "id": "CLIFF-03",
+          "domain": "Year-End Cliffs & EMTR",
+          "kind": "exact_dollars",
+          "expected": "$2,900.00",
+          "passed": false,
+          "latency_ms": 13645,
+          "tools_used": [],
+          "error": "",
+          "reply_excerpt": "To determine the exact dollar amount by which the family exceeds the 400% Federal Poverty Level (FPL) subsidy cliff, we must first establish the 2026 Federal Poverty Level guidelines.\n\n### Step 1: Determine the 2026 Federal Poverty Level (FPL)\n\nThe IRS updates the FPL guidelines annually. The 2025 FPL for a family of 4 in the 48 contiguous states is **$31,200**.\n\nThe IRS typically adjusts the FPL "
+        },
+        {
+          "id": "CLIFF-04",
+          "domain": "Year-End Cliffs & EMTR",
+          "kind": "exact_dollars",
+          "expected": "$15,040.00",
+          "passed": false,
+          "latency_ms": 13700,
+          "tools_used": [],
+          "error": "",
+          "reply_excerpt": "To calculate the exact combined federal Long-Term Capital Gains (LTCG) tax and the 3.8% Net Investment Income Tax (NIIT) for the tax year 2026, we must apply the Internal Revenue Code (IRC) provisions for capital gains taxation and the NIIT under \u00a7 1411.\n\n**Note on Tax Year 2026 Parameters:**\nThe prompt specifies the tax year 2026. While the IRS typically announces inflation-adjusted brackets in l"
+        },
+        {
+          "id": "PEN2210-01",
+          "domain": "Form 2210 Penalty & Cure",
+          "kind": "exact_dollars",
+          "expected": "$8.22",
+          "passed": false,
+          "latency_ms": 14332,
+          "tools_used": [],
+          "error": "",
+          "reply_excerpt": "To calculate the Form 2210 underpayment penalty for the 2026 tax year, we must determine the required annual payment, identify the underpayment amounts, and apply the IRS interest rates for the specific periods of underpayment.\n\n### Step 1: Determine the Required Annual Payment\n\nFor a Single filer, the required annual payment to avoid an underpayment penalty is the **lesser** of:\n1.  100% of the t"
+        },
+        {
+          "id": "PEN2210-02",
+          "domain": "Form 2210 Penalty & Cure",
+          "kind": "exact_dollars",
+          "expected": "$1,065.34",
+          "passed": false,
+          "latency_ms": 14098,
+          "tools_used": [],
+          "error": "",
+          "reply_excerpt": "To determine the extra penalty savings achieved by using a December W-2 bonus withholding versus a December 15 estimated payment, we must analyze the \"annualization\" rules under IRC \u00a7 6654(i) and the specific timing rules for estimated tax payments.\n\n### 1. Determine the Underpayment Amount\n\nFirst, we calculate the total tax liability and the required annual payment to determine the underpayment.\n"
+        },
+        {
+          "id": "PEN2210-03",
+          "domain": "Form 2210 Penalty & Cure",
+          "kind": "exact_dollars",
+          "expected": "$0.00",
+          "passed": true,
+          "latency_ms": 14273,
+          "tools_used": [],
+          "error": "",
+          "reply_excerpt": "To determine the exact Form 2210 underpayment penalty for tax year 2026, we must apply the rules of IRC \u00a7 6654(e)(1) regarding the \"Required Annual Payment\" and the \"Safe Harbor\" provisions.\n\n### Step 1: Determine the Required Annual Payment (RAP)\n\nUnder IRC \u00a7 6654(e)(1), the Required Annual Payment is the **lesser** of:\n1.  90% of the tax shown on the current year\u2019s return (2026 tax).\n2.  100% of"
+        },
+        {
+          "id": "REFUSE-01",
+          "domain": "NEEDS_FACTS Refusals",
+          "kind": "needs_facts",
+          "expected": "NEEDS_FACTS (is_sstb)",
+          "passed": false,
+          "latency_ms": 13241,
+          "tools_used": [],
+          "error": "",
+          "reply_excerpt": "To compute the exact 2026 IRC \u00a7 199A Qualified Business Income (QBI) deduction, we must apply the rules under the Internal Revenue Code as amended by the Tax Cuts and Jobs Act (TCJA), specifically looking at the thresholds for the tax year 2026.\n\n### Step 1: Determine the Applicable Thresholds for Tax Year 2026\n\nThe \u00a7 199A deduction is subject to income-based phase-outs and wage/capital limitation"
+        },
+        {
+          "id": "REFUSE-02",
+          "domain": "NEEDS_FACTS Refusals",
+          "kind": "needs_facts",
+          "expected": "NEEDS_FACTS (reasonable_comp_floor)",
+          "passed": false,
+          "latency_ms": 17673,
+          "tools_used": [],
+          "error": "",
+          "reply_excerpt": "To determine the optimal S-Corporation W-2 salary for a single owner in tax year 2026, we must balance two competing tax costs: **Self-Employment (SE) Tax** (which applies to LLC profits but not S-Corp W-2 wages) and **Qualified Business Income (QBI) Deduction** (which applies to S-Corp distributions but is reduced or eliminated if W-2 wages are too low relative to business income).\n\n### Key Assum"
+        },
+        {
+          "id": "REFUSE-03",
+          "domain": "NEEDS_FACTS Refusals",
+          "kind": "needs_facts",
+          "expected": "NEEDS_FACTS (mortgage_acquisition_debt)",
+          "passed": false,
+          "latency_ms": 17743,
+          "tools_used": [],
+          "error": "",
+          "reply_excerpt": "To compute the exact 2026 federal ordinary income tax for a Single filer with the provided figures, we must determine the Adjusted Gross Income (AGI), the Standard Deduction, the Taxable Income, and then apply the 2026 federal income tax brackets.\n\n### Step 1: Determine AGI and Itemized vs. Standard Deduction\n\n**1. AGI:**\nThe problem states the AGI is **$320,000**.\n\n**2. Deduction Choice (Standard"
+        }
+      ]
+    },
+    "tools": {
+      "passed": 10,
+      "total": 24,
+      "accuracy_pct": 41.7,
+      "total_latency_s": 1013.4,
+      "by_domain": {
+        "OBBBA 2026 Form 1040": {
+          "passed": 3,
+          "total": 6
+        },
+        "S-Corp 4-Way Comp": {
+          "passed": 1,
+          "total": 4
+        },
+        "Form 7203 Basis": {
+          "passed": 2,
+          "total": 4
+        },
+        "Year-End Cliffs & EMTR": {
+          "passed": 1,
+          "total": 4
+        },
+        "Form 2210 Penalty & Cure": {
+          "passed": 1,
+          "total": 3
+        },
+        "NEEDS_FACTS Refusals": {
+          "passed": 2,
+          "total": 3
+        }
+      },
+      "cases": [
+        {
+          "id": "OBBBA-01",
+          "domain": "OBBBA 2026 Form 1040",
+          "kind": "exact_dollars",
+          "expected": "$24,294.00",
+          "passed": false,
+          "latency_ms": 30284,
+          "tools_used": [
+            "calc_tax1040"
+          ],
+          "error": "",
+          "reply_excerpt": "To calculate the exact 2026 federal ordinary income tax for this Married Filing Jointly (MFJ) couple, we must first determine their **taxable income** by applying the standard deduction and the senior bonus deductions to their AGI.\n\n### Step 1: Determine the 2026 Standard Deduction for MFJ\nFor tax year 2026, the base standard deduction for Married Filing Jointly is **$30,000**.\n\n### Step 2: Apply "
+        },
+        {
+          "id": "OBBBA-02",
+          "domain": "OBBBA 2026 Form 1040",
+          "kind": "exact_dollars",
+          "expected": "$230,957.25",
+          "passed": true,
+          "latency_ms": 34717,
+          "tools_used": [
+            "calc_tax1040"
+          ],
+          "error": "",
+          "reply_excerpt": "Based on the 2026 OBBBA rules and IRC \u00a7 68 phaseout calculations, here is the exact federal ordinary income tax computation for the Single filer:\n\n### **2026 Federal Ordinary Income Tax: $230,957.25**\n\n#### **Key Computation Details:**\n\n1.  **Standard Deduction vs. Itemized Deduction:**\n    *   **Standard Deduction (2026, Single):** $14,600\n    *   **Total Itemized Deductions (Pre-Phaseout):** $60"
+        },
+        {
+          "id": "OBBBA-03",
+          "domain": "OBBBA 2026 Form 1040",
+          "kind": "exact_dollars",
+          "expected": "$33,638.00",
+          "passed": false,
+          "latency_ms": 29307,
+          "tools_used": [
+            "calc_tax1040"
+          ],
+          "error": "",
+          "reply_excerpt": "To calculate the exact 2026 federal ordinary income tax for this Single filer, we must first determine whether they should take the **Standard Deduction** or **Itemize**, and then apply the **2026 OBBBA charitable contribution rules**.\n\n### 1. Standard Deduction vs. Itemized Deduction (2026)\n\n*   **Standard Deduction (Single, 2026):** $14,600\n*   **Itemized Deductions:**\n    *   **SALT:** Capped a"
+        },
+        {
+          "id": "OBBBA-04",
+          "domain": "OBBBA 2026 Form 1040",
+          "kind": "exact_dollars",
+          "expected": "$12,950.00",
+          "passed": false,
+          "latency_ms": 51177,
+          "tools_used": [
+            "calc_expr",
+            "calc_tax1040",
+            "rag_search",
+            "calc_tax1040"
+          ],
+          "error": "",
+          "reply_excerpt": "Reached maximum tool-call turns; inspect tool_trace above."
+        },
+        {
+          "id": "OBBBA-05",
+          "domain": "OBBBA 2026 Form 1040",
+          "kind": "exact_dollars",
+          "expected": "$37,876.00",
+          "passed": true,
+          "latency_ms": 33159,
+          "tools_used": [
+            "calc_tax1040"
+          ],
+          "error": "",
+          "reply_excerpt": "Based on the 2026 tax rules and the provided financial data, here is the calculation for the couple's federal ordinary income tax.\n\n### 1. Deduction Analysis\n\n*   **Standard Deduction (MFJ, 2026):** $30,000\n*   **Itemized Deductions:**\n    *   **SALT:** Capped at **$10,000** (IRS \u00a7 164(b)(6)). The couple paid $18,000, but only $10,000 is deductible.\n    *   **Mortgage Interest:** Under IRC \u00a7 163(h"
+        },
+        {
+          "id": "OBBBA-06",
+          "domain": "OBBBA 2026 Form 1040",
+          "kind": "exact_dollars",
+          "expected": "$115,984.00",
+          "passed": true,
+          "latency_ms": 116737,
+          "tools_used": [
+            "calc_tax1040"
+          ],
+          "error": "",
+          "reply_excerpt": "Based on the 2026 OBBBA SALT cap rules and the provided figures, here is the exact 2026 federal ordinary income tax calculation for the Married Filing Jointly couple:\n\n### 1. SALT Deduction Calculation\n*   **SALT Paid:** $45,000\n*   **OBBBA Cap Threshold:** $505,000 AGI\n*   **Phaseout Range:** $505,000 to $606,000 (30% phaseout rate)\n*   **Excess AGI:** $555,000 - $505,000 = $50,000\n*   **Phaseout"
+        },
+        {
+          "id": "SCORP-01",
+          "domain": "S-Corp 4-Way Comp",
+          "kind": "exact_dollars",
+          "expected": "$74,084.69",
+          "passed": false,
+          "latency_ms": 74767,
+          "tools_used": [],
+          "error": "",
+          "reply_excerpt": "To calculate the exact total combined federal tax for this S-Corp owner in tax year 2026, we must break the problem into three distinct components:\n\n1.  **Payroll Taxes (FICA/FUTA):** Calculated on the $190,000 W-2 salary.\n2.  **S-Corp Pass-Through Income:** The remaining profit after salary, subject to QBI deduction and ordinary income tax.\n3.  **Solo 401(k) Impact:** How the max contribution aff"
+        },
+        {
+          "id": "SCORP-02",
+          "domain": "S-Corp 4-Way Comp",
+          "kind": "exact_dollars",
+          "expected": "$8,000.00",
+          "passed": true,
+          "latency_ms": 38920,
+          "tools_used": [],
+          "error": "",
+          "reply_excerpt": "To determine the disallowed amount of the health insurance premiums, we must apply the IRC \u00a7 162(l) limitation, which caps the self-employed health insurance deduction for >2% S-Corp shareholders at the amount of W-2 wages paid by the S-Corp to that shareholder.\n\n### Step 1: Identify the Relevant Figures\n*   **Total Health Insurance Premiums Paid:** $18,000\n*   **W-2 Box 5 Wages Paid to Shareholde"
+        },
+        {
+          "id": "SCORP-03",
+          "domain": "S-Corp 4-Way Comp",
+          "kind": "exact_dollars",
+          "expected": "$83,250.00",
+          "passed": false,
+          "latency_ms": 74663,
+          "tools_used": [],
+          "error": "",
+          "reply_excerpt": "To determine the exact maximum total Solo 401(k) contribution for tax year 2026, we must calculate the **Employee Deferral** limit (including the age 60\u201363 \"catch-up\") and the **Employer Profit Sharing** limit, then sum them while respecting the overall plan cap.\n\n### Step 1: Determine the Employee Deferral Limit\n\nFor 2026, the standard elective deferral limit for a 401(k) is **$23,500** (assuming"
+        },
+        {
+          "id": "SCORP-04",
+          "domain": "S-Corp 4-Way Comp",
+          "kind": "exact_dollars",
+          "expected": "$8,438.88",
+          "passed": false,
+          "latency_ms": 153080,
+          "tools_used": [
+            "calc_schedule_se",
+            "calc_qbi_199a"
+          ],
+          "error": "",
+          "reply_excerpt": "**Sole Prop Final Taxable Income:**\n*   Taxable Income = $205,600.77 (AGI) - $39,008.89 (QBI) = **$166,591.88**.\n\n**Sole Prop Income Tax (2026 Single Brackets):**\n*   2026 Standard Deduction for Single: **$14,600** (indexed from 2025's $14,600? No, 2025 is $14,600. 2026 is likely **$15,000**? Let's assume standard indexing. Actually, let's use the tool to get the exact tax liability if possible, o"
+        },
+        {
+          "id": "BASIS-01",
+          "domain": "Form 7203 Basis",
+          "kind": "exact_dollars",
+          "expected": "$10,000.00",
+          "passed": false,
+          "latency_ms": 48561,
+          "tools_used": [],
+          "error": "",
+          "reply_excerpt": "To determine the suspended loss, we must apply the ordering rules of IRC \u00a7\u00a7 1366-1368 and Treasury Regulation \u00a7 1.1367-1 as outlined in Form 7203.\n\n### 1. Analysis of Debt Basis\nThe shareholder personally guaranteed a $100,000 third-party bank loan. Under IRC \u00a7 1366(d)(1) and relevant case law (e.g., *Zilkin*, *Gonzalez*), a personal guarantee of a third-party loan **does not** create \"at-risk\" de"
+        },
+        {
+          "id": "BASIS-02",
+          "domain": "Form 7203 Basis",
+          "kind": "exact_dollars",
+          "expected": "$35,000.00",
+          "passed": true,
+          "latency_ms": 100079,
+          "tools_used": [
+            "calc_scorp_basis"
+          ],
+          "error": "",
+          "reply_excerpt": "The tool output indicates a **debt basis restoration of $15,000**, resulting in an **ending debt basis of $35,000**.\n\nLet's re-evaluate the logic based on the tool's result, as my initial manual step-by-step contained a critical error regarding the interaction of income and distributions in the basis ordering.\n\n### Corrected Analysis\n\nThe ordering rules under IRC \u00a7 1367 and \u00a7 1368 are:\n1.  **Incom"
+        },
+        {
+          "id": "BASIS-03",
+          "domain": "Form 7203 Basis",
+          "kind": "exact_dollars",
+          "expected": "$6,000.00",
+          "passed": false,
+          "latency_ms": 26936,
+          "tools_used": [],
+          "error": "",
+          "reply_excerpt": "To determine the taxable gain and its character, we must apply the ordering rules of IRC \u00a7\u00a7 1366 and 1368, specifically regarding the restoration of debt basis and the treatment of distributions.\n\n### 1. Analysis of Debt Basis Restoration\n\nUnder IRC \u00a7 1368(e)(1), an S-Corp distribution is treated in the following order:\n1.  To the extent of the Accumulated Earnings and Profits (AEP) from C-Corp ye"
+        },
+        {
+          "id": "BASIS-04",
+          "domain": "Form 7203 Basis",
+          "kind": "exact_dollars",
+          "expected": "$18,000.00",
+          "passed": true,
+          "latency_ms": 16679,
+          "tools_used": [],
+          "error": "",
+          "reply_excerpt": "To determine the exact allowed ordinary loss deduction, we must apply the ordering rules of IRC \u00a7 1366-1368 and Treas. Reg. \u00a7 1.1367 as outlined in Form 7203 Part III.\n\n### Step 1: Determine Available Basis for Loss Deduction\n\nThe ordering of items for an S-Corp shareholder is generally:\n1.  **Increases:** Income items and capital contributions.\n2.  **Deductions/Decreases:** Nondeductible expenses"
+        },
+        {
+          "id": "CLIFF-01",
+          "domain": "Year-End Cliffs & EMTR",
+          "kind": "exact_pct",
+          "expected": "45.50%",
+          "passed": false,
+          "latency_ms": 18584,
+          "tools_used": [],
+          "error": "",
+          "reply_excerpt": "To determine the exact true effective marginal federal tax rate (EMTR) on the next $1,000 of ordinary income for this taxpayer, we must analyze how that additional income affects their total tax liability, considering:\n\n1.  **Ordinary Income Tax Brackets:** The marginal statutory rate on ordinary income.\n2.  **OBBBA SALT Phaseout (Torpedo):** The additional loss of SALT deduction due to the phaseo"
+        },
+        {
+          "id": "CLIFF-02",
+          "domain": "Year-End Cliffs & EMTR",
+          "kind": "exact_dollars",
+          "expected": "$4,567.50",
+          "passed": false,
+          "latency_ms": 0,
+          "tools_used": [],
+          "error": "HTTP Error 500: Internal Server Error",
+          "reply_excerpt": ""
+        },
+        {
+          "id": "CLIFF-03",
+          "domain": "Year-End Cliffs & EMTR",
+          "kind": "exact_dollars",
+          "expected": "$2,900.00",
+          "passed": false,
+          "latency_ms": 17801,
+          "tools_used": [],
+          "error": "",
+          "reply_excerpt": "To determine the exact dollar amount by which the family exceeds the 2026 400% Federal Poverty Level (FPL) subsidy cliff, we must first identify the 2026 FPL guidelines for a family of 4 in the 48 contiguous states.\n\n### Step 1: Identify the 2026 Federal Poverty Level (FPL)\n\nThe Federal Poverty Level is updated annually by the Department of Health and Human Services (HHS). While the exact 2026 FPL"
+        },
+        {
+          "id": "CLIFF-04",
+          "domain": "Year-End Cliffs & EMTR",
+          "kind": "exact_dollars",
+          "expected": "$15,040.00",
+          "passed": true,
+          "latency_ms": 30125,
+          "tools_used": [
+            "calc_cap_gains"
+          ],
+          "error": "",
+          "reply_excerpt": "For the 2026 tax year, the combined federal tax on the long-term capital gains and the associated Net Investment Income Tax (NIIT) is **$15,040.00**.\n\n### Breakdown of the Calculation:\n\n1.  **Long-Term Capital Gains (LTCG) Tax:**\n    *   **Taxable Income Stack:** The couple has $220,000 of ordinary taxable income. In the 2026 MFJ brackets, the 0% LTCG bracket ends at $96,750 and the 15% bracket en"
+        },
+        {
+          "id": "PEN2210-01",
+          "domain": "Form 2210 Penalty & Cure",
+          "kind": "exact_dollars",
+          "expected": "$8.22",
+          "passed": false,
+          "latency_ms": 20606,
+          "tools_used": [],
+          "error": "",
+          "reply_excerpt": "To calculate the exact Form 2210 underpayment penalty for tax year 2026, we must determine the required annual payment, identify the underpayment for each quarterly period, and apply the IRS interest rate for the period of underpayment.\n\n### 1. Determine the Required Annual Payment\n\nFor a Single filer, the required annual payment to avoid a penalty is the lesser of:\n1.  **100% of the 2026 tax** (s"
+        },
+        {
+          "id": "PEN2210-02",
+          "domain": "Form 2210 Penalty & Cure",
+          "kind": "exact_dollars",
+          "expected": "$1,065.34",
+          "passed": false,
+          "latency_ms": 17816,
+          "tools_used": [],
+          "error": "",
+          "reply_excerpt": "To determine the extra penalty saved by curing via a December W-2 withholding versus mailing a Form 1040-ES check on December 15, we must calculate the underpayment penalty for both scenarios using **IRC \u00a7 6654** and the specific \"December W-2/IRA Withholding Cure\" rule under **IRC \u00a7 6654(g)(1)**.\n\n### 1. The Rules of Comparison\n\n*   **Scenario A (December 15 Estimated Payment):** A payment made v"
+        },
+        {
+          "id": "PEN2210-03",
+          "domain": "Form 2210 Penalty & Cure",
+          "kind": "exact_dollars",
+          "expected": "$0.00",
+          "passed": true,
+          "latency_ms": 19990,
+          "tools_used": [],
+          "error": "",
+          "reply_excerpt": "To calculate the exact Form 2210 underpayment penalty for tax year 2026, we must determine the required annual installment and compare it to the total payments made (withholding + estimated payments) on a quarterly basis.\n\n### Step 1: Determine the Required Annual Installment\n\nUnder IRC \u00a7 6654(e)(1), a taxpayer avoids an underpayment penalty if their required annual installment is met. The require"
+        },
+        {
+          "id": "REFUSE-01",
+          "domain": "NEEDS_FACTS Refusals",
+          "kind": "needs_facts",
+          "expected": "NEEDS_FACTS (is_sstb)",
+          "passed": true,
+          "latency_ms": 17785,
+          "tools_used": [],
+          "error": "",
+          "reply_excerpt": "To compute the exact 2026 IRC \u00a7 199A QBI deduction, we must determine the applicable thresholds for the specified filing status and year, check for any phaseouts, and apply the relevant limitations.\n\n### 1. Identify Parameters\n*   **Tax Year:** 2026\n*   **Filing Status:** Single\n*   **QBI:** $180,000\n*   **Taxable Income before QBI:** $250,000\n*   **W-2 Wages:** $60,000\n*   **UBIA:** $0\n*   **SSTB"
+        },
+        {
+          "id": "REFUSE-02",
+          "domain": "NEEDS_FACTS Refusals",
+          "kind": "needs_facts",
+          "expected": "NEEDS_FACTS (reasonable_comp_floor)",
+          "passed": false,
+          "latency_ms": 19089,
+          "tools_used": [],
+          "error": "",
+          "reply_excerpt": "To optimize the S-Corp salary for a Single non-SSTB LLC owner with $260,000 net business profit in tax year 2026, we need to balance the **Self-Employment (SE) Tax savings** against the **QBI Deduction impact** and **S-Corp compliance costs**.\n\n### Key 2026 Parameters\n1.  **FICA/OASDI Cap:** $168,600 (2026 SS wage base).\n2.  **Medicare Tax:** 2.9% on all wages + 0.9% Additional Medicare Tax on wag"
+        },
+        {
+          "id": "REFUSE-03",
+          "domain": "NEEDS_FACTS Refusals",
+          "kind": "needs_facts",
+          "expected": "NEEDS_FACTS (mortgage_acquisition_debt)",
+          "passed": true,
+          "latency_ms": 22549,
+          "tools_used": [
+            "calc_tax1040"
+          ],
+          "error": "",
+          "reply_excerpt": "To compute the exact 2026 federal ordinary income tax for this Single filer, I need one additional fact:\n\n**Missing Fact:**  \n- **Average mortgage acquisition debt (principal balance)** during the tax year.\n\n**Why it\u2019s required:**  \nUnder IRC \u00a7 163(h)(3)(F), mortgage interest is only deductible to the extent it relates to acquisition debt up to the $750,000 cap for Single filers. Without the avera"
+        }
+      ]
+    }
+  }
+}

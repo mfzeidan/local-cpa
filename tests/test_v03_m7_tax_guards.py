@@ -97,8 +97,8 @@ class TestQbi199aNeedsFactsGuard(unittest.TestCase):
         self.assertGreater(r_disp["qbi_deduction"], 0.0)
 
     def test_mcp_schema_has_no_is_sstb_default_and_preserves_tool_counts(self):
-        self.assertEqual(len(TOOL_DEFINITIONS), 23)
-        self.assertEqual(len(MCP_TOOLS), 38)
+        self.assertEqual(len(TOOL_DEFINITIONS), 27)
+        self.assertEqual(len(MCP_TOOLS), 42)
 
         qbi_tool = next(t for t in MCP_TOOLS if t["name"] == "calc_qbi_199a")
         is_sstb_prop = qbi_tool["inputSchema"]["properties"]["is_sstb"]
