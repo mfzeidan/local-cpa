@@ -303,7 +303,7 @@ def calc_qbi_199a(
         "For 2026+, the OBBBA § 199A(i) $400 minimum deduction for >= $1,000 active QBI is applied only when active_material_participation=true.",
     ]
 
-    if qbi_d <= 0 or (overall_cap <= 0 and not (year >= 2026 and is_active and qbi_d >= Decimal("1000.00") and ti_d > 0)):
+    if qbi_d <= 0 or overall_cap <= 0:
         return {
             "standard": f"IRC § 199A QBI Deduction ({year}, {st.upper()})",
             "threshold": float(thresh),
@@ -335,6 +335,7 @@ def calc_qbi_199a(
 
     tentative_20 = r2(qbi_d * Decimal("0.20"))
     wage_ubia_limit = r2(max(w2_d * Decimal("0.50"), w2_d * Decimal("0.25") + ubia_d * Decimal("0.025")))
+    applicable_pct = Decimal("1")
 
     if ti_d <= thresh:
         regime = "below_threshold_full_20pct"
@@ -362,11 +363,13 @@ def calc_qbi_199a(
 
     final_ded = min(component, overall_cap)
     min_floor_applied = False
+    effective_active_qbi = r2(qbi_d * applicable_pct) if (sstb and regime == "phase_in_sstb") else qbi_d
     if (
         year >= 2026
         and is_active
+        and overall_cap > Decimal("0.00")
         and regime != "above_ceiling_sstb_disallowed"
-        and qbi_d >= Decimal("1000.00")
+        and effective_active_qbi >= Decimal("1000.00")
     ):
         floor_amt = min(Decimal("400.00"), ti_d)
         if floor_amt > final_ded:

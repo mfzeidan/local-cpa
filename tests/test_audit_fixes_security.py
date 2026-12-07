@@ -161,27 +161,30 @@ class TestMcpTierBDraftGuardrails(unittest.TestCase):
             )
             self.assertEqual(res_nonzero["account_code"], "1020")
 
-    def test_smb_create_workspace_seed_demo_does_not_post_in_draft_mode(self) -> None:
+    def test_smb_create_workspace_seed_demo_blocked_in_draft_mode(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ddir = Path(tmp)
 
-            # Explicit auto_post_core=True with allow_ledger_writes=False must raise PermissionError
-            with self.assertRaises(PermissionError):
-                handle_smb_agent_tool_call(
-                    "smb_create_workspace",
-                    {"slug": "demo-blocked", "seed_demo": True, "auto_post_core": True},
-                    allow_ledger_writes=False,
-                    data_dir=ddir,
-                )
+            # Both explicit auto_post_core=True and default seed_demo=True must raise PermissionError
+            # when allow_ledger_writes=False so draft-only mode writes 0 rows to journal_entries.
+            for extra in ({"auto_post_core": True}, {"auto_post_core": False}, {}):
+                with self.assertRaises(PermissionError):
+                    handle_smb_agent_tool_call(
+                        "smb_create_workspace",
+                        {"slug": "demo-blocked", "seed_demo": True, **extra},
+                        allow_ledger_writes=False,
+                        data_dir=ddir,
+                    )
+            self.assertFalse((ddir / "books" / "demo-blocked").exists())
 
-            # Default seed_demo=True with allow_ledger_writes=False must default auto_post_core=False
+            # With allow_ledger_writes=True, seed_demo succeeds cleanly
             res = handle_smb_agent_tool_call(
                 "smb_create_workspace",
-                {"slug": "demo-draft", "seed_demo": True},
-                allow_ledger_writes=False,
+                {"slug": "demo-allowed", "seed_demo": True, "auto_post_core": False},
+                allow_ledger_writes=True,
                 data_dir=ddir,
             )
-            self.assertEqual(res["slug"], "demo-draft")
+            self.assertEqual(res["slug"], "demo-allowed")
             self.assertEqual(res["posted_entries"], 0)
             self.assertEqual(res["posted_txns"], 0)
             self.assertFalse(res["q1_reconciled"])

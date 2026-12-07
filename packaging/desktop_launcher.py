@@ -47,7 +47,7 @@ _CLI_SUBCOMMANDS = frozenset({
     "rag",
 })
 
-_GLOBAL_VALUE_FLAGS = frozenset({"--data-dir", "--port"})
+_GLOBAL_VALUE_FLAGS = frozenset({"--data-dir"})
 
 
 def _first_positional_arg(raw_argv: Sequence[str]) -> Optional[str]:

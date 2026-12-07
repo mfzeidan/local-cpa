@@ -348,8 +348,8 @@ class TestWave5QuickBooksInteropAndPacket(unittest.TestCase):
             by_jno.setdefault(r["*JournalNo"], []).append(r)
         self.assertEqual(len(by_jno), 2)
         for jno, jrows in by_jno.items():
-            dr = sum(Decimal(r["*Debits"]) for r in jrows)
-            cr = sum(Decimal(r["*Credits"]) for r in jrows)
+            dr = sum(Decimal(r["*Debits"] or "0") for r in jrows)
+            cr = sum(Decimal(r["*Credits"] or "0") for r in jrows)
             self.assertEqual(dr, cr, f"{jno} out of balance: {dr} != {cr}")
             self.assertGreater(dr, Decimal("0.00"))
 

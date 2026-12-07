@@ -13,9 +13,10 @@ import math
 import os
 import re
 import sqlite3
+import urllib.parse
 from collections import Counter
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from . import get_default_rag_db_path
 
@@ -198,6 +199,19 @@ def rrf_rerank_candidates(
     return [item for _, item in scored[:top_k]]
 
 
+def _chmod_0600(path: Path) -> None:
+    if os.name == "posix" and path.exists():
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+
+
+def _open_rag_ro(path: Path) -> sqlite3.Connection:
+    uri = f"file:{urllib.parse.quote(str(path.resolve()), safe='/:\\')}?mode=ro"
+    return sqlite3.connect(uri, uri=True)
+
+
 def init_rag_db(db_path: Optional[Path] = None) -> sqlite3.Connection:
     path = Path(db_path) if db_path else get_default_rag_db_path()
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -246,6 +260,8 @@ def init_rag_db(db_path: Optional[Path] = None) -> sqlite3.Connection:
         """
     )
     con.commit()
+    for suffix in ("", "-wal", "-shm"):
+        _chmod_0600(Path(f"{path}{suffix}"))
     return con
 
 
@@ -431,7 +447,7 @@ def search_index(
     if not path.is_file():
         return []
 
-    con = sqlite3.connect(path)
+    con = _open_rag_ro(path)
     con.row_factory = sqlite3.Row
     try:
         broad_q, narrow_q, cites = build_fts_queries(query)
@@ -470,14 +486,16 @@ def rag_stats(db_path: Optional[Path] = None) -> Dict[str, Any]:
     path = Path(db_path) if db_path else get_default_rag_db_path()
     if not path.is_file():
         return {"db": str(path), "exists": False, "documents": 0, "chunks": 0, "by_domain": {}}
-    con = sqlite3.connect(path)
-    docs = con.execute("SELECT COUNT(*) FROM documents").fetchone()[0]
-    chunks = con.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
-    by_dom = {
-        dom: {"documents": cnt, "pages": pgs or 0}
-        for dom, cnt, pgs in con.execute(
-            "SELECT domain, COUNT(*), SUM(pages) FROM documents GROUP BY domain ORDER BY COUNT(*) DESC"
-        ).fetchall()
-    }
-    con.close()
+    con = _open_rag_ro(path)
+    try:
+        docs = con.execute("SELECT COUNT(*) FROM documents").fetchone()[0]
+        chunks = con.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
+        by_dom = {
+            dom: {"documents": cnt, "pages": pgs or 0}
+            for dom, cnt, pgs in con.execute(
+                "SELECT domain, COUNT(*), SUM(pages) FROM documents GROUP BY domain ORDER BY COUNT(*) DESC"
+            ).fetchall()
+        }
+    finally:
+        con.close()
     return {"db": str(path), "exists": True, "documents": docs, "chunks": chunks, "by_domain": by_dom}

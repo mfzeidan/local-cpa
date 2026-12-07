@@ -228,6 +228,16 @@ def build_benchmark_cases(data_dir: Path) -> Tuple[str, str, List[Dict[str, Any]
             ORDER BY b.txn_date, b.id
             """
         ).fetchall()
+        posted_split_rows = con.execute(
+            """
+            SELECT b.txn_date, a.account_code, b.raw_description, b.signed_cents, r.splits_json
+            FROM bank_txns b
+            JOIN bank_accounts a ON a.id = b.bank_account_id
+            JOIN txn_review r ON r.bank_txn_id = b.id
+            WHERE r.status = 'posted' AND r.splits_json != '[]' AND r.splits_json != ''
+            ORDER BY b.txn_date, b.id
+            """
+        ).fetchall()
     finally:
         con.close()
 
@@ -282,6 +292,20 @@ def build_benchmark_cases(data_dir: Path) -> Tuple[str, str, List[Dict[str, Any]
             f"- {r['txn_date']} | acct={r['account_code']} | {r['raw_description']} | "
             f"signed={_fmt_dollars(int(r['signed_cents']))} | status={r['status']}"
         )
+    if posted_split_rows:
+        csv_sections.append(
+            f"POSTED SPLIT / GROSS-UP TRANSACTIONS ({len(posted_split_rows)} items; bank CSV shows net deposit, posted ledger records gross revenue & fee split):"
+        )
+        for sr in posted_split_rows:
+            splits = json.loads(sr["splits_json"])
+            split_desc = ", ".join(
+                f"acct={sp['account_code']} ({sp.get('memo') or 'split'}) {_fmt_dollars(int(sp['signed_cents']))}"
+                for sp in splits
+            )
+            csv_sections.append(
+                f"- {sr['txn_date']} | acct={sr['account_code']} | {sr['raw_description']} | "
+                f"net={_fmt_dollars(int(sr['signed_cents']))} -> {split_desc}"
+            )
     csv_sections.append("VENDORS ON FILE:")
     for v in vendors:
         csv_sections.append(

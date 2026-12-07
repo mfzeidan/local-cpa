@@ -203,7 +203,10 @@ class TestV05RedTeamHardening(unittest.TestCase):
             approve_transactions(slug, [rent_id], target_account_code="6110", data_dir=dd)
             post_ready_transactions(slug, data_dir=dd)
             w1099 = compute_1099_nec_worksheet(slug, tax_year=2026, data_dir=dd)
-            self.assertEqual(w1099["unmapped_payees"], [])
+            # S-Corp 6110 Rents IS 1099-MISC Box 1 tracked (v0.5.1), so unmapped rent payee appears as 1099-MISC Box 1 (Rents)
+        self.assertEqual(len(w1099["unmapped_payees"]), 1)
+        self.assertEqual(w1099["unmapped_payees"][0]["form_type"], "1099-MISC")
+        self.assertEqual(w1099["unmapped_payees"][0]["form_box"], "Box 1 (Rents)")
 
     def test_6_pdf_intake_uncommad_thousands_trailing_minus_and_card_sign(self) -> None:
         # Uncomma'd >= $1,000 balances

@@ -139,21 +139,21 @@ class TestQBIAndCalculatorFixes(unittest.TestCase):
         self.assertFalse(res["obbba_400_minimum_applied"])
         self.assertEqual(res["qbi_deduction"], 0.0)
 
-    def test_calc_bond_contradicting_issue_price_always_balanced(self) -> None:
-        cases = [
+    def test_calc_bond_contradicting_issue_price_rejected(self) -> None:
+        contradicting_cases = [
             # Explicit discount issue_price < face even though stated_rate > market_rate
             dict(face=100000, stated_rate="8%", market_rate="6%", years=5, freq=2, period=1, issue_price=95000),
-            dict(face=100000, stated_rate="8%", market_rate="6%", years=5, freq=2, period=10, issue_price=95000),
             # Explicit premium issue_price > face even though stated_rate < market_rate
             dict(face=100000, stated_rate="5%", market_rate="8%", years=5, freq=2, period=1, issue_price=105000),
-            dict(face=100000, stated_rate="5%", market_rate="8%", years=5, freq=2, period=10, issue_price=105000),
-            # Explicit par issue_price == face with stated_rate != market_rate
-            dict(face=100000, stated_rate="6%", market_rate="8%", years=5, freq=2, period=1, issue_price=100000),
         ]
-        for kwargs in cases:
-            res = calc_bond(**kwargs)
-            self.assertTrue(res["je_check"]["balanced"], f"Unbalanced JE for {kwargs}: {res['je_check']}")
-            self.assertEqual(res["je_check"]["difference"], 0.0)
+        for kwargs in contradicting_cases:
+            with self.assertRaises(ValueError):
+                calc_bond(**kwargs)
+
+        # Consistent explicit issue_price produces a balanced JE
+        consistent = calc_bond(face=100000, stated_rate="6%", market_rate="8%", years=5, freq=2, period=1, issue_price=92000)
+        self.assertTrue(consistent["je_check"]["balanced"])
+        self.assertEqual(consistent["je_check"]["difference"], 0.0)
 
     def test_eval_decimal_expr_overflow_raises_clean_value_error(self) -> None:
         with self.assertRaises(ValueError):

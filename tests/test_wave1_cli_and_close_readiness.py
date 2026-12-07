@@ -191,7 +191,7 @@ class TestCliFlagErgonomicsAndGrokSetup(unittest.TestCase):
         self.assertEqual(res_pos["head_hash"], res_flag["head_hash"])
 
     def test_setup_client_grok(self) -> None:
-        res = _run_cli_json(["setup", "--client", "grok"])
+        res = _run_cli_json(["setup", "--client", "grok", "--acknowledge-cloud-egress"])
         self.assertEqual(res["client"], "grok")
         self.assertIn("server_command", res)
         self.assertIn("register_command", res)

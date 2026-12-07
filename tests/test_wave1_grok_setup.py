@@ -16,8 +16,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 class TestWave1GrokSetup(unittest.TestCase):
     def test_grok_setup_generates_256bit_token_and_loopback_commands(self) -> None:
-        cfg1 = configure_mcp_client("grok")
-        cfg2 = configure_mcp_client("grok")
+        cfg1 = configure_mcp_client("grok", acknowledge_cloud_egress=True)
+        cfg2 = configure_mcp_client("grok", acknowledge_cloud_egress=True)
 
         self.assertEqual(cfg1["client"], "grok")
         self.assertEqual(cfg1["mode"], "cli_instructions")
@@ -63,7 +63,19 @@ class TestWave1GrokSetup(unittest.TestCase):
     def test_grok_setup_rejects_invalid_port(self) -> None:
         for bad_port in (0, -1, 65536, True):
             with self.assertRaises(ValueError):
-                configure_mcp_client("grok", port=bad_port)
+                configure_mcp_client("grok", acknowledge_cloud_egress=True, port=bad_port)
+
+    def test_grok_and_codex_require_cloud_egress_acknowledgement(self) -> None:
+        for client in ("grok", "codex"):
+            with self.assertRaises(PermissionError) as ctx:
+                configure_mcp_client(client)
+            self.assertIn("IRC § 7216", str(ctx.exception))
+
+        codex_cfg = configure_mcp_client("codex", acknowledge_cloud_egress=True)
+        self.assertEqual(codex_cfg["client"], "codex")
+        self.assertIn("irc_7216_warning", codex_cfg)
+        self.assertIn("IRC § 7216", codex_cfg["irc_7216_warning"])
+        self.assertTrue(codex_cfg["cloud_egress_acknowledged"])
 
     def test_grok_cloud_egress_warning(self) -> None:
         warning = _cloud_egress_warning("grok")
@@ -72,7 +84,7 @@ class TestWave1GrokSetup(unittest.TestCase):
         self.assertIn("Rev. Proc. 2013-14", warning)
         self.assertIn("Grok Bot / Grok CLI", warning)
 
-        cfg = configure_mcp_client("grok")
+        cfg = configure_mcp_client("grok", acknowledge_cloud_egress=True)
         self.assertEqual(cfg["irc_7216_warning"], warning)
         self.assertIn("7216", cfg["privacy_notice"])
         self.assertIn("Business owners closing their own books", cfg["privacy_notice"])
@@ -81,7 +93,7 @@ class TestWave1GrokSetup(unittest.TestCase):
         env = dict(os.environ)
         env["PYTHONPATH"] = str(REPO_ROOT / "src")
         proc = subprocess.run(
-            [sys.executable, "-m", "local_cpa", "setup", "--client", "grok"],
+            [sys.executable, "-m", "local_cpa", "setup", "--client", "grok", "--acknowledge-cloud-egress"],
             capture_output=True,
             text=True,
             env=env,

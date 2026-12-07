@@ -861,12 +861,11 @@ def get_active_period_lock(con: sqlite3.Connection) -> Optional[Dict[str, Any]]:
     or if the ledger predates SMB sidecar tables. Strictly read-only (safe on mode=ro).
 
     Precedence:
-    1. Any active `hard_lock` (not superseded by a subsequent `reopen` with
-       `reopen.lock_through_date <= hard_lock.lock_through_date`), picking the
-       latest `lock_through_date` (tie-break by `id DESC`). A `soft_lock` or a
-       later-period `reopen` never hides an active `hard_lock`.
-    2. Otherwise, any active `soft_lock` (not superseded by a subsequent `reopen`
-       with `reopen.lock_through_date <= soft_lock.lock_through_date`).
+    1. Compute both `active_hard` (most recent un-reopened `hard_lock`) and
+       `active_soft` (most recent un-reopened `soft_lock`).
+    2. Return whichever has the greater `lock_through_date` (preferring `hard_lock`
+       on tie), and always include `"active_hard_lock_through_date"` so callers can
+       inspect both the latest active lock and any underlying active `hard_lock`.
     3. Otherwise, the most recent `period_locks` row (e.g., `reopen`).
     """
     has_table = (
@@ -878,7 +877,7 @@ def get_active_period_lock(con: sqlite3.Connection) -> Optional[Dict[str, Any]]:
     if not has_table:
         return None
 
-    row = con.execute(
+    active_hard = con.execute(
         """
         SELECT h.id, h.event_type, h.lock_through_date, h.reason, h.actor,
                h.tb_digest, h.head_hash, h.created_at
@@ -895,23 +894,30 @@ def get_active_period_lock(con: sqlite3.Connection) -> Optional[Dict[str, Any]]:
         """
     ).fetchone()
 
-    if row is None:
-        row = con.execute(
-            """
-            SELECT s.id, s.event_type, s.lock_through_date, s.reason, s.actor,
-                   s.tb_digest, s.head_hash, s.created_at
-            FROM period_locks s
-            WHERE s.event_type = 'soft_lock'
-              AND NOT EXISTS (
-                  SELECT 1 FROM period_locks r
-                  WHERE r.event_type = 'reopen'
-                    AND r.id > s.id
-                    AND r.lock_through_date <= s.lock_through_date
-              )
-            ORDER BY s.lock_through_date DESC, s.id DESC
-            LIMIT 1
-            """
-        ).fetchone()
+    active_soft = con.execute(
+        """
+        SELECT s.id, s.event_type, s.lock_through_date, s.reason, s.actor,
+               s.tb_digest, s.head_hash, s.created_at
+        FROM period_locks s
+        WHERE s.event_type = 'soft_lock'
+          AND NOT EXISTS (
+              SELECT 1 FROM period_locks r
+              WHERE r.event_type = 'reopen'
+                AND r.id > s.id
+                AND r.lock_through_date <= s.lock_through_date
+          )
+        ORDER BY s.lock_through_date DESC, s.id DESC
+        LIMIT 1
+        """
+    ).fetchone()
+
+    if active_hard is not None and active_soft is not None:
+        if str(active_soft["lock_through_date"]) > str(active_hard["lock_through_date"]):
+            row = active_soft
+        else:
+            row = active_hard
+    else:
+        row = active_hard or active_soft
 
     if row is None:
         row = con.execute(
@@ -925,6 +931,9 @@ def get_active_period_lock(con: sqlite3.Connection) -> Optional[Dict[str, Any]]:
         "id": row["id"],
         "event_type": row["event_type"],
         "lock_through_date": row["lock_through_date"],
+        "active_hard_lock_through_date": (
+            active_hard["lock_through_date"] if active_hard is not None else None
+        ),
         "reason": row["reason"],
         "actor": row["actor"],
         "tb_digest": row["tb_digest"],
@@ -952,9 +961,18 @@ def _verify_chain_on_con(con: sqlite3.Connection) -> Dict[str, Any]:
     bound_fp = meta.get("key_fingerprint", "")
     key = _active_hmac_key(None)
 
+    if key and (ver != SCHEMA_VERSION or bound_mode != "hmac-sha256"):
+        return {
+            "valid": False,
+            "error": "HMAC key configured but ledger is not in Schema v2 hmac-sha256 mode (possible downgrade tampering).",
+            "schema_version": int(ver) if str(ver).isdigit() else 0,
+            "mode": bound_mode,
+        }
+
     if ver == SCHEMA_VERSION and bound_mode == "hmac-sha256":
         if not key or not _hmac.compare_digest(
-            _key_fingerprint(key).encode("ascii"), bound_fp.encode("ascii")
+            _key_fingerprint(key).encode("ascii"),
+            bound_fp.encode("ascii", errors="replace"),
         ):
             return {
                 "valid": False,

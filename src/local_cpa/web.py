@@ -29,7 +29,7 @@ import webbrowser
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Sequence, Union
 
 from . import __version__, get_default_ledger_path, get_default_rag_db_path
 from .calc import TOOL_DEFINITIONS as CALC_TOOLS, dispatch_calc, to_bool
@@ -57,6 +57,7 @@ from .net_guard import (
     build_pinned_opener,
     is_loopback_host,
     resolve_and_validate_ip,
+    resolve_and_validate_ips,
 )
 from .packet import build_year_end_packet
 from .rag import rag_stats, search_index
@@ -235,11 +236,11 @@ class _NotFoundError(Exception):
 
 
 def _build_strict_loopback_opener(
-    validated_ip: Optional[str] = None,
+    validated_ip: Optional[Union[str, Sequence[str]]] = None,
     orig_host: Optional[str] = None,
 ) -> urllib.request.OpenerDirector:
     """Return an opener that ignores http_proxy/https_proxy/ALL_PROXY, blocks all redirects,
-    and pins TCP connections directly to `validated_ip` when supplied."""
+    and pins TCP connections directly to `validated_ip` (or ordered IP list) when supplied."""
     if validated_ip and orig_host:
         return build_pinned_opener(validated_ip, orig_host, block_redirects=True)
     return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
@@ -247,6 +248,66 @@ def _build_strict_loopback_opener(
 
 def assert_strict_loopback_url(url: str) -> None:
     resolve_and_validate_ip(url, allow_private_lan=False)
+
+
+def _render_workspace_workpapers_xlsx_bytes(
+    slug: str,
+    *,
+    tax_year: int = 2026,
+    data_dir: Optional[Path] = None,
+) -> bytes:
+    """Render `.xlsx` CPA workpapers strictly in memory (zero disk writes on HTTP GET)."""
+    from .packet import get_close_readiness
+    from .tax_1099 import compute_1099_nec_worksheet
+    from .tax_tables import SUPPORTED_TAX_YEARS, canonical_template_name
+    from .workspaces import get_workspace, get_workspace_fiscal_period, resolve_workspace_paths
+    from .xlsx_export import render_workpapers_xlsx_bytes
+
+    yr = int(tax_year)
+    paths = resolve_workspace_paths(slug, data_dir=data_dir)
+    ws = get_workspace(paths.slug, data_dir=data_dir)
+    ws_tpl = canonical_template_name(ws.get("template") or "schedule-c-cash")
+    start_date, end_date = get_workspace_fiscal_period(ws, tax_year=yr)
+
+    readiness = get_close_readiness(paths.slug, tax_year=yr, data_dir=data_dir)
+    chain = verify_chain(paths.books_db)
+    lead = (
+        schedule_c_lead_sheet(paths.slug, tax_year=yr, data_dir=data_dir)
+        if ws_tpl == "schedule-c-cash"
+        else entity_lead_sheet(paths.slug, tax_year=yr, template=ws_tpl, data_dir=data_dir)
+    )
+    pnl = profit_and_loss(paths.slug, start_date=start_date, end_date=end_date, data_dir=data_dir)
+    bs = balance_sheet(paths.slug, as_of=end_date, fiscal_year_start=start_date, data_dir=data_dir)
+    cf = cash_flow_direct(paths.slug, start_date=start_date, end_date=end_date, data_dir=data_dir)
+    effective_1099_year = (
+        yr
+        if yr in SUPPORTED_TAX_YEARS
+        else (min(SUPPORTED_TAX_YEARS) if yr < min(SUPPORTED_TAX_YEARS) else max(SUPPORTED_TAX_YEARS))
+    )
+    ws_1099 = compute_1099_nec_worksheet(paths.slug, tax_year=effective_1099_year, data_dir=data_dir)
+    all_recons = list_reconciliations(paths.slug, data_dir=data_dir)
+    recons = [
+        r
+        for r in all_recons
+        if str(r.get("period_end") or "") >= start_date
+        and str(r.get("period_start") or "") <= end_date
+    ]
+    gl = general_ledger_detail(paths.slug, start_date=start_date, end_date=end_date, data_dir=data_dir)
+
+    return render_workpapers_xlsx_bytes(
+        ws=ws,
+        tax_year=yr,
+        chain=chain,
+        readiness_verdict=str(readiness["verdict"]),
+        readiness_reasons=list(readiness.get("blockers") or []),
+        lead=lead,
+        pnl=pnl,
+        bs=bs,
+        cf=cf,
+        ws_1099=ws_1099,
+        reconciliations=recons,
+        gl_lines=gl["lines"],
+    )
 
 
 _INSTITUTIONAL_TOOL_KEYWORDS: Dict[str, tuple[str, ...]] = {
@@ -534,7 +595,7 @@ def run_local_llm_chat(
         if on_event is not None:
             on_event(ev)
 
-    validated_ip, orig_host, _port = resolve_and_validate_ip(base_url, allow_private_lan=allow_private_lan)
+    validated_ips, orig_host, _port = resolve_and_validate_ips(base_url, allow_private_lan=allow_private_lan)
 
     scope_norm = (tool_scope or "").strip().lower()
     use_smb_scope = bool(workspace_slug) and scope_norm != "institutional"
@@ -625,7 +686,7 @@ def run_local_llm_chat(
     messages.append({"role": "user", "content": user_message})
     ollama_messages.append({"role": "user", "content": user_message})
 
-    opener = _build_strict_loopback_opener(validated_ip, orig_host)
+    opener = _build_strict_loopback_opener(validated_ips, orig_host)
     tool_trace: List[Dict[str, Any]] = []
     reasoning_trace: List[str] = []
 
@@ -664,7 +725,11 @@ def run_local_llm_chat(
                         last_reported_thinking = 0
                         stream_bytes = 0
                         max_stream_bytes = 16 * 1024 * 1024
-                        for raw_line in r:
+                        while True:
+                            remaining = max_stream_bytes - stream_bytes
+                            raw_line = r.readline(remaining + 1)
+                            if not raw_line:
+                                break
                             stream_bytes += len(raw_line)
                             if stream_bytes > max_stream_bytes:
                                 raise ValueError("Streaming LLM response exceeded 16 MiB safety limit.")
@@ -810,6 +875,7 @@ def run_local_llm_chat(
                         allow_ledger_writes=allow_ledger_writes,
                         default_ledger_path=ledger_path,
                         default_rag_path=rag_path,
+                        data_dir=data_dir,
                     )
             except Exception as exc:
                 result = {"error": f"{type(exc).__name__}: {exc}"}
@@ -1470,12 +1536,9 @@ def create_server(
                     rows = list_client_qa_history(slug, payee_key=payee_key, data_dir=ddir)
                     self._send_json({"slug": slug, "history": rows, "count": len(rows)})
                 elif p == "/api/smb/reports/workpapers.xlsx":
-                    from .xlsx_export import export_workpapers_xlsx
-
                     slug = _require_slug_from_qs(qs)
                     ty = _parse_int_strict(_qs_first(qs, "tax_year", "2026"), "tax_year")
-                    exp = export_workpapers_xlsx(slug, tax_year=ty, data_dir=ddir)
-                    raw_xlsx = Path(exp["output_path"]).read_bytes()
+                    raw_xlsx = _render_workspace_workpapers_xlsx_bytes(slug, tax_year=ty, data_dir=ddir)
                     self._send_bytes(
                         raw_xlsx,
                         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -2095,6 +2158,7 @@ def create_server(
                     slug = _require_slug_from_body(body)
                     amt_cents = _parse_cents_field(body, "amount_cents", "amount", required=True)
                     assert amt_cents is not None
+                    reviewed_by = body.get("reviewed_by")
                     self._send_json(
                         reclass_posted_entry(
                             slug,
@@ -2107,11 +2171,13 @@ def create_server(
                             side_to_move=body.get("side_to_move") or None,
                             vendor_id=_parse_optional_int(body.get("vendor_id"), "vendor_id"),
                             actor=str(body.get("actor", "cpa")),
+                            reviewed_by=str(reviewed_by) if reviewed_by is not None else None,
                             data_dir=ddir,
                         )
                     )
                 elif p == "/api/smb/reverse-reopen":
                     slug = _require_slug_from_body(body)
+                    reviewed_by = body.get("reviewed_by")
                     self._send_json(
                         reverse_and_reopen_txn(
                             slug,
@@ -2119,6 +2185,7 @@ def create_server(
                             reversal_date=str(body.get("reversal_date", "")),
                             reason=str(body.get("reason", "")),
                             actor=str(body.get("actor", "cpa")),
+                            reviewed_by=str(reviewed_by) if reviewed_by is not None else None,
                             data_dir=ddir,
                         )
                     )

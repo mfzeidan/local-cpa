@@ -66,8 +66,9 @@ class TestPeriodLockIntegrity(unittest.TestCase):
                 active = get_active_period_lock(con)
                 self.assertIsNotNone(active)
                 assert active is not None
-                self.assertEqual(active["event_type"], "hard_lock")
-                self.assertEqual(active["lock_through_date"], "2025-12-31")
+                self.assertEqual(active["event_type"], "soft_lock")
+                self.assertEqual(active["lock_through_date"], "2026-02-28")
+                self.assertEqual(active["active_hard_lock_through_date"], "2025-12-31")
             finally:
                 con.close()
 
@@ -83,8 +84,9 @@ class TestPeriodLockIntegrity(unittest.TestCase):
                 active = get_active_period_lock(con)
                 self.assertIsNotNone(active)
                 assert active is not None
-                self.assertEqual(active["event_type"], "hard_lock")
-                self.assertEqual(active["lock_through_date"], "2025-12-31")
+                self.assertEqual(active["event_type"], "soft_lock")
+                self.assertEqual(active["lock_through_date"], "2026-02-28")
+                self.assertEqual(active["active_hard_lock_through_date"], "2025-12-31")
             finally:
                 con.close()
 
@@ -471,8 +473,8 @@ class TestRollForwardCashFlowAndK1(unittest.TestCase):
             }
             self.assertEqual(bal26.get("3200", 0), 0)
             self.assertEqual(bal26.get("3300", 0), 0)
-            self.assertEqual(bal26["3000"], 1000000)
-            self.assertEqual(bal26["3100"], 1700000)
+            self.assertEqual(bal26["3000"], 1100000)
+            self.assertEqual(bal26["3100"], 1600000)
 
             # Post a genuine Jan 1, 2026 shareholder contribution ($2,500) + Jan 15 revenue ($1,000)
             post_entry(

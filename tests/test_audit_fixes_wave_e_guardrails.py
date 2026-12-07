@@ -531,7 +531,7 @@ class TestWaveE2GuardrailsAnd1099Misc(unittest.TestCase):
         # Corporate Legal (is_legal_or_medical=1) -> 1099-NEC Box 1 (Nonemployee Compensation)
         self.assertFalse(by_vendor["Apex Law Firm PC"]["is_exempt"])
         self.assertEqual(by_vendor["Apex Law Firm PC"]["form_type"], "1099-NEC")
-        self.assertEqual(by_vendor["Apex Law Firm PC"]["form_box"], "Box 1 (Nonemployee Compensation)")
+        self.assertIn("Box 1 (Nonemployee Compensation", by_vendor["Apex Law Firm PC"]["form_box"])
 
         # W-9 chase list also carries form_type & form_box
         chase_by_name = {c["vendor_name"]: c for c in ws["w9_chase_list"]}

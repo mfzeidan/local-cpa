@@ -3,7 +3,7 @@ LocalCPA Opt-In Zero-Screen / Headless SMB Agent MCP Module & Streamable HTTP Se
 
 Design & Security Guarantees:
 - Zero third-party dependencies (100% pure Python stdlib).
-- 22 typed SMB Agent MCP tools organized in 3 explicit safety tiers:
+- 25 typed SMB Agent MCP tools organized in 3 explicit safety tiers:
     * Tier A (`SMB_AGENT_READ_TOOLS`): strictly read-only inspection, matching, recon preview, reports.
     * Tier B (`SMB_AGENT_DRAFT_TOOLS`): workspace/account setup, staged feed/receipt intake,
       vendor upsert, review triage, draft recon, confined CPA `.zip` binder export.
@@ -1083,7 +1083,7 @@ def handle_smb_agent_tool_call(
     inbox_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """
-    Dispatch one of the 22 SMB Agent MCP tools with strict safety-tier enforcement,
+    Dispatch one of the 25 SMB Agent MCP tools with strict safety-tier enforcement,
     exact integer validation on `*_cents` fields, and `inbox_dir`/`exports` path confinement.
     """
     if not isinstance(args, dict):
@@ -1419,22 +1419,16 @@ def handle_smb_agent_tool_call(
     if name == "smb_create_workspace":
         seed_demo = to_bool(args.get("seed_demo", False))
         if seed_demo:
+            if not allow_ledger_writes:
+                raise PermissionError(
+                    "seed_demo=True posts OPENING journal entries and requires allow_ledger_writes (--allow-direct-post)."
+                )
             demo_slug = str(args.get("slug") or "apex-plumbing-demo").strip() or "apex-plumbing-demo"
             overwrite = to_bool(args.get("overwrite", False))
-            if overwrite and not allow_ledger_writes:
-                raise PermissionError(
-                    "Tier B safety guard: overwriting an existing demo workspace is disabled "
-                    "unless --allow-direct-post (LOCAL_CPA_MCP_ALLOW_WRITES=1) is enabled."
-                )
             if "auto_post_core" in args and args["auto_post_core"] is not None:
                 auto_post = to_bool(args["auto_post_core"])
-                if auto_post and not allow_ledger_writes:
-                    raise PermissionError(
-                        "Tier B safety guard: auto_post_core=True posts journal entries to the GL "
-                        "and requires allow_ledger_writes (--allow-direct-post)."
-                    )
             else:
-                auto_post = bool(allow_ledger_writes)
+                auto_post = True
             return seed_demo_workspace(
                 slug=demo_slug,
                 overwrite=overwrite,
@@ -2554,7 +2548,8 @@ def create_mcp_http_server(
                 parts = auth_header.split(" ", 1)
                 supplied = parts[1].strip() if len(parts) == 2 and parts[0].lower() == "bearer" else ""
                 if not supplied or not hmac.compare_digest(
-                    supplied.encode("utf-8"), srv.bearer_token.encode("utf-8")
+                    supplied.encode("utf-8", errors="surrogateescape"),
+                    srv.bearer_token.encode("utf-8", errors="surrogateescape"),
                 ):
                     self._send_json(
                         {
@@ -2727,23 +2722,26 @@ def create_mcp_http_server(
                     session_id = self._register_session(incoming_session)
                     extra_headers["Mcp-Session-Id"] = session_id
                 elif incoming_session:
+                    session_valid = False
                     with srv.sessions_lock:
                         if incoming_session in srv.sessions:
                             srv.sessions.move_to_end(incoming_session)
-                            extra_headers["Mcp-Session-Id"] = incoming_session
-                        else:
-                            self._send_json(
-                                {
-                                    "jsonrpc": "2.0",
-                                    "id": payload.get("id"),
-                                    "error": {
-                                        "code": -32004,
-                                        "message": "Session not found or expired. Re-initialize to obtain a new Mcp-Session-Id.",
-                                    },
+                            session_valid = True
+                    if session_valid:
+                        extra_headers["Mcp-Session-Id"] = incoming_session
+                    else:
+                        self._send_json(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": payload.get("id"),
+                                "error": {
+                                    "code": -32004,
+                                    "message": "Session not found or expired. Re-initialize to obtain a new Mcp-Session-Id.",
                                 },
-                                HTTPStatus.NOT_FOUND,
-                            )
-                            return
+                            },
+                            HTTPStatus.NOT_FOUND,
+                        )
+                        return
 
                 resp = dispatcher(payload)
                 if resp is None:
@@ -2779,27 +2777,29 @@ def create_mcp_http_server(
                     return
 
                 has_init = any(isinstance(item, dict) and item.get("method") == "initialize" for item in payload)
-                if has_init:
-                    session_id = self._register_session(incoming_session)
-                    extra_headers["Mcp-Session-Id"] = session_id
-                elif incoming_session:
+                if incoming_session:
+                    session_valid = False
                     with srv.sessions_lock:
                         if incoming_session in srv.sessions:
                             srv.sessions.move_to_end(incoming_session)
-                            extra_headers["Mcp-Session-Id"] = incoming_session
-                        else:
-                            self._send_json(
-                                {
-                                    "jsonrpc": "2.0",
-                                    "id": None,
-                                    "error": {
-                                        "code": -32004,
-                                        "message": "Session not found or expired. Re-initialize to obtain a new Mcp-Session-Id.",
-                                    },
+                            session_valid = True
+                    if not session_valid:
+                        self._send_json(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": None,
+                                "error": {
+                                    "code": -32004,
+                                    "message": "Session not found or expired. Re-initialize to obtain a new Mcp-Session-Id.",
                                 },
-                                HTTPStatus.NOT_FOUND,
-                            )
-                            return
+                            },
+                            HTTPStatus.NOT_FOUND,
+                        )
+                        return
+                    extra_headers["Mcp-Session-Id"] = incoming_session
+                elif has_init:
+                    session_id = self._register_session("")
+                    extra_headers["Mcp-Session-Id"] = session_id
 
                 responses: List[Dict[str, Any]] = []
                 for item in payload:

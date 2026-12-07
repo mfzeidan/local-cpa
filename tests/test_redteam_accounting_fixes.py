@@ -494,8 +494,9 @@ class TestRedTeamAccountingFixes(unittest.TestCase):
             tp = dict(tcon.execute("SELECT * FROM tax_profile WHERE tax_year = 2027").fetchone())
             self.assertEqual(tp["filing_status"], "mfj")
             self.assertEqual(tp["accounting_basis"], "accrual")
-            self.assertEqual(tp["prior_year_tax_cents"], 1234500)
-            self.assertEqual(tp["prior_year_agi_cents"], 21000000)
+            # v0.5.1: prior_year_tax_cents / prior_year_agi_cents reset to 0 on roll-forward (avoid 2-year-stale safe harbor)
+            self.assertEqual(tp["prior_year_tax_cents"], 0)
+            self.assertEqual(tp["prior_year_agi_cents"], 0)
             self.assertEqual(tp["w2_wages_cents"], 8500000)
             self.assertEqual(tp["is_sstb"], 1)
 

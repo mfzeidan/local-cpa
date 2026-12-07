@@ -11,15 +11,19 @@ import platform
 import secrets
 import shutil
 import sys
-import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from . import __version__, get_data_dir, get_default_ledger_path, get_default_rag_db_path
 from .ledger import init_ledger, verify_chain
+from .net_guard import pinned_urlopen
 from .rag import rag_stats
 
 CLOUD_MCP_CLIENTS = frozenset({"claude", "cursor", "grok", "codex"})
+
+
+class CloudEgressPermissionError(PermissionError, ValueError):
+    """Raised when a cloud-backed MCP client is configured without IRC § 7216 acknowledgement."""
 
 
 def _cloud_egress_warning(client: str) -> str:
@@ -46,15 +50,9 @@ def _cloud_egress_warning(client: str) -> str:
     return f"{base} To proceed anyway with {label}, pass `--acknowledge-cloud-egress` (`acknowledge_cloud_egress=True`)."
 
 
-class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
-        raise ValueError(f"Privacy guard blocked HTTP {code} redirect to '{newurl}'.")
-
-
 def _probe_json(url: str, timeout: float = 1.5) -> Tuple[bool, Optional[Dict[str, Any]]]:
     try:
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
-        with opener.open(url, timeout=timeout) as r:
+        with pinned_urlopen(url, allow_private_lan=False, timeout=timeout) as r:
             if not (200 <= r.status < 300):
                 return False, None
             raw = r.read(262_144)
@@ -223,6 +221,11 @@ def configure_mcp_client(
                 "or a local-only client such as `omp`."
             ),
         }
+    is_cloud = c_norm in CLOUD_MCP_CLIENTS
+    warning = _cloud_egress_warning(c_norm) if is_cloud else None
+    if is_cloud and not dry_run and not acknowledge_cloud_egress:
+        raise CloudEgressPermissionError(warning)
+
     if c_norm == "grok":
         if not isinstance(port, int) or isinstance(port, bool) or not (1 <= port <= 65535):
             raise ValueError(f"Invalid MCP HTTP port: {port!r}. Must be an integer between 1 and 65535.")
@@ -240,7 +243,8 @@ def configure_mcp_client(
             "token_env_var": "LOCAL_CPA_MCP_TOKEN",
             "server_command": f"LOCAL_CPA_MCP_TOKEN={token} local-cpa mcp --transport http --port {port} --profile smb-agent",
             "register_command": f'grok mcp add --transport http --header "Authorization: Bearer {token}" local-cpa {mcp_url}',
-            "irc_7216_warning": _cloud_egress_warning("grok"),
+            "irc_7216_warning": warning,
+            "cloud_egress_acknowledged": bool(acknowledge_cloud_egress),
             "privacy_notice": (
                 "Business owners closing their own books can connect Grok Bot directly. "
                 "Paid tax preparers handling client TRI should note IRC § 7216 / Rev. Proc. 2013-14 consent rules."
@@ -254,16 +258,14 @@ def configure_mcp_client(
         return {
             "client": "codex",
             "snippet": {"mcpServers": {"local-cpa-agent": agent_entry}},
+            "dry_run": dry_run,
+            "irc_7216_warning": warning,
+            "cloud_egress_acknowledged": bool(acknowledge_cloud_egress),
             "privacy_notice": (
                 "Business owners closing their own books can connect Codex / Claude Code directly. "
                 "Paid tax preparers handling client TRI should note IRC § 7216 / Rev. Proc. 2013-14 consent rules."
             ),
         }
-
-    is_cloud = c_norm in CLOUD_MCP_CLIENTS
-    warning = _cloud_egress_warning(c_norm) if is_cloud else None
-    if is_cloud and not dry_run and not acknowledge_cloud_egress:
-        raise ValueError(warning)
 
     cfg_path = client_config_path(client)
     existing: Dict[str, Any] = {}

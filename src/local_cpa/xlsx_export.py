@@ -62,8 +62,12 @@ class XlsxCell:
 
 def str_cell(val: Any, *, style: int = STYLE_DEFAULT, neutralize_formula: bool = True) -> XlsxCell:
     s = _ILLEGAL_XML_CHARS_RE.sub("", str(val if val is not None else ""))
-    if neutralize_formula and s and s[0] in ("=", "+", "-", "@", "\t", "\r"):
-        s = "'" + s
+    if neutralize_formula and s:
+        stripped = s.lstrip(" \t\r\n")
+        if s[0] in ("=", "+", "-", "@", "\t", "\r", "\n") or (
+            stripped and stripped[0] in ("=", "+", "-", "@")
+        ):
+            s = "'" + s
     return XlsxCell(kind="str", value=s, style=style)
 
 
@@ -533,6 +537,7 @@ def render_workpapers_xlsx_bytes(
             str_cell("Reportable Non-Card ($)", style=STYLE_HEADER, neutralize_formula=False),
             str_cell("Excluded Card/TPSO ($)", style=STYLE_HEADER, neutralize_formula=False),
             str_cell("Requires 1099-NEC", style=STYLE_HEADER, neutralize_formula=False),
+            str_cell("Form", style=STYLE_HEADER, neutralize_formula=False),
         ]
     ]
     vlist = ws_1099.get("vendors") or []
@@ -553,6 +558,7 @@ def render_workpapers_xlsx_bytes(
                 cents_cell(rep_c),
                 cents_cell(excl_c),
                 str_cell("YES" if v["requires_1099_nec"] else "NO", neutralize_formula=False),
+                str_cell(v.get("form_type") or "1099-NEC"),
             ]
         )
     for u in ulist:
@@ -568,6 +574,7 @@ def render_workpapers_xlsx_bytes(
                 cents_cell(rep_c),
                 cents_cell(excl_c),
                 str_cell("REVIEW" if u.get("exceeds_threshold") else "NO", neutralize_formula=False),
+                str_cell(u.get("form_type") or "1099-NEC"),
             ]
         )
     v_end = len(nec_rows)
@@ -579,6 +586,7 @@ def render_workpapers_xlsx_bytes(
                 blank_cell(),
                 formula_cents_cell(f"SUM(D{v_start}:D{v_end})", rendered_rep_cents),
                 formula_cents_cell(f"SUM(E{v_start}:E{v_end})", rendered_excl_cents),
+                blank_cell(),
                 blank_cell(),
             ]
         )
@@ -649,7 +657,7 @@ def render_workpapers_xlsx_bytes(
         ("Tax_Lead_Sheet", lead_rows, [12, 18, 42, 18, 18, 18]),
         ("PnL_Book_vs_Tax", pnl_rows, [12, 16, 40, 18, 18]),
         ("Balance_Sheet", bs_rows, [12, 16, 42, 18]),
-        ("1099_NEC", nec_rows, [32, 22, 14, 20, 20, 16]),
+        ("1099_NEC", nec_rows, [32, 22, 14, 20, 20, 16, 14]),
         ("Recon_CashFlow", rec_rows, [14, 14, 14, 14, 16, 18, 18, 18, 20, 16, 14]),
     ]
 

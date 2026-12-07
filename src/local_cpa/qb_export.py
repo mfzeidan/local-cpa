@@ -44,6 +44,28 @@ def _iif_safe_cell(val: Any) -> str:
     return collapsed
 
 
+_QB_NAME_ACCT_TYPES = frozenset(
+    {"EXPENSE", "EXPENDITURE", "OFU", "REVENUE", "CONTRA_REVENUE", "OFS"}
+)
+
+
+def _line_accepts_qb_name(acct_type: str, account_name: str) -> bool:
+    """Only stamp vendor/customer NAME on expense, income, AR, or AP lines (not bank, card, or equity)."""
+    at = (acct_type or "").upper()
+    if at in _QB_NAME_ACCT_TYPES:
+        return True
+    name_low = (account_name or "").strip().lower()
+    if at == "ASSET" and (
+        "receivable" in name_low or name_low == "ar" or name_low.startswith("a/r")
+    ):
+        return True
+    if at == "LIABILITY" and (
+        "accounts payable" in name_low or name_low == "ap" or name_low.startswith("a/p")
+    ):
+        return True
+    return False
+
+
 def _iso_to_qb_date(iso_date: str) -> str:
     """Format a validated `YYYY-MM-DD` date as `MM/DD/YYYY` for QuickBooks."""
     d = datetime.date.fromisoformat(iso_date)
@@ -128,6 +150,7 @@ def _load_non_reversed_entries(
             line_rows = con.execute(
                 f"""
                 SELECT jl.id, jl.entry_id, jl.account_code, a.name AS account_name,
+                       a.acct_type AS acct_type,
                        jl.debit_cents, jl.credit_cents, jl.memo
                 FROM journal_lines jl
                 JOIN accounts a ON a.code = jl.account_code
@@ -143,6 +166,7 @@ def _load_non_reversed_entries(
                         "id": int(lr["id"]),
                         "account_code": str(lr["account_code"]),
                         "account_name": str(lr["account_name"]),
+                        "acct_type": str(lr["acct_type"] or ""),
                         "debit_cents": int(lr["debit_cents"]),
                         "credit_cents": int(lr["credit_cents"]),
                         "memo": str(lr["memo"] or ""),
@@ -241,6 +265,11 @@ def export_qbd_iif(
             row_id = str(entry["id"]) if idx == 0 else str(ln["id"])
             accnt = _iif_safe_cell(ln["account_name"])
             memo = _iif_safe_cell(ln["memo"]) or entry_desc
+            line_name = (
+                vendor_name
+                if vendor_name and _line_accepts_qb_name(ln.get("acct_type", ""), ln["account_name"])
+                else ""
+            )
             out_lines.append(
                 "\t".join(
                     [
@@ -249,7 +278,7 @@ def export_qbd_iif(
                         "GENERAL JOURNAL",
                         qb_date,
                         accnt,
-                        vendor_name,
+                        line_name,
                         f"{amt_dec:.2f}",
                         docnum,
                         memo,
@@ -312,21 +341,30 @@ def export_qbo_journal_csv(
         dr_dec_sum = Decimal("0.00")
         cr_dec_sum = Decimal("0.00")
         for ln in entry["lines"]:
-            dr_dec = (Decimal(int(ln["debit_cents"])) / Decimal("100")).quantize(Decimal("0.01"))
-            cr_dec = (Decimal(int(ln["credit_cents"])) / Decimal("100")).quantize(Decimal("0.01"))
+            dr_cents = int(ln["debit_cents"])
+            cr_cents = int(ln["credit_cents"])
+            dr_dec = (Decimal(dr_cents) / Decimal("100")).quantize(Decimal("0.01"))
+            cr_dec = (Decimal(cr_cents) / Decimal("100")).quantize(Decimal("0.01"))
             dr_dec_sum += dr_dec
             cr_dec_sum += cr_dec
+            dr_cell = f"{dr_dec:.2f}" if dr_cents else ""
+            cr_cell = f"{cr_dec:.2f}" if cr_cents else ""
             desc_cell = _csv_safe_cell(ln["memo"] or entry_desc)
             acct_cell = _csv_safe_cell(ln["account_name"])
+            line_name = (
+                vendor_cell
+                if vendor_cell and _line_accepts_qb_name(ln.get("acct_type", ""), ln["account_name"])
+                else ""
+            )
             writer.writerow(
                 [
                     journal_no,
                     qb_date,
                     acct_cell,
-                    f"{dr_dec:.2f}",
-                    f"{cr_dec:.2f}",
+                    dr_cell,
+                    cr_cell,
                     desc_cell,
-                    vendor_cell,
+                    line_name,
                 ]
             )
         if dr_dec_sum != cr_dec_sum:

@@ -10,7 +10,7 @@ from __future__ import annotations
 import ast
 import operator
 import re
-from decimal import Decimal, InvalidOperation, Overflow, ROUND_HALF_UP
+from decimal import Decimal, DivisionByZero, InvalidOperation, Overflow, ROUND_HALF_UP
 from typing import Any, Dict, List, Optional
 
 from .primitives import CENT, D, check_journal_entry, fmt_money, parse_rate, r2, strict_int, to_bool
@@ -151,6 +151,8 @@ def eval_decimal_expr(expr: str) -> Dict[str, Any]:
         if isinstance(node, ast.BinOp) and type(node.op) in _BIN_OPS:
             left = _eval(node.left)
             right = _eval(node.right)
+            if isinstance(node.op, (ast.Div, ast.FloorDiv, ast.Mod)) and right == 0:
+                raise ValueError("Division by zero.")
             if isinstance(node.op, ast.Pow) and abs(right) > 500:
                 raise ValueError("Exponent magnitude capped at 500")
             return _BIN_OPS[type(node.op)](left, right)
@@ -160,11 +162,34 @@ def eval_decimal_expr(expr: str) -> Dict[str, Any]:
             return D(funcs[node.func.id](*cargs, **ckwargs))
         raise ValueError(f"Unsupported expression element: {ast.dump(node)}")
 
+    _MAX_AST_NODES = 256
+    _MAX_AST_DEPTH = 32
+
     try:
         tree = ast.parse(clean, mode="eval")
+    except RecursionError as exc:
+        raise ValueError(f"Expression nesting depth exceeds maximum of {_MAX_AST_DEPTH}.") from exc
+    except SyntaxError as exc:
+        raise ValueError(f"Invalid expression syntax in {expr!r}: {exc}") from exc
+
+    node_count = 0
+    stack: List[tuple[ast.AST, int]] = [(tree, 0)]
+    while stack:
+        cur, depth = stack.pop()
+        node_count += 1
+        if node_count > _MAX_AST_NODES:
+            raise ValueError(f"Expression complexity exceeds maximum of {_MAX_AST_NODES} AST nodes.")
+        if depth > _MAX_AST_DEPTH:
+            raise ValueError(f"Expression nesting depth exceeds maximum of {_MAX_AST_DEPTH}.")
+        for child in ast.iter_child_nodes(cur):
+            stack.append((child, depth + 1))
+
+    try:
         val = _eval(tree)
         exact_str = str(val.normalize())
         rounded_val = r2(val)
+    except DivisionByZero as exc:
+        raise ValueError("Division by zero.") from exc
     except (InvalidOperation, Overflow) as exc:
         raise ValueError(f"Decimal arithmetic overflow or invalid operation in {expr!r}: {exc}") from exc
     return {
@@ -318,7 +343,19 @@ def calc_bond(
     rm_p = rm / Decimal(freq)
 
     coupon = r2(fv * rs_p)
-    price = r2(D(issue_price)) if issue_price is not None else r2(pv_lump(fv, rm_p, n) + pv_annuity(coupon, rm_p, n))
+    if issue_price is not None:
+        price = r2(D(issue_price))
+        if (
+            (rs < rm and price > fv)
+            or (rs > rm and price < fv)
+            or (rs == rm and price != fv)
+        ):
+            raise ValueError(
+                f"issue_price ({fmt_money(price)}) contradicts the stated_rate ({rs}) vs. "
+                f"market_rate ({rm}) yield direction relative to face value ({fmt_money(fv)})."
+            )
+    else:
+        price = r2(pv_lump(fv, rm_p, n) + pv_annuity(coupon, rm_p, n))
 
     is_discount = price < fv
     cv = price

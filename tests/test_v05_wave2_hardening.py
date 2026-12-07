@@ -276,13 +276,13 @@ class TestWave2SecurityAndCloudCoexistence(unittest.TestCase):
             conn.close()
 
     def test_cloud_setup_helpers_grok_and_codex_are_available(self) -> None:
-        grok_cfg = configure_mcp_client("grok")
+        grok_cfg = configure_mcp_client("grok", acknowledge_cloud_egress=True)
         self.assertEqual(grok_cfg["client"], "grok")
         self.assertIn("grok mcp add", grok_cfg["register_command"])
         self.assertIn("Authorization: Bearer", grok_cfg["register_command"])
         self.assertIn("Business owners closing their own books", grok_cfg["privacy_notice"])
 
-        codex_cfg = configure_mcp_client("codex")
+        codex_cfg = configure_mcp_client("codex", acknowledge_cloud_egress=True)
         self.assertEqual(codex_cfg["client"], "codex")
         self.assertIn("local-cpa-agent", codex_cfg["snippet"]["mcpServers"])
         self.assertIn("smb-agent", codex_cfg["snippet"]["mcpServers"]["local-cpa-agent"]["args"])
@@ -290,7 +290,7 @@ class TestWave2SecurityAndCloudCoexistence(unittest.TestCase):
     def test_desktop_launcher_cli_passthrough_and_web_endpoints(self) -> None:
         # 1. Packaged desktop_launcher.py seamlessly delegates CLI/MCP subcommands
         proc = subprocess.run(
-            [sys.executable, str(REPO_ROOT / "packaging" / "desktop_launcher.py"), "setup", "--client", "grok"],
+            [sys.executable, str(REPO_ROOT / "packaging" / "desktop_launcher.py"), "setup", "--client", "grok", "--acknowledge-cloud-egress"],
             capture_output=True,
             text=True,
             env={"PYTHONPATH": str(REPO_ROOT / "src")},

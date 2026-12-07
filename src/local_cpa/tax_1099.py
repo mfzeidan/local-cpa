@@ -34,7 +34,7 @@ _EXPENSE_TYPES = frozenset({"EXPENSE", "EXPENDITURE", "OFU"})
 _CORPORATE_CLASSES = frozenset({"c_corp", "s_corp"})
 _RENT_WORD_RE = re.compile(r"\bRENTS?\b", re.IGNORECASE)
 _MEDICAL_WORD_RE = re.compile(
-    r"\b(?:MEDICAL|HEALTH\s*CARE|HEALTHCARE|CLINIC|DENTAL|DENTIST|DOCTOR|PHYSICIAN|HOSPITAL|PHARMACY|THERAPY|CHIROPRACT|OPTOMETR)\b",
+    r"\b(?:MEDICAL|HEALTH(?:\s*CARE)?|HEALTHCARE|CLINIC|DENTAL|DENTIST|DOCTOR|PHYSICIAN|HOSPITAL|LABS?|LABORATOR(?:Y|IES)|PHARMACY|THERAPY|CHIROPRACT(?:IC|OR)?|OPTOMETR(?:Y|IST)?)\b",
     re.IGNORECASE,
 )
 _LEGAL_WORD_RE = re.compile(
@@ -56,25 +56,27 @@ def _classify_1099_form_and_box(
     Classify a 1099-tracked vendor or unmapped payee into Form 1099-NEC vs. Form 1099-MISC
     and the corresponding IRS box label:
       - Rent accounts (e.g., Schedule C 6201/6202, S-Corp 6110, Partnership 6130) -> 1099-MISC Box 1 (Rents)
-      - Medical & health care payments (is_legal_or_medical=1, including corporate medical) -> 1099-MISC Box 6 (Medical & Health Care)
-      - Nonemployee compensation & legal services -> 1099-NEC Box 1 (Nonemployee Compensation)
+      - Medical & health care payments (is_legal_or_medical=1 with medical/health/clinic/doctor/
+        dental/hospital/lab/pharmacy keywords in vendor name, notes, or account name) -> 1099-MISC Box 6 (Medical & Health Care)
+      - Legal services (is_legal_or_medical=1 without medical keywords) -> 1099-NEC Box 1 (Nonemployee Compensation — Legal Services)
+      - Nonemployee compensation -> 1099-NEC Box 1 (Nonemployee Compensation)
     """
+    acct_names: List[str] = []
     for acode in accounts:
         ameta = account_meta.get(acode)
         if ameta is not None:
-            if _RENT_WORD_RE.search(str(ameta.get("name") or "")):
+            aname = str(ameta.get("name") or "")
+            acct_names.append(aname)
+            if _RENT_WORD_RE.search(aname):
                 return ("1099-MISC", "Box 1 (Rents)")
         elif acode in {"6201", "6202"}:
             return ("1099-MISC", "Box 1 (Rents)")
 
     if is_legal_or_medical:
-        v_text = f"{vendor_name} {vendor_notes}"
+        v_text = f"{vendor_name} {vendor_notes} {' '.join(acct_names)}"
         if _MEDICAL_WORD_RE.search(v_text):
             return ("1099-MISC", "Box 6 (Medical & Health Care)")
-        if _LEGAL_WORD_RE.search(v_text):
-            return ("1099-NEC", "Box 1 (Nonemployee Compensation)")
-        if str(tax_classification or "").strip().lower() in _CORPORATE_CLASSES:
-            return ("1099-MISC", "Box 6 (Medical & Health Care)")
+        return ("1099-NEC", "Box 1 (Nonemployee Compensation — Legal Services)")
 
     return ("1099-NEC", "Box 1 (Nonemployee Compensation)")
 

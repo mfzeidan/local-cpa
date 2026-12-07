@@ -176,13 +176,13 @@ def main(argv: Optional[List[str]] = None) -> None:
     sp_mcp.add_argument(
         "--enable-smb",
         action="store_true",
-        help="Enable opt-in Zero-Screen SMB Agent tools alongside the 38 core tools",
+        help="Enable opt-in Zero-Screen SMB Agent tools alongside the 45 core tools",
     )
     sp_mcp.add_argument(
         "--profile",
         choices=["core", "smb-agent", "full"],
         default=None,
-        help="MCP tool profile: core (default 38), smb-agent (22 zero-screen SMB tools), or full (all 60)",
+        help="MCP tool profile: core (default 45), smb-agent (25 zero-screen SMB tools), or full (all 70)",
     )
     sp_mcp.add_argument(
         "--transport",

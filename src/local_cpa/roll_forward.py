@@ -59,6 +59,7 @@ _BS_TYPES = frozenset(
         "CONTRA_ASSET",
         "DEFERRED_OUTFLOW",
         "LIABILITY",
+        "CONTRA_LIABILITY",
         "DEFERRED_INFLOW",
         "EQUITY",
         "FUND_BALANCE",
@@ -110,13 +111,14 @@ def _select_closing_equity_account(
 def _temporary_equity_accounts_for_template(template: str) -> frozenset[str]:
     """
     Return temporary period-activity equity accounts (draws, distributions, estimated taxes,
-    and period owner/partner contributions) that should close into Retained Earnings /
-    Opening Equity on year-end roll-forward so next year's lead sheets start at $0.00.
+    and period owner/partner contributions) that should close on year-end roll-forward
+    so next year's lead sheets start at $0.00.
     """
     canon = canonical_template_name(template or "schedule-c-cash")
     if canon == "s-corp-1120s":
         # 3000 Common Stock & Paid-In Capital stays permanent; 3100 is Retained Earnings / AAA.
-        # 3200 Shareholder Distributions & 3300 Shareholder Capital Contributions close into 3100.
+        # 3200 Shareholder Distributions closes into 3100 (AAA);
+        # 3300 Shareholder Capital Contributions closes into 3000 (APIC) per IRC § 1368(e)(1).
         return frozenset({"3200", "3300"})
     if canon in ("schedule-c-cash", "partnership-1065"):
         # 3000 Opening Balance Equity / Beginning Partner Capital is the permanent closing target.
@@ -126,6 +128,27 @@ def _temporary_equity_accounts_for_template(template: str) -> frozenset[str]:
         # 3000 Opening Balance Equity is the permanent closing target.
         return frozenset({"3100", "3200"})
     return frozenset()
+
+
+def _temporary_equity_closing_map(
+    template: str,
+    closing_equity_code: str,
+    target_accounts: Dict[str, Dict[str, str]],
+) -> Dict[str, str]:
+    """
+    Map each temporary equity account code to its permanent closing equity target account.
+    For S-Corps (IRC § 1368(e)(1)), 3300 Shareholder Capital Contributions closes into
+    3000 Common Stock & Paid-In Capital (not 3100 Retained Earnings / AAA), while
+    3200 Shareholder Distributions closes into 3100 Retained Earnings / AAA.
+    """
+    canon = canonical_template_name(template or "schedule-c-cash")
+    temp_codes = _temporary_equity_accounts_for_template(canon)
+    mapping = {code: closing_equity_code for code in temp_codes}
+    if canon == "s-corp-1120s" and "3300" in mapping:
+        apic = target_accounts.get("3000")
+        if apic and apic["acct_type"] in ("EQUITY", "FUND_BALANCE"):
+            mapping["3300"] = "3000"
+    return mapping
 
 
 def _default_target_slug(source_slug: str, target_tax_year: int) -> str:
@@ -470,7 +493,8 @@ def roll_forward_workspace(
                     ),
                 )
 
-        # Preserve source tax_profile and workspace policy keys in ext_meta
+        # Preserve source tax_profile (resetting prior-year safe-harbor figures so
+        # 2-year-stale tax/AGI are never silently copied into TY+1) and policy keys
         if src_tax_profile is not None:
             tgt_con.execute(
                 """
@@ -485,8 +509,8 @@ def roll_forward_workspace(
                     src_tax_profile["entity_type"],
                     src_tax_profile["filing_status"],
                     src_tax_profile["accounting_basis"],
-                    int(src_tax_profile["prior_year_tax_cents"]),
-                    int(src_tax_profile["prior_year_agi_cents"]),
+                    0,
+                    0,
                     int(src_tax_profile["w2_wages_cents"]),
                     src_tax_profile["is_sstb"],
                     now,
@@ -620,7 +644,9 @@ def roll_forward_workspace(
 
         # 4g. Compute and post Opening Balance Journal Entry per fund
         closing_equity_code = _select_closing_equity_account(template, tgt_accts)
-        temp_equity_codes = _temporary_equity_accounts_for_template(template)
+        temp_equity_map = _temporary_equity_closing_map(
+            template, closing_equity_code, tgt_accts
+        )
 
         # Group source balances by fund_code
         by_fund: Dict[str, List[Dict[str, Any]]] = {}
@@ -639,11 +665,12 @@ def roll_forward_workspace(
                 dr = int(r["dr_cents"])
                 cr = int(r["cr_cents"])
                 if atype in _BS_TYPES:
-                    if acode in temp_equity_codes and acode != closing_equity_code:
+                    target_close_code = temp_equity_map.get(acode)
+                    if target_close_code and acode != target_close_code:
                         net_dr = dr - cr
                         if net_dr != 0:
-                            net_dr_by_acct[closing_equity_code] = (
-                                net_dr_by_acct.get(closing_equity_code, 0) + net_dr
+                            net_dr_by_acct[target_close_code] = (
+                                net_dr_by_acct.get(target_close_code, 0) + net_dr
                             )
                             fund_temp_eq_cr += cr - dr
                     else:

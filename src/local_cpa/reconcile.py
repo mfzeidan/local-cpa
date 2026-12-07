@@ -235,26 +235,77 @@ def _compute_metrics_on_con(
     excluded_dup_count = int(txn_counts["excluded_cnt"])
     unposted_txn_count = int(txn_counts["unposted_cnt"])
 
-    opening_variance_cents = opening_cents - gl_opening_cents
     adjusted_bank_closing_cents = adjusted_statement_closing_cents(
         kind, closing_cents, dit_total_cents, oc_total_cents
     )
     variance_cents = adjusted_bank_closing_cents - gl_closing_cents
 
-    prior_finalized = con.execute(
-        """
-        SELECT id, period_end, closing_cents
-        FROM recon_statements
-        WHERE bank_account_id = ?
-          AND status = 'reconciled'
-          AND period_end < ?
-        ORDER BY period_end DESC
-        LIMIT 1
-        """,
-        (bank_account_id, p_start),
-    ).fetchone()
+    has_timing_cols = has_recon_timing_columns(con)
+    if has_timing_cols:
+        prior_finalized = con.execute(
+            """
+            SELECT id, period_end, closing_cents,
+                   deposits_in_transit_cents, outstanding_checks_cents
+            FROM recon_statements
+            WHERE bank_account_id = ?
+              AND status = 'reconciled'
+              AND period_end < ?
+            ORDER BY period_end DESC
+            LIMIT 1
+            """,
+            (bank_account_id, p_start),
+        ).fetchone()
+    else:
+        prior_finalized = con.execute(
+            """
+            SELECT id, period_end, closing_cents
+            FROM recon_statements
+            WHERE bank_account_id = ?
+              AND status = 'reconciled'
+              AND period_end < ?
+            ORDER BY period_end DESC
+            LIMIT 1
+            """,
+            (bank_account_id, p_start),
+        ).fetchone()
+
     has_prior_reconciliation = prior_finalized is not None
-    opening_variance_blocks = has_prior_reconciliation and opening_variance_cents != 0
+    prior_closing_cents = (
+        int(prior_finalized["closing_cents"]) if has_prior_reconciliation else None
+    )
+    prior_dit_cents = (
+        int(prior_finalized["deposits_in_transit_cents"] or 0)
+        if (has_prior_reconciliation and has_timing_cols)
+        else 0
+    )
+    prior_oc_cents = (
+        int(prior_finalized["outstanding_checks_cents"] or 0)
+        if (has_prior_reconciliation and has_timing_cols)
+        else 0
+    )
+
+    if has_prior_reconciliation:
+        adjusted_opening_cents = adjusted_statement_closing_cents(
+            kind, opening_cents, prior_dit_cents, prior_oc_cents
+        )
+        opening_variance_cents = adjusted_opening_cents - gl_opening_cents
+        statement_opening_continuity_blocks = opening_cents != prior_closing_cents
+        gl_opening_continuity_blocks = (
+            adjusted_statement_closing_cents(
+                kind, int(prior_closing_cents), prior_dit_cents, prior_oc_cents
+            )
+            != gl_opening_cents
+        )
+        opening_variance_blocks = (
+            statement_opening_continuity_blocks
+            or gl_opening_continuity_blocks
+            or opening_variance_cents != 0
+        )
+    else:
+        opening_variance_cents = opening_cents - gl_opening_cents
+        statement_opening_continuity_blocks = False
+        gl_opening_continuity_blocks = False
+        opening_variance_blocks = False
 
     blocking_reasons: List[str] = []
     if not chain_valid:
@@ -265,10 +316,17 @@ def _compute_metrics_on_con(
         blocking_reasons.append(
             f"{unposted_txn_count} unposted bank transaction(s) remain in period {p_start}..{p_end}."
         )
-    if opening_variance_blocks:
+    if statement_opening_continuity_blocks:
+        blocking_reasons.append(
+            f"Opening balance variance: statement opening ({opening_cents} cents) does not match "
+            f"prior finalized reconciliation closing ({prior_closing_cents} cents through "
+            f"{prior_finalized['period_end']}); resolve prior-period discrepancy before finalizing."
+        )
+    elif opening_variance_blocks:
         blocking_reasons.append(
             f"Opening balance variance is {opening_variance_cents} cents "
-            f"(statement opening={opening_cents}, GL opening={gl_opening_cents} as of {_day_before(p_start)} "
+            f"(statement opening={opening_cents}, prior DIT={prior_dit_cents}, "
+            f"prior OC={prior_oc_cents}, GL opening={gl_opening_cents} as of {_day_before(p_start)} "
             f"after prior finalized reconciliation through {prior_finalized['period_end']}); "
             "resolve prior-period discrepancy before finalizing."
         )

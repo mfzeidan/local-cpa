@@ -3053,9 +3053,9 @@ def reclass_posted_entry(
         in_tx = True
         ensure_smb_schema(con)
 
+        rev_clean = str(reviewed_by or "").strip()
         policy = get_workspace_policy(con)
         if policy.get("require_two_step_signoff", False):
-            rev_clean = str(reviewed_by or "").strip()
             if not rev_clean:
                 raise ValueError(
                     "Two-step sign-off required by workspace policy: pass a distinct `reviewed_by` "
@@ -3067,11 +3067,15 @@ def reclass_posted_entry(
                 )
 
         orig_je = con.execute(
-            "SELECT id, fund_code, entry_date, description, reference FROM journal_entries WHERE id = ?",
+            "SELECT id, fund_code, entry_date, description, reference, reverses_entry_id FROM journal_entries WHERE id = ?",
             (orig_id,),
         ).fetchone()
         if orig_je is None:
             raise ValueError(f"Journal entry #{orig_id} not found.")
+        if orig_je["reverses_entry_id"] is not None:
+            raise ValueError(
+                f"Cannot reclass journal entry #{orig_id}: it is itself a reversal of entry #{orig_je['reverses_entry_id']}."
+            )
 
         rev_row = con.execute(
             "SELECT id FROM journal_entries WHERE reverses_entry_id = ?",
@@ -3086,6 +3090,26 @@ def reclass_posted_entry(
         to_acct = _ensure_account_exists(con, to_account_code)
         if from_acct == to_acct:
             raise ValueError("from_account_code and to_account_code must be different.")
+
+        for check_acct in (from_acct, to_acct):
+            recon_row = con.execute(
+                """
+                SELECT MAX(rs.period_end) AS max_period_end
+                FROM recon_statements rs
+                JOIN bank_accounts ba ON ba.id = rs.bank_account_id
+                WHERE ba.account_code = ?
+                  AND rs.status = 'reconciled'
+                """,
+                (check_acct,),
+            ).fetchone()
+            max_pe = recon_row["max_period_end"] if recon_row is not None else None
+            if max_pe is not None and (
+                str(orig_je["entry_date"]) <= str(max_pe) or rdate <= str(max_pe)
+            ):
+                raise ValueError(
+                    f"Cannot reclass account '{check_acct}': bank account is reconciled through {max_pe} "
+                    f"(entry_date={orig_je['entry_date']}, reclass_date={rdate})."
+                )
         vid = _ensure_vendor_exists(con, vendor_id)
 
         orig_lines = con.execute(
@@ -3238,6 +3262,7 @@ def reclass_posted_entry(
                             "amount_cents": amt,
                             "side_moved": resolved_side,
                             "reason": reason_clean,
+                            "reviewed_by": rev_clean,
                         },
                         now,
                     )
@@ -3302,9 +3327,9 @@ def reverse_and_reopen_txn(
         in_tx = True
         ensure_smb_schema(con)
 
+        rev_clean = str(reviewed_by or "").strip()
         policy = get_workspace_policy(con)
         if policy.get("require_two_step_signoff", False):
-            rev_clean = str(reviewed_by or "").strip()
             if not rev_clean:
                 raise ValueError(
                     "Two-step sign-off required by workspace policy: pass a distinct `reviewed_by` "
@@ -3395,6 +3420,8 @@ def reverse_and_reopen_txn(
                     (f"Reopened after reversal #{rev_entry_id_i}: {reason_clean}", now, rid),
                 )
                 after = _review_snapshot(_fetch_txn_and_review(con, rid))
+                after["reversal_entry_id"] = rev_entry_id_i
+                after["reviewed_by"] = rev_clean
                 _log_review_event(con, rid, actor_clean, "reverse_and_reopen", before, after, now)
                 con.execute(
                     """

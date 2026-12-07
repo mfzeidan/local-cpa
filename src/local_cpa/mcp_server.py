@@ -1,8 +1,9 @@
 """
-LocalCPA Zero-Dependency Stdio MCP Server (JSON-RPC 2.0, MCP 2024-11-05).
-- 17 dedicated typed deterministic Python Decimal GAAP / GASB / Single Audit / Tax calculators
-- 11 append-only SQLite double-entry ledger, GASB encumbrance, and workpaper export tools
-- 2 local Hybrid BM25 + Bigram TF-IDF RRF standards RAG tools
+LocalCPA Zero-Dependency Stdio & Streamable HTTP MCP Server (JSON-RPC 2.0, MCP 2024-11-05).
+- 45 core deterministic tools (typed Python Decimal GAAP / GASB / Single Audit / Tax calculators,
+  append-only SQLite double-entry ledger & GASB encumbrance tools, intake/audit & workbook
+  inspection tools, and local Hybrid BM25 + Bigram TF-IDF RRF standards RAG tools)
+- 25 opt-in Zero-Screen SMB Agent tools (`--profile smb-agent` or `--profile full` for all 70)
 - Built-in CPA system prompt via MCP prompts/list & prompts/get
 - Strict path confinement (all db_path arguments confined inside LOCAL_CPA_HOME)
 - Safe stdio write default: direct ledger writes are blocked unless `--allow-direct-post`
@@ -680,13 +681,13 @@ def main(argv: Optional[List[str]] = None) -> None:
         "--enable-smb",
         action="store_true",
         default=False,
-        help="Enable opt-in Zero-Screen SMB Agent tools alongside the 38 core tools (sets profile=full).",
+        help="Enable opt-in Zero-Screen SMB Agent tools alongside the 45 core tools (sets profile=full).",
     )
     parser.add_argument(
         "--profile",
         choices=["core", "smb-agent", "full"],
         default=None,
-        help="MCP tool profile: 'core' (default 38 tools), 'smb-agent' (22 zero-screen SMB tools), or 'full' (all 60).",
+        help="MCP tool profile: 'core' (default 45 tools), 'smb-agent' (25 zero-screen SMB tools), or 'full' (all 70).",
     )
     parser.add_argument(
         "--transport",
