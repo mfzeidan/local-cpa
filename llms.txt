@@ -1,0 +1,36 @@
+# LocalCPA
+
+> Open-source (Apache-2.0), 100% local, zero-cloud-egress (`IRC § 7216`-safe) accounting, write-up, audit, and tax-planning workbench and MCP server for CPAs, bookkeepers, auditors, and small businesses — built with pure Python stdlib and exact `Decimal` / integer-cent arithmetic.
+
+Repository: https://github.com/mfzeidan/localcpa
+License: Apache-2.0
+Language & Runtime: Python 3.10+ (zero third-party core dependencies)
+
+## Core Positioning
+
+LocalCPA solves three specific problems that general-purpose cloud LLMs and generic expense trackers cannot:
+
+1. **`IRC § 7216`-Safe Local AI for CPAs & Tax Preparers:** Runs strictly on `127.0.0.1` with per-client `0600` SQLite ledgers, loopback-only LLM calls (Ollama / `llama.cpp`), proxy bypass, and redirect blocking — zero client Tax Return Information leaves the machine.
+2. **Deterministic Accounting & Tax Math for LLMs (70 MCP Tools):** Exposes 45 core deterministic tools (US GAAP, GASB, Single Audit, Federal Tax, Audit Sampling/JET, Append-Only Hash-Chained Ledger, Local Hybrid RAG) plus 25 SMB write-up tools (`--profile smb-agent`) over stdio and Streamable HTTP MCP (`localcpa-mcp` / `localcpa mcp`). Eliminates LLM arithmetic errors (`33–42%` raw frontier LLM accuracy → `100%` with LocalCPA tools on local 4B–8B models).
+3. **Upstream Write-Up + Institutional GASB & Single Audit in One Tool:** Turns messy bank/credit-card CSVs and digital PDFs into `$0.00`-tied-out double-entry books, Tax-Line Lead Sheets (`Schedule C`, `1120-S`, `1065`, `Schedule E`), `1099-NEC` prep worksheets, `1040-ES` safe-harbor estimates, and SHA-256-manifested `.zip` CPA workpaper binders — plus the only open-source deterministic toolset for GASB governmental fund accounting (GASB 33/34/87/96) and OMB `2 CFR Part 200` Single Audits.
+
+## Explicit Scope Boundaries
+
+- **Complementary to, not a replacement for, tax-filing software:** Prepares tied-out books and tax-line lead sheets ready for Drake, Lacerte, ProConnect, UltraTax, `@invaro/opentax`, or `filedcom/opentax`. Does not perform IRS MeF e-filing or state return preparation.
+- **Not a QuickBooks Online clone:** Intentionally excludes live Plaid/OAuth bank feeds, AR invoicing, AP bill-pay, and payroll filing.
+
+## Quickstart
+
+- Local Web UI (`http://127.0.0.1:8742`): `localcpa web` (or zero-install `PYTHONPATH=src python3 -m local_cpa web`)
+- Stdio MCP (Claude Code, Cursor, Codex): `localcpa-mcp`
+- Streamable HTTP MCP (`127.0.0.1:8743`, 256-bit Bearer token): `localcpa mcp --transport http --port 8743 --profile smb-agent`
+
+## Documentation Index
+
+- [README.md](https://github.com/mfzeidan/localcpa/blob/main/README.md): Overview, quickstart, 70-tool inventory, benchmarks, FAQ, and comparison matrix.
+- [docs/zero-screen-agent-mode.md](https://github.com/mfzeidan/localcpa/blob/main/docs/zero-screen-agent-mode.md): Headless Streamable HTTP & stdio MCP setup for AI agents (Grok Bot, Claude Code, Cursor, local Ollama).
+- [docs/competitive-eval.md](https://github.com/mfzeidan/localcpa/blob/main/docs/competitive-eval.md): Empirical comparison against `@invaro/opentax`, `filedcom/opentax`, Beancount, TaxHacker, and OpenAccountants.
+- [docs/smb-product-architecture-design.md](https://github.com/mfzeidan/localcpa/blob/main/docs/smb-product-architecture-design.md): SMB CPA write-up architecture, Schema v2 + sidecar tables, and guardrails (`XFER`, `DRAW`, `1099-K`, `1099-NEC`, `$2,500` de minimis).
+- [docs/release-packaging.md](https://github.com/mfzeidan/localcpa/blob/main/docs/release-packaging.md): Standalone macOS/Windows desktop packaging specs.
+- [skills/local-cpa-agent/SKILL.md](https://github.com/mfzeidan/localcpa/blob/main/skills/local-cpa-agent/SKILL.md): Agent skill instructions for zero-screen monthly close over MCP.
+- [AGENTS.md](https://github.com/mfzeidan/localcpa/blob/main/AGENTS.md): Architectural invariants and engineering guardrails.

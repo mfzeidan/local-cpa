@@ -22,7 +22,7 @@ https://github.com/user-attachments/assets/85a6a239-8728-4427-8a63-b810dc8a09a6
 
 <br />
 
-[30-Second Quickstart](#30-second-quickstart) · [Zero-Screen Agent Mode (Grok Bot / MCP)](#zero-screen-agent-mode-grok-bot-claude-code--mcp) · [How It Works](#how-it-works-statements-in--signed-workpaper-binder-out) · [Benchmarks](#reproducible-benchmarks-26--99-across-8-local-models--external-close-evals) · [45 Core / 70 Total Tools](#45-core-deterministic-tools) · [Privacy & IRC § 7216](#privacy--security-architecture)
+[30-Second Quickstart](#30-second-quickstart) · [Zero-Screen Agent Mode (Grok Bot / MCP)](#zero-screen-agent-mode-grok-bot-claude-code--mcp) · [How It Works](#how-it-works-statements-in--signed-workpaper-binder-out) · [Benchmarks](#reproducible-benchmarks-26--99-across-8-local-models--external-close-evals) · [45 Core / 70 Total Tools](#45-core-deterministic-tools) · [How LocalCPA Compares](#how-localcpa-compares) · [FAQ](#frequently-asked-questions) · [Privacy & IRC § 7216](#privacy--security-architecture)
 
 </div>
 
@@ -306,6 +306,40 @@ localcpa doctor
 
 ---
 
+## How LocalCPA Compares
+
+LocalCPA is designed to be **complementary** to tax-filing software and cloud ERPs rather than a bloated clone (full empirical evaluation in [`docs/competitive-eval.md`](./docs/competitive-eval.md)):
+
+| Tool | Best For | Zero Cloud Egress (`IRC § 7216`) | Double-Entry & `$0.00` Tie-Outs | Deterministic CPA / GAAP / GASB / Audit Tools | MCP Server | License & Stack |
+|---|---|---:|---:|---:|---:|---|
+| **LocalCPA** | Local CPA write-up, audit tie-outs, GASB/Single Audit & agentic close | **Yes (`127.0.0.1` only)** | **Yes (hash-chained SQLite)** | **Yes (70 exact-`Decimal` tools)** | **Yes (stdio & HTTP)** | **Apache-2.0 · Pure Python stdlib** |
+| **QuickBooks Online** | Cloud day-to-day invoicing, AR/AP, Plaid feeds & payroll | No (cloud SaaS) | Yes | No GASB / Single Audit / MCP | No | Proprietary SaaS |
+| **Beancount / hledger** | Developer plain-text personal & small-biz ledgers | Yes (local text files) | Yes | No CPA guardrails, GASB, or tax lead sheets | Community plugins | GPL-2.0 / GPL-3.0 |
+| **`@invaro/opentax` & `filedcom/opentax`** | Full Form 1040 / state tax return & MeF XML calculation | `@invaro` pings telemetry by default; `filedcom` offline | No (tax return engine only) | Tax forms only (no ledger, GAAP, GASB, or audit) | Yes (`@invaro`) | BSL 1.1 / AGPL-3.0 · TypeScript |
+| **TaxHacker** | Self-hosted receipt OCR & flat expense tagging | Optional (local LLM) | No (flat expense DB) | No | No | MIT · Next.js + Docker |
+| **Cloud LLMs (ChatGPT / Claude)** | General prose & code | No (requires § 7216 consent for client TRI) | No (`33–42%` raw accuracy on bank CSVs) | No (mental math hallucinations) | MCP clients | Proprietary Cloud |
+
+---
+
+## Frequently Asked Questions
+
+### Can CPAs use AI on client bank statements without violating IRC § 7216?
+Under `Treas. Reg. § 301.7216-1(b)(5)`, disclosing identifiable client Tax Return Information (bank statements, K-1s, trial balances, SSNs) to a third-party cloud LLM API generally requires standalone written taxpayer consent (`Rev. Proc. 2013-14`). **LocalCPA** avoids third-party disclosure by running strictly on `127.0.0.1` with zero external telemetry, isolated `0600` per-client SQLite databases, and loopback-only local LLM calls (Ollama / `llama.cpp`) with proxy bypass and redirect blocking.
+
+### Does LocalCPA work as an accounting & bookkeeping MCP server for Claude Code, Cursor, or local LLMs?
+Yes. Run `localcpa-mcp` (stdio) or `localcpa mcp --transport http --port 8743 --profile smb-agent` (Streamable HTTP with a 256-bit Bearer token) to expose **45 core deterministic tools** (GAAP, GASB, Single Audit, Federal Tax, Audit Sampling/JET, `.xlsx` Workbook Audit, Append-Only Ledger, Standards RAG) and **25 zero-screen SMB write-up tools** (**70 total**). Ledger writes are blocked by default unless `--allow-direct-post` is passed, and cloud MCP client setup requires explicit `--acknowledge-cloud-egress`.
+
+### Is LocalCPA a replacement for QuickBooks Online or Form 1040 e-filing software?
+No — it is **upstream and complementary**. LocalCPA intentionally omits live Plaid bank feeds, AR invoicing, AP bill-pay, payroll filing, and IRS MeF e-filing. It takes messy bank/card CSVs and digital PDFs and produces `$0.00`-reconciled double-entry books, Tax-Line Lead Sheets (`Schedule C`, `1120-S`, `1065`, `Schedule E`), `1099-NEC` prep worksheets, `1040-ES` estimates, and SHA-256-manifested `.zip` workpaper binders ready for Drake, Lacerte, ProConnect, UltraTax, or open tax-filing engines.
+
+### Does LocalCPA support GASB governmental fund accounting and OMB Single Audits?
+Yes. LocalCPA is the only open-source deterministic toolset with built-in **GASB** calculators (`calc_gasb34` modified-accrual → government-wide bridge, `calc_sbita` GASB 96, `calc_gasb_tax` GASB 33 60-day property tax, `calc_lease` GASB 87), an append-only `gasb-municipal` fund ledger with budgetary encumbrances, and an **OMB `2 CFR Part 200` Single Audit** tool (`calc_single_audit`) implementing the 2024 Revision `$1,000,000` audit threshold (`§ 200.501`) and Type A/B major-program coverage (`§ 200.518`).
+
+### Why does LocalCPA use deterministic Python tools instead of letting an LLM do the math?
+Even frontier cloud LLMs score only `33%–42%` when asked to reconcile raw bank/card CSVs and propagate Schedule C profit into `1040-ES` math, and stock local 8B models score `5%` on exact GAAP/GASB/Tax calculations. Moving every dollar calculation, tie-out, and statutory table into exact-`Decimal` / integer-cent tools lifts **7 of 8 tested local models to `12/12 (100%)`** (`+73 pp` average) while running `1.4×–9.2×` faster and staying completely offline.
+
+---
+
 ## Releases & Community
 
 - [x] **v0.1 – v0.2:** 23 exact-`Decimal` GAAP / GASB / Single Audit / Tax / MUS calculators, tamper-evident Schema v2 ledger, Hybrid RAG, 38-tool MCP server, and offline Web UI.
@@ -313,7 +347,7 @@ localcpa doctor
 - [x] **v0.4:** Optional MIT `pdfplumber` digital bank-statement PDF intake, receipt matching, Direct Cash Flow (ASC 230), and improved 1040 tool routing.
 - [x] **v0.5:** S-Corp (`1120-S`), Partnership (`1065`), and Rental (`Schedule E`) Lead Sheets, Preparer → Reviewer two-step sign-off, loopback Ollama Vision receipt OCR, PDF statement header guardrails, and PyInstaller macOS/Windows desktop packaging specs.
 
-Have a feature request, bank CSV/PDF format, or merchant pack addition? Open a **GitHub Issue or Discussion** (see [CONTRIBUTING.md](./CONTRIBUTING.md) and [AGENTS.md](./AGENTS.md)) — run tests with `PYTHONPATH=src python3 -m unittest discover -s tests -v`.
+Hit a setup snag, have a bank CSV/PDF format to add, or want to share what's missing before you'd use LocalCPA on real books? Start a thread in **[GitHub Discussions](https://github.com/mfzeidan/localcpa/discussions)** or open a **[Feedback / Bank Format Issue](https://github.com/mfzeidan/localcpa/issues/new?template=feedback-or-bank-format.md)** (see [CONTRIBUTING.md](./CONTRIBUTING.md) and [AGENTS.md](./AGENTS.md)) — run tests with `PYTHONPATH=src python3 -m unittest discover -s tests -v`.
 
 ---
 

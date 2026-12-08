@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "localcpa"
-version = "0.5.0"
+version = "0.5.1"
 description = "LocalCPA: 100% local, zero-cloud-egress deterministic accounting, US GAAP, GASB, Single Audit & Tax MCP workbench and local browser UI."
 readme = "README.md"
 license = { text = "Apache-2.0" }
@@ -14,15 +14,21 @@ authors = [
 ]
 keywords = [
     "accounting",
+    "bookkeeping",
     "cpa",
+    "irc-7216",
     "mcp",
+    "mcp-server",
     "gasb",
     "gaap",
     "single-audit",
     "double-entry",
     "ledger",
     "local-llm",
+    "ollama",
     "tax",
+    "tax-planning",
+    "write-up",
     "privacy",
 ]
 classifiers = [
@@ -52,8 +58,10 @@ local-cpa-mcp = "local_cpa.mcp_server:main"
 
 [project.urls]
 Homepage = "https://github.com/mfzeidan/localcpa"
+Documentation = "https://github.com/mfzeidan/localcpa/blob/main/README.md"
 Repository = "https://github.com/mfzeidan/localcpa"
 Issues = "https://github.com/mfzeidan/localcpa/issues"
+Discussions = "https://github.com/mfzeidan/localcpa/discussions"
 
 [tool.setuptools.packages.find]
 where = ["src"]
