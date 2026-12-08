@@ -5,9 +5,10 @@
 
 ### The 100% Local, `IRC § 7216`-Safe Write-Up, Audit & Tax-Planning Workbench for CPAs
 
-[![License](https://img.shields.io/badge/License-Apache_2.0-0f4c81.svg)](./LICENSE)
-[![Python](https://img.shields.io/badge/Python-3.10%2B-3776ab.svg)](./pyproject.toml)
-[![Dependencies](https://img.shields.io/badge/Dependencies-Zero_(stdlib)-065f46.svg)](./pyproject.toml)
+[![PyPI](https://img.shields.io/pypi/v/localcpa?color=0f4c81)](https://pypi.org/project/localcpa/)
+[![License](https://img.shields.io/badge/License-Apache_2.0-0f4c81.svg)](https://github.com/mfzeidan/localcpa/blob/main/LICENSE)
+[![Python](https://img.shields.io/badge/Python-3.10%2B-3776ab.svg)](https://github.com/mfzeidan/localcpa/blob/main/pyproject.toml)
+[![Dependencies](https://img.shields.io/badge/Dependencies-Zero_(stdlib)-065f46.svg)](https://github.com/mfzeidan/localcpa/blob/main/pyproject.toml)
 [![Tools](https://img.shields.io/badge/Deterministic_Tools-45_Core_+_25_SMB_(70_Total)-111827.svg)](#45-core-deterministic-tools)
 [![Privacy](https://img.shields.io/badge/Privacy-100%25_Local_%7C_IRC_7216_Safe-065f46.svg)](#privacy--security-architecture)
 
@@ -44,20 +45,24 @@ https://github.com/user-attachments/assets/85a6a239-8728-4427-8a63-b810dc8a09a6
 
 ## 30-Second Quickstart
 
-**Zero third-party Python packages required.** Runs out of the box on Python `3.10+`:
+**Zero third-party Python packages required.** Runs out of the box on Python `3.10+` via [PyPI](https://pypi.org/project/localcpa/) or the [Official MCP Registry](https://registry.modelcontextprotocol.io/v0.1/servers?search=localcpa) (`io.github.mfzeidan/localcpa`):
 
 ```bash
-git clone https://github.com/mfzeidan/localcpa.git
-cd localcpa
-python3 -m venv .venv && .venv/bin/pip install -e .
-localcpa web
+# Instant launch (zero repo clone, zero venv):
+uvx localcpa web
+
+# Or install via pip / pipx:
+pip install localcpa && localcpa web
+
+# Or run directly as a stdio MCP server (Claude Code / Cursor / Codex):
+uvx localcpa mcp
 ```
 
-> **Repo vs. CLI naming & offline execution:** The canonical GitHub repository and Python package are [`https://github.com/mfzeidan/localcpa`](https://github.com/mfzeidan/localcpa) (`localcpa`), and both `localcpa` and `local-cpa` are installed as CLI entrypoints. For **strictly offline / no-`setuptools` execution** directly from a checkout, run `PYTHONPATH=src python3 -m local_cpa web` — and run the full zero-install test suite with `PYTHONPATH=src python3 -m unittest discover -s tests -v`.
+> **From-source / strictly offline execution:** Clone [`https://github.com/mfzeidan/localcpa`](https://github.com/mfzeidan/localcpa) (`localcpa`; both `localcpa` and `local-cpa` are installed as CLI entrypoints) and run `PYTHONPATH=src python3 -m local_cpa web` directly with zero build tools — and run the full zero-install test suite with `PYTHONPATH=src python3 -m unittest discover -s tests -v`.
 
 Opens **`http://127.0.0.1:8742`** offline (strict CSP, zero external CDNs). Click **Load Sample Client (Apex Plumbing Demo)** (or run `localcpa smb seed-demo`) to load 12 months of `$0.00`-tied-out Schedule C statements **plus a small set of intentional open exceptions (`needs_review`, `ask_client`, and a missing W-9)** so you can test the review queue, CPA guardrails, and 1099-NEC chase list immediately.
 
-> **Optional extras:** `.venv/bin/pip install -e '.[pdf-intake]'` adds MIT-licensed `pdfplumber` for digital bank-statement PDF parsing (`localcpa smb import-pdf`). `.venv/bin/pip install -e '.[pdf]'` adds `pymupdf` (AGPL-3.0) for local IRS/standards PDF ingestion (`localcpa rag`). macOS/Windows desktop packaging specs live in [`docs/release-packaging.md`](./docs/release-packaging.md).
+> **Optional extras:** `pip install 'localcpa[pdf-intake]'` adds MIT-licensed `pdfplumber` for digital bank-statement PDF parsing (`localcpa smb import-pdf`). `pip install 'localcpa[pdf]'` adds `pymupdf` (AGPL-3.0) for local IRS/standards PDF ingestion (`localcpa rag`). macOS/Windows desktop packaging specs live in [`docs/release-packaging.md`](https://github.com/mfzeidan/localcpa/blob/main/docs/release-packaging.md).
 
 ### Zero-Screen Agent Mode (Grok Bot, Claude Code & MCP)
 
@@ -71,7 +76,7 @@ localcpa mcp --transport http --port 8743 --profile smb-agent
 grok mcp add --transport http --header "Authorization: Bearer <token>" localcpa http://127.0.0.1:8743/mcp
 ```
 
-> **`IRC § 7216` Note:** Business owners closing *their own* books can pair LocalCPA with any agent. Paid tax preparers / CPA firms handling *client* Tax Return Information must keep inference on `127.0.0.1` (Ollama / `llama.cpp`) for zero-consent compliance, or obtain standalone written taxpayer consent (`Rev. Proc. 2013-14`) before connecting a cloud LLM. Full setup, Bearer auth, stdio JSON config, and headless CLI reference live in [`docs/zero-screen-agent-mode.md`](./docs/zero-screen-agent-mode.md) and [`skills/local-cpa-agent/SKILL.md`](./skills/local-cpa-agent/SKILL.md).
+> **`IRC § 7216` Note:** Business owners closing *their own* books can pair LocalCPA with any agent. Paid tax preparers / CPA firms handling *client* Tax Return Information must keep inference on `127.0.0.1` (Ollama / `llama.cpp`) for zero-consent compliance, or obtain standalone written taxpayer consent (`Rev. Proc. 2013-14`) before connecting a cloud LLM. Full setup, Bearer auth, stdio JSON config, and headless CLI reference live in [`docs/zero-screen-agent-mode.md`](https://github.com/mfzeidan/localcpa/blob/main/docs/zero-screen-agent-mode.md) and [`skills/local-cpa-agent/SKILL.md`](https://github.com/mfzeidan/localcpa/blob/main/skills/local-cpa-agent/SKILL.md).
 
 ---
 
@@ -80,7 +85,7 @@ grok mcp add --transport http --header "Authorization: Bearer <token>" localcpa 
 Built for the real catch-up and monthly write-up loop — ready to key into Drake, Lacerte, ProConnect, UltraTax, or open tax-filing engines:
 
 <div align="center">
-  <img src="./docs/assets/localcpa-demo.gif" alt="LocalCPA Live Browser Workbench Walkthrough — Bank Tie-Out, Guardrails, Schedule C & Year-End Binder" width="840" />
+  <img src="https://raw.githubusercontent.com/mfzeidan/localcpa/main/docs/assets/localcpa-demo.gif" alt="LocalCPA Live Browser Workbench Walkthrough — Bank Tie-Out, Guardrails, Schedule C & Year-End Binder" width="840" />
   <br />
   <sub>Live offline browser workbench on <code>http://127.0.0.1:8742</code> — Chase CSV `$0.00` tie-out, CPA guardrails, Schedule C + M-1 bridge, and year-end binder.</sub>
 </div>
@@ -117,43 +122,55 @@ flowchart LR
 
 ## Reproducible Benchmarks: 26% → 99% Across 8 Local Models (+ External Close Evals)
 
-> Archived JSON receipts for the 2026-12-06 8-model SMB A/B runs, Red-Team-30, 100-problem calc A/B, and Apple Silicon payee checks live in [`benchmarks/results/`](./benchmarks/results/) and can be reproduced against any local Ollama / `llama.cpp` server (third-party external close dev-set evals are summarized below for engineering diagnostics without bundled dataset receipts).
+> Archived JSON receipts for the 2026-12-06 8-model SMB A/B runs (with `Qwen4-35B-A3B` refreshed on the `v0.5.1` fair preamble), Red-Team-30, TaxBench-24, 100-problem calc A/B, and Apple Silicon payee checks live in [`benchmarks/results/`](https://github.com/mfzeidan/localcpa/tree/main/benchmarks/results) and can be reproduced against any local Ollama / `llama.cpp` server (third-party external close dev-set evals are summarized below for engineering diagnostics without bundled dataset receipts).
 
 <div align="center">
-  <img src="./docs/assets/benchmark-qwen4-card.png" alt="LocalCPA Qwen4-35B-A3B Full-Year CPA Close & Red-Team-30 Benchmark" width="840" />
+  <img src="https://raw.githubusercontent.com/mfzeidan/localcpa/main/docs/assets/benchmark-qwen4-card.png" alt="LocalCPA Qwen4-35B-A3B Full-Year CPA Close & Red-Team-30 Benchmark" width="840" />
 </div>
 
 ### End-to-End SMB Write-Up Eval (`8` Local Models × `12` Exact-Cent Workpaper Tasks)
 
-Same 12-month checking + credit-card dataset (`Apex Plumbing & Drain LLC` — 147 rows across 8 quarterly CSVs for the 12-question A/B benchmark, distinct from the 257-row / 24-monthly-statement write-up classifier dataset) across 12 workpaper tasks (Schedule C Lines 1/28/31, `IRC § 274(n)` 50% meals M-1 bridge, Book Net Income, Owner Draws, Balance Sheet cash/assets, TY2026 `$2,000` 1099-NEC W-9 chase list excluding card rails, 1040-ES safe harbor, `$2,500` de minimis & `1099-K` Stripe gross-up flags). All 8 local models evaluated on **RTX PRO 4500 Blackwell (32 GB)** via local `llama.cpp` / Ollama (commit `3b5f0c1`‡, `0` auto-posted rows, `100%` `verify_chain` pass):
+Same 12-month checking + credit-card dataset (`Apex Plumbing & Drain LLC` — 147 rows across 8 quarterly CSVs for the 12-question A/B benchmark, distinct from the 257-row / 24-monthly-statement write-up classifier dataset) across 12 workpaper tasks (Schedule C Lines 1/28/31, `IRC § 274(n)` 50% meals M-1 bridge, Book Net Income, Owner Draws, Balance Sheet cash/assets, TY2026 `$2,000` 1099-NEC W-9 chase list excluding card rails, 1040-ES safe harbor, `$2,500` de minimis & `1099-K` Stripe gross-up flags). All 8 local models evaluated on **RTX PRO 4500 Blackwell (32 GB)** via local `llama.cpp` / Ollama (`0` auto-posted rows, `100%` `verify_chain` pass):
 
 | Model | Class | Naked *(Raw CSVs, Zero Tools)* | + LocalCPA Tools (`SMB_ASK_TOOLS`) | Speedup | Write-Up Classifier |
 |---|---|---:|---:|---:|---:|
-| **`Qwen4-35B-A3B`** *(UD-Q4_K_XL)* | Local 35B MoE (`127.0.0.1`) | `5/12` (`41.7%`) · `69.4s` | **`12/12` (`100.0%`)** · **`20.3s`** | **`3.4×`** | **`10/10` (`100%`)** · `5.3s` |
-| **`CPA-Qwen3-8B-v0`** *(Q4_K_M)* | Local 8B (`127.0.0.1`) | `3/12` (`25.0%`) · `164.9s` | **`12/12` (`100.0%`)** · `83.8s` | **`2.0×`** | **`10/10` (`100%`)** · `9.9s` |
-| **`Fin-R1`** *(Q4_K_M)* | Local 7B (`127.0.0.1`) | `1/12` (`8.3%`) · `106.4s` | **`12/12` (`100.0%`)** · `47.2s` | **`2.3×`** | **`10/10` (`100%`)** · `16.9s` |
-| **`Qwen3-14B-Bookkeeper`** *(Q8_0)* | Local 14B (`127.0.0.1`) | `4/12` (`33.3%`) · `572.7s` | **`12/12` (`100.0%`)** · `254.1s` | **`2.3×`** | `9/10` (`90%`) · `25.9s` |
-| **`qwen3.6:27b`** | Local 27B Dense (`127.0.0.1`) | `3/12` (`25.0%`) · `631.1s` | **`12/12` (`100.0%`)** · `279.1s` | **`2.3×`** | **`10/10` (`100%`)** · `35.7s` |
-| **`qwen3.6:35b-a3b`** | Local 35B MoE (`127.0.0.1`) | `4/12` (`33.3%`) · `242.0s` | **`12/12` (`100.0%`)** · `167.1s` | **`1.4×`** | **`10/10` (`100%`)** · `80.4s` |
-| **`gpt-oss:20b`** | Local 20B (`127.0.0.1`) | `1/12` (`8.3%`) · `259.5s` | **`12/12` (`100.0%`)** · `191.4s` | **`1.4×`** | `5/10` (`50%`) · `197.5s` |
-| **`qwen3:8b`** | Local 8B *(Laptop, `127.0.0.1`)* | `4/12` (`33.3%`) · `134.4s` | **`11/12` (`91.7%`)** · **`14.6s`** | **`9.2×`** | **`10/10` (`100%`)** · `10.6s` |
+| **`Qwen4-35B-A3B`** *(UD-Q4_K_XL, `v0.5.1` fair preamble)* | Local 35B MoE (`127.0.0.1`) | `5/12` (`41.7%`) · `67.2s` | **`12/12` (`100.0%`)** · **`20.4s`** | **`3.3×`** | **`10/10` (`100%`)** · `5.3s` |
+| **`CPA-Qwen3-8B-v0`** *(Q4_K_M)*‡ | Local 8B (`127.0.0.1`) | `3/12` (`25.0%`) · `164.9s` | **`12/12` (`100.0%`)** · `83.8s` | **`2.0×`** | **`10/10` (`100%`)** · `9.9s` |
+| **`Fin-R1`** *(Q4_K_M)*‡ | Local 7B (`127.0.0.1`) | `1/12` (`8.3%`) · `106.4s` | **`12/12` (`100.0%`)** · `47.2s` | **`2.3×`** | **`10/10` (`100%`)** · `16.9s` |
+| **`Qwen3-14B-Bookkeeper`** *(Q8_0)*‡ | Local 14B (`127.0.0.1`) | `4/12` (`33.3%`) · `572.7s` | **`12/12` (`100.0%`)** · `254.1s` | **`2.3×`** | `9/10` (`90%`) · `25.9s` |
+| **`qwen3.6:27b`**‡ | Local 27B Dense (`127.0.0.1`) | `3/12` (`25.0%`) · `631.1s` | **`12/12` (`100.0%`)** · `279.1s` | **`2.3×`** | **`10/10` (`100%`)** · `35.7s` |
+| **`qwen3.6:35b-a3b`**‡ | Local 35B MoE (`127.0.0.1`) | `4/12` (`33.3%`) · `242.0s` | **`12/12` (`100.0%`)** · `167.1s` | **`1.4×`** | **`10/10` (`100%`)** · `80.4s` |
+| **`gpt-oss:20b`**‡ | Local 20B (`127.0.0.1`) | `1/12` (`8.3%`) · `259.5s` | **`12/12` (`100.0%`)** · `191.4s` | **`1.4×`** | `5/10` (`50%`) · `197.5s` |
+| **`qwen3:8b`**‡ | Local 8B *(Laptop, `127.0.0.1`)* | `4/12` (`33.3%`) · `134.4s` | **`11/12` (`91.7%`)** · **`14.6s`** | **`9.2×`** | **`10/10` (`100%`)** · `10.6s` |
 | **Frontier Cloud (Flagship)** | Cloud Frontier *(Synthetic Ref.)*† | `5/12` (`41.7%`) | **`12/12` (`100.0%`)** | — | — |
 | **Frontier Cloud (Fast)** | Cloud Fast *(Synthetic Ref.)*† | `4/12` (`33.3%`) | **`12/12` (`100.0%`)** | — | — |
 
-<sub>†Cloud rows ran on synthetic demo data via read-only CLI tools for reference only; LocalCPA's built-in <code>Ask</code> loop enforces <code>127.0.0.1</code>-only connections. ‡Archived <code>3b5f0c1</code> <code>smb_ab_*.json</code> receipts were captured prior to the <code>0c50916</code>/<code>v0.5.1</code> naked-preamble alignment (which dynamically discloses workspace opening balances, prior-year tax profile, estimated payments, unposted queue scope, and Q1–Q3 Stripe gross-up splits to the naked arm) and will be refreshed on the next GPU sweep. On our 30-trap adversarial <code>Red-Team-30</code> suite (incomplete-fact refusals, executive sycophancy, GAAP/GASB/Tax traps), <code>Qwen4-35B-A3B</code> also jumped from <code>25/30</code> (<code>83.3%</code>, <code>636s</code>) naked to <b><code>29/30</code> (<code>96.7%</code>, <code>219s</code>, <code>2.9×</code> faster)</b> with LocalCPA tools (<a href="./benchmarks/results/red_team_30_qwen4-35b-a3b-ud-q4-k-xl_naked.json">naked</a> · <a href="./benchmarks/results/red_team_30_qwen4-35b-a3b-ud-q4-k-xl_tools.json">tools</a>).</sub>
+<sub>†Cloud rows ran on synthetic demo data via read-only CLI tools for reference only; LocalCPA's built-in <code>Ask</code> loop enforces <code>127.0.0.1</code>-only connections. ‡The <code>Qwen4-35B-A3B</code> receipt (<a href="https://github.com/mfzeidan/localcpa/blob/main/benchmarks/results/smb_ab_qwen4_35b-a3b.json">smb_ab_qwen4_35b-a3b.json</a>) was refreshed on the post-<code>0c50916</code>/<code>v0.5.1</code> fair-preamble harness (which dynamically discloses workspace opening balances, prior-year tax profile, estimated payments, unposted queue scope, and Q1–Q3 Stripe gross-up splits to the naked arm) and held identically at <code>5/12 (41.7%)</code> naked → <code>12/12 (100.0%)</code> with tools. The remaining 7 archived Ollama receipts are from commit <code>3b5f0c1</code>. On <code>Red-Team-30</code>, <code>Qwen4-35B-A3B</code> jumped from <code>25/30</code> (<code>83.3%</code>, <code>636s</code>) naked to <b><code>29/30</code> (<code>96.7%</code>, <code>219s</code>, <code>2.9×</code> faster)</b> (<a href="https://github.com/mfzeidan/localcpa/blob/main/benchmarks/results/red_team_30_qwen4-35b-a3b-ud-q4-k-xl_naked.json">naked</a> · <a href="https://github.com/mfzeidan/localcpa/blob/main/benchmarks/results/red_team_30_qwen4-35b-a3b-ud-q4-k-xl_tools.json">tools</a>), and on <code>TaxBench-24</code> (2026 OBBBA, S-Corp comp, Form 7203 basis, EMTR cliffs, Form 2210 &amp; <code>NEEDS_FACTS</code>), it jumped from <code>4/24</code> (<code>16.7%</code>) naked to <b><code>20/24</code> (<code>83.3%</code>, <code>5.0×</code>)</b> (<a href="https://github.com/mfzeidan/localcpa/blob/main/benchmarks/results/tax_bench_24_qwen4_35b-a3b.json">receipt</a>).</sub>
 
 **Key takeaway:**
-- **Structured SMB Write-Up (`100%` Local, `$0/M` tokens, `IRC § 7216`-safe):** Naked local models average **`26.0%`** (`1/12–5/12`). With LocalCPA tools, **7 of 8 local models hit `12/12 (100.0%)`** (avg **`99.0%`**, **`+73.0 pp`**) while running **`1.4×–9.2×` faster** — including **`Qwen4-35B-A3B` (`12/12` in `20.3s`, `10/10` write-up classifier in `5.3s`)** and laptop-class **`qwen3:8b` (`11/12` in `14.6s`, `9.2×` faster)**.
+- **Structured SMB Write-Up (`100%` Local, `$0/M` tokens, `IRC § 7216`-safe):** Naked local models average **`26.0%`** (`1/12–5/12`). With LocalCPA tools, **7 of 8 local models hit `12/12 (100.0%)`** (avg **`99.0%`**, **`+73.0 pp`**) while running **`1.4×–9.2×` faster** — including **`Qwen4-35B-A3B` (`12/12` in `20.4s`, `10/10` write-up classifier in `5.3s`, `20/24` on `TaxBench-24`)** and laptop-class **`qwen3:8b` (`11/12` in `14.6s`, `9.2×` faster)**.
 - **Third-Party Raw-Workbook Close Evals (`LevelBench-100` & `Mercor APEX-Accounting` dev set\*):** With LocalCPA's pure-stdlib `workbook_audit` MCP tools (`workbook_inspect`, `workbook_query`, `workbook_reconcile`), a frontier MCP agent hits **`93.3%` exact-cent trap recall (`14/15`, `80.0%` all-traps)** on 15 real 2026 `.xlsx` `LevelBench-100` closes and **`~85%+`** on spreadsheet-computable criteria in the `APEX-Accounting` dev set (`47/89` overall without Mail MCP) — while showing that sprawling 90-file multi-hop closes still benefit from frontier reasoning over local 35B models.
 
 <sub>\*Dev-set evaluations are for transparent engineering diagnostics and are not directly comparable to closed leaderboards.</sub>
 
 <details>
-<summary><b>More Benchmarks:</b> 100-Problem GAAP/GASB/Tax A/B (<code>5% → 81%</code>), 16 GB MacBook Air Payee Check &amp; Why Stock + Tools Beats Fine-Tuning</summary>
+<summary><b>More Benchmarks:</b> TaxBench-24 OBBBA (<code>17% → 83%</code>), 100-Problem GAAP/GASB/Tax A/B (<code>5% → 81%</code>), 16 GB MacBook Air Check &amp; Why Stock + Tools Beats Fine-Tuning</summary>
+
+#### TaxBench-24: 2026 OBBBA &amp; Practitioner Tax Traps (`N = 24`)
+
+Controlled A/B (`FAIR_SYSTEM_PROMPT`, `temperature=0`, `±$1.50` / `±0.15%` tolerance) covering TY2026 OBBBA Form 1040 traps (`6`), S-Corp 4-way comp (`4`), Form 7203 stock/debt basis (`4`), Year-End EMTR cliffs (`4`), Form 2210 penalty &amp; Dec 31 W-2 withholding cure (`3`), and `NEEDS_FACTS` abstention (`3`):
+
+| Local Model | Naked (`N=24`) | + LocalCPA Tools (`N=24`) | Delta | Receipt |
+|---|---:|---:|---:|---|
+| **`Qwen4-35B-A3B`** *(UD-Q4_K_XL)* | `4/24` (`16.7%`) · `142.2s` | **`20/24` (`83.3%`)** · `172.8s` | **`+66.6 pts` (`5.0×`)** | [`tax_bench_24_qwen4_35b-a3b.json`](https://github.com/mfzeidan/localcpa/blob/main/benchmarks/results/tax_bench_24_qwen4_35b-a3b.json) |
+| **`qwen3:8b`** *(tools v2)* | `4/24` (`16.7%`) · `403.4s` | **`18/24` (`75.0%`)** · `514.7s` | **`+58.3 pts` (`4.5×`)** | [`tax_bench_24_qwen3_8b_tools_v2.json`](https://github.com/mfzeidan/localcpa/blob/main/benchmarks/results/tax_bench_24_qwen3_8b_tools_v2.json) |
+| **`qwen3.6:35b-a3b`** | `2/24` (`8.3%`) · `409.4s` | `10/24` (`41.7%`) · `1013.4s` | `+33.4 pts` (`5.0×`) | [`tax_bench_24_qwen3.6_35b-a3b.json`](https://github.com/mfzeidan/localcpa/blob/main/benchmarks/results/tax_bench_24_qwen3.6_35b-a3b.json) |
+
+*`Qwen4-35B-A3B` + LocalCPA tools scored **`4/4` (`100%`)** on Form 7203 Basis, **`4/4` (`100%`)** on Year-End EMTR Cliffs, and **`3/3` (`100%`)** on Form 2210 Penalty &amp; Cure (vs. `0/4`, `0/4`, and `1/3` naked).*
 
 #### Technical Accounting, Tax & GASB Calculation Benchmark (`N = 100` Exact-Math Problems)
 
-Controlled A/B on stock **`qwen3:8b`** (`think=false`, `temperature=0`; receipt: [`calc_ab_100_qwen3_8b.json`](./benchmarks/results/calc_ab_100_qwen3_8b.json)):
+Controlled A/B on stock **`qwen3:8b`** (`think=false`, `temperature=0`; receipt: [`calc_ab_100_qwen3_8b.json`](https://github.com/mfzeidan/localcpa/blob/main/benchmarks/results/calc_ab_100_qwen3_8b.json)):
 
 | Domain (`N = 10` each) | Naked `qwen3:8b` | `qwen3:8b` + LocalCPA Tools | Delta |
 |---|---:|---:|---:|
@@ -173,7 +190,7 @@ Controlled A/B on stock **`qwen3:8b`** (`think=false`, `temperature=0`; receipt:
 
 #### 16 GB MacBook Air Payee-Classification Check (Apple Silicon, Ollama)
 
-Receipt: [`smb_writeup_apple_silicon_16gb.json`](./benchmarks/results/smb_writeup_apple_silicon_16gb.json) (`257`-row dataset; deterministic rules + Merchant Pack cover routine merchants, local LLM classifies remaining `10` uncovered payee groups):
+Receipt: [`smb_writeup_apple_silicon_16gb.json`](https://github.com/mfzeidan/localcpa/blob/main/benchmarks/results/smb_writeup_apple_silicon_16gb.json) (`257`-row dataset; deterministic rules + Merchant Pack cover routine merchants, local LLM classifies remaining `10` uncovered payee groups):
 
 | Stock Ollama Model | RAM | Uncovered Payees (`N=10`) | `OWNER_DRAW` Recall | Runtime |
 |---|---:|---:|---:|---:|
@@ -182,7 +199,7 @@ Receipt: [`smb_writeup_apple_silicon_16gb.json`](./benchmarks/results/smb_writeu
 
 #### Why Deterministic Tools + Stock Models Beat Fine-Tuning
 
-Before building LocalCPA, we tested our own domain fine-tunes (`14B SFT + GRPO`) against stock models on **MMLU Professional Accounting (`N = 285`)** and **Red-Team-30**. Heavy fine-tuning degraded broad accounting reasoning (`87.4% → 67.0%`) and caused hallucinated tool inputs. Keeping all math in **model-agnostic deterministic tools** lets you drop in stronger stock models and update IRS/OMB tables without retraining (see [`benchmarks/README.md`](./benchmarks/README.md) for archived tables).
+Before building LocalCPA, we tested our own domain fine-tunes (`14B SFT + GRPO`) against stock models on **MMLU Professional Accounting (`N = 285`)** and **Red-Team-30**. Heavy fine-tuning degraded broad accounting reasoning (`87.4% → 67.0%`) and caused hallucinated tool inputs. Keeping all math in **model-agnostic deterministic tools** lets you drop in stronger stock models and update IRS/OMB tables without retraining (see [`benchmarks/README.md`](https://github.com/mfzeidan/localcpa/blob/main/benchmarks/README.md) for archived tables).
 
 </details>
 
@@ -309,7 +326,7 @@ localcpa doctor
 
 ## How LocalCPA Compares
 
-LocalCPA is designed to be **complementary** to tax-filing software and cloud ERPs rather than a bloated clone (full empirical evaluation in [`docs/competitive-eval.md`](./docs/competitive-eval.md)):
+LocalCPA is designed to be **complementary** to tax-filing software and cloud ERPs rather than a bloated clone (full empirical evaluation in [`docs/competitive-eval.md`](https://github.com/mfzeidan/localcpa/blob/main/docs/competitive-eval.md)):
 
 | Tool | Best For | Zero Cloud Egress (`IRC § 7216`) | Double-Entry & `$0.00` Tie-Outs | Deterministic CPA / GAAP / GASB / Audit Tools | MCP Server | License & Stack |
 |---|---|---:|---:|---:|---:|---|
@@ -348,7 +365,7 @@ Even frontier cloud LLMs score only `33%–42%` when asked to reconcile raw bank
 - [x] **v0.4:** Optional MIT `pdfplumber` digital bank-statement PDF intake, receipt matching, Direct Cash Flow (ASC 230), and improved 1040 tool routing.
 - [x] **v0.5:** S-Corp (`1120-S`), Partnership (`1065`), and Rental (`Schedule E`) Lead Sheets, Preparer → Reviewer two-step sign-off, loopback Ollama Vision receipt OCR, PDF statement header guardrails, and PyInstaller macOS/Windows desktop packaging specs.
 
-Hit a setup snag, have a bank CSV/PDF format to add, or want to share what's missing before you'd use LocalCPA on real books? Start a thread in **[GitHub Discussions](https://github.com/mfzeidan/localcpa/discussions)** or open a **[Feedback / Bank Format Issue](https://github.com/mfzeidan/localcpa/issues/new?template=feedback-or-bank-format.md)** (see [CONTRIBUTING.md](./CONTRIBUTING.md) and [AGENTS.md](./AGENTS.md)) — run tests with `PYTHONPATH=src python3 -m unittest discover -s tests -v`.
+Hit a setup snag, have a bank CSV/PDF format to add, or want to share what's missing before you'd use LocalCPA on real books? Start a thread in **[GitHub Discussions](https://github.com/mfzeidan/localcpa/discussions)** or open a **[Feedback / Bank Format Issue](https://github.com/mfzeidan/localcpa/issues/new?template=feedback-or-bank-format.md)** (see [CONTRIBUTING.md](https://github.com/mfzeidan/localcpa/blob/main/CONTRIBUTING.md) and [AGENTS.md](https://github.com/mfzeidan/localcpa/blob/main/AGENTS.md)) — run tests with `PYTHONPATH=src python3 -m unittest discover -s tests -v`.
 
 ---
 
@@ -356,8 +373,8 @@ Hit a setup snag, have a bank CSV/PDF format to add, or want to share what's mis
 
 **LocalCPA is open-source software built *for* CPAs, EAs, auditors, governmental finance officers, and accounting teams — it is NOT a licensed CPA firm and does NOT provide accounting, tax, audit, attestation, or legal advice.**
 
-- **Provided "AS IS" — No Warranty & No Liability:** In accordance with Sections 7 and 8 of the [Apache License 2.0](./LICENSE), this software and all outputs, calculations, lead sheets, reconciliations, and AI/OCR suggestions are provided **"AS IS", WITHOUT WARRANTY OF ANY KIND**, express or implied (including merchantability, fitness for a particular purpose, accuracy, or compliance). **The authors, maintainers, and contributors accept zero liability and shall not be held liable for any direct, indirect, incidental, special, exemplary, or consequential damages** — including tax penalties, interest, audit adjustments, filing errors, misclassifications, data loss, regulatory or `IRC § 7216` compliance failures, or financial losses — arising in any way from the use of this software. You assume 100% of the risk and responsibility for verifying all outputs.
+- **Provided "AS IS" — No Warranty & No Liability:** In accordance with Sections 7 and 8 of the [Apache License 2.0](https://github.com/mfzeidan/localcpa/blob/main/LICENSE), this software and all outputs, calculations, lead sheets, reconciliations, and AI/OCR suggestions are provided **"AS IS", WITHOUT WARRANTY OF ANY KIND**, express or implied (including merchantability, fitness for a particular purpose, accuracy, or compliance). **The authors, maintainers, and contributors accept zero liability and shall not be held liable for any direct, indirect, incidental, special, exemplary, or consequential damages** — including tax penalties, interest, audit adjustments, filing errors, misclassifications, data loss, regulatory or `IRC § 7216` compliance failures, or financial losses — arising in any way from the use of this software. You assume 100% of the risk and responsibility for verifying all outputs.
 - **Complementary to Tax-Filing Software:** LocalCPA prepares tied-out books, Tax-Line Lead Sheets (`Schedule C`, `1120-S`, `1065`, `Schedule E`), `1099-NEC` Prep Worksheets, `1040-ES` Planning Worksheets, and immutable CPA workpaper binders — it is not an IRS e-filing engine.
 - **Tax Calculator Scope (`calc_tax1040` & `1040-ES`):** Uses hardcoded **2025 & 2026** IRS statutory ordinary-income brackets, standard deductions, and OBBBA rules (SALT cap phase-down, mortgage acquisition debt proration, senior bonus deduction, and 2026 charitable rules). `calc_tax1040` computes **federal ordinary-income bracket tax only**, supports the **TY2026+ OBBBA 35%-bracket itemized-deduction benefit cap for 37%-bracket filers (`IRC § 68`, `2/37`ths haircut) as an opt-in parameter (`apply_irc_68=True`, default `False`)**, and omits preferential LTCG/qualified dividend rates (handled by `calc_cap_gains`), AMT, NIIT, Schedule SE, tax credits, and state/local taxes.
 - **Rate Conventions:** All calculators require unambiguous decimal fractions in `[0, 1]` (e.g., `0.01` for 1%) or explicit percent strings (e.g., `"1%"`).
-- **Independent Professional Review Required:** All schedules, reconciliations, tax estimates, AI/OCR extractions, and draft journal entries must be independently verified and approved by a qualified professional before reliance or filing. Licensed under the [Apache License 2.0](./LICENSE).
+- **Independent Professional Review Required:** All schedules, reconciliations, tax estimates, AI/OCR extractions, and draft journal entries must be independently verified and approved by a qualified professional before reliance or filing. Licensed under the [Apache License 2.0](https://github.com/mfzeidan/localcpa/blob/main/LICENSE).
