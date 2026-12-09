@@ -12,7 +12,4 @@ build/
 
 # Private outreach CRM notes & draft video renders
 docs/outreach/
-docs/assets/v2-previews/
-docs/assets/wacky/
-docs/assets/local-cpa-demo.mp4
-docs/assets/localcpa-demo.mp4
+docs/assets/*.mp4
