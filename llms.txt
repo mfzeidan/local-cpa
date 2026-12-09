@@ -24,7 +24,7 @@ LocalCPA solves three specific problems that general-purpose cloud LLMs and gene
 ## Quickstart (Zero Clone, Zero Third-Party Dependencies)
 
 - 70-Tool Stdio MCP Server (Claude Code, Cursor, VS Code, Codex, OpenClaw, LM Studio): `uvx localcpa mcp --profile full` (draft-only by default; pass `--allow-direct-post` only when enabling human-confirmed GL writes)
-- Claude Code Plugin (70-tool stdio MCP server + both CPA skills): `/plugin install localcpa --marketplace mfzeidan/localcpa`
+- Claude Code Plugin (70-tool stdio MCP server + all 6 CPA & bookkeeping skills): `/plugin install localcpa --marketplace mfzeidan/localcpa`
 - Cross-Agent Skills (`skills.sh` — Claude Code, Cursor, Codex, Windsurf, OpenClaw): `npx skills add mfzeidan/localcpa`
 - Streamable HTTP MCP (`127.0.0.1:8743`, 256-bit Bearer token, for Grok Bot / Grok CLI): `uvx localcpa mcp --transport http --port 8743 --profile smb-agent`
 - Local Browser UI (`http://127.0.0.1:8742`): `uvx localcpa web` (or `pip install localcpa && localcpa web`)
@@ -47,4 +47,8 @@ LocalCPA solves three specific problems that general-purpose cloud LLMs and gene
 - [docs/release-packaging.md](https://github.com/mfzeidan/localcpa/blob/main/docs/release-packaging.md): Standalone macOS/Windows desktop packaging specs.
 - [skills/local-cpa/SKILL.md](https://github.com/mfzeidan/localcpa/blob/main/skills/local-cpa/SKILL.md): Agent skill for CPA write-up, tax lead sheets, and GAAP/GASB/Single Audit workflows.
 - [skills/local-cpa-agent/SKILL.md](https://github.com/mfzeidan/localcpa/blob/main/skills/local-cpa-agent/SKILL.md): Agent skill instructions for zero-screen monthly close over MCP.
+- [skills/bookkeeping-close/SKILL.md](https://github.com/mfzeidan/localcpa/blob/main/skills/bookkeeping-close/SKILL.md): Task skill for end-to-end small-business monthly/year-end bookkeeping close without QuickBooks.
+- [skills/bank-reconciliation/SKILL.md](https://github.com/mfzeidan/localcpa/blob/main/skills/bank-reconciliation/SKILL.md): Task skill for exact-cent (`$0.00`) CSV/PDF bank & credit-card reconciliation, deduplication, and transfer pairing.
+- [skills/excel-audit/SKILL.md](https://github.com/mfzeidan/localcpa/blob/main/skills/excel-audit/SKILL.md): Task skill for pure-stdlib `.xlsx`/`.csv` close-workbook auditing, AU-C 240 GL anomaly/Benford testing, and AU-C 530 MUS sampling.
+- [skills/us-tax-workpapers/SKILL.md](https://github.com/mfzeidan/localcpa/blob/main/skills/us-tax-workpapers/SKILL.md): Task skill for US federal small-business tax lead sheets (Schedule C/1120-S/1065/Schedule E), `1099-NEC`, `1040-ES`, and 2025/2026 OBBBA planning calculators.
 - [AGENTS.md](https://github.com/mfzeidan/localcpa/blob/main/AGENTS.md): Architectural invariants and engineering guardrails.
