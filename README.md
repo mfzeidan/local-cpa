@@ -6,6 +6,7 @@
 ### The 100% Local, `IRC § 7216`-Safe Write-Up, Audit & Tax-Planning Workbench for CPAs
 
 [![PyPI](https://img.shields.io/pypi/v/localcpa?color=0f4c81)](https://pypi.org/project/localcpa/)
+[![MCP Registry](https://img.shields.io/badge/MCP_Registry-io.github.mfzeidan%2Flocalcpa-0f4c81.svg)](https://registry.modelcontextprotocol.io/v0.1/servers?search=localcpa)
 [![License](https://img.shields.io/badge/License-Apache_2.0-0f4c81.svg)](https://github.com/mfzeidan/localcpa/blob/main/LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776ab.svg)](https://github.com/mfzeidan/localcpa/blob/main/pyproject.toml)
 [![Dependencies](https://img.shields.io/badge/Dependencies-Zero_(stdlib)-065f46.svg)](https://github.com/mfzeidan/localcpa/blob/main/pyproject.toml)
@@ -66,9 +67,18 @@ Opens **`http://127.0.0.1:8742`** offline (strict CSP, zero external CDNs). Clic
 
 ### Zero-Screen Agent Mode (Grok Bot, Claude Code & MCP)
 
-Don't want accounting screens at all? Run LocalCPA headlessly over **Streamable HTTP MCP** (for **Grok Bot** / **Grok Build CLI**) or **stdio MCP** (for **Claude Code / Cursor / Codex / OpenWorker**) — your agent pulls bank/Stripe feeds (`smb_import_feed`), attaches and auto-matches email PDF receipts (`smb_attach_receipt`), pings you in chat only for exceptions, reconciles to `$0.00`, and exports a SHA-256-manifested CPA `.zip` binder:
+Don't want accounting screens at all? Run LocalCPA headlessly over **Streamable HTTP MCP** (for **Grok Bot** / **Grok Build CLI**) or **stdio MCP** (for **Claude Code / Cursor / VS Code / Codex / OpenWorker**) — your agent pulls bank/Stripe feeds (`smb_import_feed`), attaches and auto-matches email PDF receipts (`smb_attach_receipt`), pings you in chat only for exceptions, reconciles to `$0.00`, and exports a SHA-256-manifested CPA `.zip` binder:
+
+[![Install in Cursor](https://img.shields.io/badge/Cursor-Install_MCP-000000?style=flat-square)](https://cursor.com/install-mcp?name=localcpa&config=eyJjb21tYW5kIjoidXZ4IiwiYXJncyI6WyJsb2NhbGNwYSIsIm1jcCJdfQ%3D%3D)
+[![Install in VS Code](https://img.shields.io/badge/VS_Code-Install_MCP-0098FF?style=flat-square)](https://vscode.dev/redirect/mcp/install?name=localcpa&config=%7B%22name%22%3A%22localcpa%22%2C%22command%22%3A%22uvx%22%2C%22args%22%3A%5B%22localcpa%22%2C%22mcp%22%5D%7D)
 
 ```bash
+# Claude Code plugin (installs the stdio MCP server + both CPA agent skills in one step):
+/plugin install localcpa --marketplace mfzeidan/localcpa
+
+# Cross-agent skills (Claude Code, Cursor, Codex, Windsurf, OpenClaw via skills.sh):
+npx skills add mfzeidan/localcpa
+
 # Streamable HTTP MCP on 127.0.0.1 (auto-generates a 256-bit Bearer token; draft-only unless --allow-direct-post):
 localcpa mcp --transport http --port 8743 --profile smb-agent
 

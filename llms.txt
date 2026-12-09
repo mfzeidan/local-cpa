@@ -3,6 +3,8 @@
 > Open-source (Apache-2.0), 100% local, zero-cloud-egress (`IRC § 7216`-safe) accounting, write-up, audit, and tax-planning workbench and MCP server for CPAs, bookkeepers, auditors, and small businesses — built with pure Python stdlib and exact `Decimal` / integer-cent arithmetic.
 
 Repository: https://github.com/mfzeidan/localcpa
+PyPI: https://pypi.org/project/localcpa/
+Official MCP Registry: io.github.mfzeidan/localcpa (https://registry.modelcontextprotocol.io/v0.1/servers?search=localcpa)
 License: Apache-2.0
 Language & Runtime: Python 3.10+ (zero third-party core dependencies)
 
@@ -21,8 +23,10 @@ LocalCPA solves three specific problems that general-purpose cloud LLMs and gene
 
 ## Quickstart
 
-- Local Web UI (`http://127.0.0.1:8742`): `localcpa web` (or zero-install `PYTHONPATH=src python3 -m local_cpa web`)
-- Stdio MCP (Claude Code, Cursor, Codex): `localcpa-mcp`
+- Local Web UI (`http://127.0.0.1:8742`): `uvx localcpa web` (or `pip install localcpa && localcpa web`)
+- Stdio MCP (Claude Code, Cursor, VS Code, Codex): `uvx localcpa mcp` (or `localcpa-mcp`)
+- Claude Code Plugin (MCP server + both CPA skills): `/plugin install localcpa --marketplace mfzeidan/localcpa`
+- Cross-Agent Skills (`skills.sh`): `npx skills add mfzeidan/localcpa`
 - Streamable HTTP MCP (`127.0.0.1:8743`, 256-bit Bearer token): `localcpa mcp --transport http --port 8743 --profile smb-agent`
 
 ## Documentation Index
@@ -32,5 +36,6 @@ LocalCPA solves three specific problems that general-purpose cloud LLMs and gene
 - [docs/competitive-eval.md](https://github.com/mfzeidan/localcpa/blob/main/docs/competitive-eval.md): Empirical comparison against `@invaro/opentax`, `filedcom/opentax`, Beancount, TaxHacker, and OpenAccountants.
 - [docs/smb-product-architecture-design.md](https://github.com/mfzeidan/localcpa/blob/main/docs/smb-product-architecture-design.md): SMB CPA write-up architecture, Schema v2 + sidecar tables, and guardrails (`XFER`, `DRAW`, `1099-K`, `1099-NEC`, `$2,500` de minimis).
 - [docs/release-packaging.md](https://github.com/mfzeidan/localcpa/blob/main/docs/release-packaging.md): Standalone macOS/Windows desktop packaging specs.
+- [skills/local-cpa/SKILL.md](https://github.com/mfzeidan/localcpa/blob/main/skills/local-cpa/SKILL.md): Agent skill for CPA write-up, tax lead sheets, and GAAP/GASB/Single Audit workflows.
 - [skills/local-cpa-agent/SKILL.md](https://github.com/mfzeidan/localcpa/blob/main/skills/local-cpa-agent/SKILL.md): Agent skill instructions for zero-screen monthly close over MCP.
 - [AGENTS.md](https://github.com/mfzeidan/localcpa/blob/main/AGENTS.md): Architectural invariants and engineering guardrails.

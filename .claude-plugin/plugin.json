@@ -1,0 +1,26 @@
+{
+  "name": "localcpa",
+  "version": "0.5.1",
+  "description": "100% local, IRC 7216-safe CPA write-up, GAAP, GASB, Single Audit, tax & ledger MCP server and agent skills.",
+  "author": {
+    "name": "Mark Zeidan",
+    "url": "https://github.com/mfzeidan"
+  },
+  "homepage": "https://pypi.org/project/localcpa/",
+  "repository": "https://github.com/mfzeidan/localcpa",
+  "license": "Apache-2.0",
+  "keywords": [
+    "accounting",
+    "bookkeeping",
+    "cpa",
+    "irc-7216",
+    "mcp",
+    "gaap",
+    "gasb",
+    "single-audit",
+    "tax"
+  ],
+  "network": {
+    "hosts": []
+  }
+}

@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "localcpa": {
+      "command": "uvx",
+      "args": ["localcpa", "mcp"]
+    }
+  }
+}
