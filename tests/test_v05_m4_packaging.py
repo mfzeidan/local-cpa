@@ -14,9 +14,9 @@ ROOT = Path(__file__).resolve().parents[1]
 
 class TestPackagingAndReleasePrep(unittest.TestCase):
     def test_version_and_zero_core_dependencies(self) -> None:
-        self.assertEqual(__version__, "0.5.1")
+        self.assertEqual(__version__, "0.5.2")
         pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
-        self.assertIn('version = "0.5.1"', pyproject)
+        self.assertIn('version = "0.5.2"', pyproject)
         self.assertIn("dependencies = []", pyproject)
 
     def test_packaging_artifacts_exist_and_exclude_agpl_bloat(self) -> None:

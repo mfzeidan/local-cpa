@@ -65,7 +65,7 @@ from local_cpa.workspaces import (
 
 class TestTaxTablesAndPackagePaths(unittest.TestCase):
     def test_version_and_data_dir_helpers(self):
-        self.assertEqual(local_cpa.__version__, "0.5.1")
+        self.assertEqual(local_cpa.__version__, "0.5.2")
         with tempfile.TemporaryDirectory() as td:
             old = os.environ.get("LOCAL_CPA_HOME")
             os.environ["LOCAL_CPA_HOME"] = td

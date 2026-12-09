@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "localcpa"
-version = "0.5.1"
+version = "0.5.2"
 description = "LocalCPA: 100% local, zero-dependency AI-agent bookkeeping, bank reconciliation, CPA accounting, Excel audit, US GAAP, GASB, Single Audit & federal tax MCP server (70 deterministic tools) and offline UI."
 readme = "README.md"
 license = { text = "Apache-2.0" }

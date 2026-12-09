@@ -3,7 +3,7 @@
   "name": "io.github.mfzeidan/localcpa",
   "title": "LocalCPA",
   "description": "100% local bookkeeping, CPA accounting, tax, Excel audit & GAAP/GASB ledger MCP server (70 tools).",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "websiteUrl": "https://github.com/mfzeidan/localcpa",
   "repository": {
     "url": "https://github.com/mfzeidan/localcpa",
@@ -13,7 +13,7 @@
     {
       "registryType": "pypi",
       "identifier": "localcpa",
-      "version": "0.5.1",
+      "version": "0.5.2",
       "runtimeHint": "uvx",
       "packageArguments": [
         {

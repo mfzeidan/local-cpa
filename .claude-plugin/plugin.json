@@ -1,6 +1,6 @@
 {
   "name": "localcpa",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "description": "100% local, IRC 7216-safe bookkeeping, accounting, bank reconciliation, tax (Schedule C/1120-S/1065/1099-NEC), Excel audit, GAAP, GASB & Single Audit MCP server (70 deterministic tools) and agent skills.",
   "author": {
     "name": "Mark Zeidan",
