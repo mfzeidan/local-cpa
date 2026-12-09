@@ -94,12 +94,6 @@ grok mcp add --transport http --header "Authorization: Bearer <token>" localcpa 
 
 Built for the real catch-up and monthly write-up loop — ready to key into Drake, Lacerte, ProConnect, UltraTax, or open tax-filing engines:
 
-<div align="center">
-  <img src="https://raw.githubusercontent.com/mfzeidan/localcpa/main/docs/assets/localcpa-demo.gif" alt="LocalCPA Live Browser Workbench Walkthrough — Bank Tie-Out, Guardrails, Schedule C & Year-End Binder" width="840" />
-  <br />
-  <sub>Live offline browser workbench on <code>http://127.0.0.1:8742</code> — Chase CSV `$0.00` tie-out, CPA guardrails, Schedule C + M-1 bridge, and year-end binder.</sub>
-</div>
-
 ```mermaid
 flowchart LR
     A["Bank CSVs, PDFs &amp; Receipts<br/>Top-8 Bank Presets + Local Vision OCR"] --> B["Exact Integer-Cent Tie-Out<br/>Opening + &Sigma; = Closing ($0.00 Variance)"]
@@ -133,10 +127,6 @@ flowchart LR
 ## Reproducible Benchmarks: 26% → 99% Across 8 Local Models (+ External Close Evals)
 
 > Archived JSON receipts for the 2026-12-06 8-model SMB A/B runs (with `Qwen4-35B-A3B` refreshed on the `v0.5.1` fair preamble), Red-Team-30, TaxBench-24, 100-problem calc A/B, and Apple Silicon payee checks live in [`benchmarks/results/`](https://github.com/mfzeidan/localcpa/tree/main/benchmarks/results) and can be reproduced against any local Ollama / `llama.cpp` server (third-party external close dev-set evals are summarized below for engineering diagnostics without bundled dataset receipts).
-
-<div align="center">
-  <img src="https://raw.githubusercontent.com/mfzeidan/localcpa/main/docs/assets/benchmark-qwen4-card.png" alt="LocalCPA Qwen4-35B-A3B Full-Year CPA Close & Red-Team-30 Benchmark" width="840" />
-</div>
 
 ### End-to-End SMB Write-Up Eval (`8` Local Models × `12` Exact-Cent Workpaper Tasks)
 
