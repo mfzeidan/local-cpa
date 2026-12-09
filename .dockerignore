@@ -1,0 +1,12 @@
+.git
+.github
+.venv
+__pycache__
+*.pyc
+.DS_Store
+dist
+docs
+tests
+benchmarks
+packaging
+uv.lock
