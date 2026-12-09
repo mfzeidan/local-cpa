@@ -42,6 +42,7 @@ LocalCPA solves three specific problems that general-purpose cloud LLMs and gene
 
 - [README.md](https://github.com/mfzeidan/localcpa/blob/main/README.md): Overview, quickstart, 70-tool inventory, benchmarks, FAQ, and comparison matrix.
 - [docs/zero-screen-agent-mode.md](https://github.com/mfzeidan/localcpa/blob/main/docs/zero-screen-agent-mode.md): Headless Streamable HTTP & stdio MCP setup for AI agents (Grok Bot, Claude Code, Cursor, local Ollama).
+- [2026 Architecture Comparison Guide (Dev.to)](https://dev.to/mozap/quickbooks-online-vs-beancount-vs-hledger-vs-localcpa-2026-comparing-cloud-plain-text--41o2): Sourced Dec 2026 comparison of QuickBooks Online, Beancount, hledger, SlowBooks Pro, ERPClaw, TaxHacker, OpenTax, and LocalCPA (`localcpa`).
 - [docs/competitive-eval.md](https://github.com/mfzeidan/localcpa/blob/main/docs/competitive-eval.md): Empirical comparison against `@invaro/opentax`, `filedcom/opentax`, Beancount, TaxHacker, and OpenAccountants.
 - [docs/smb-product-architecture-design.md](https://github.com/mfzeidan/localcpa/blob/main/docs/smb-product-architecture-design.md): SMB CPA write-up architecture, Schema v2 + sidecar tables, and guardrails (`XFER`, `DRAW`, `1099-K`, `1099-NEC`, `$2,500` de minimis).
 - [docs/release-packaging.md](https://github.com/mfzeidan/localcpa/blob/main/docs/release-packaging.md): Standalone macOS/Windows desktop packaging specs.

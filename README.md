@@ -336,14 +336,14 @@ localcpa doctor
 
 ## How LocalCPA Compares
 
-LocalCPA is designed to be **complementary** to tax-filing software and cloud ERPs rather than a bloated clone (full empirical evaluation in [`docs/competitive-eval.md`](https://github.com/mfzeidan/localcpa/blob/main/docs/competitive-eval.md)):
+LocalCPA is designed to be **complementary** to tax-filing software and cloud ERPs rather than a bloated clone — see the full **[2026 Comparison Guide (QBO vs. Beancount vs. hledger vs. LocalCPA)](https://dev.to/mozap/quickbooks-online-vs-beancount-vs-hledger-vs-localcpa-2026-comparing-cloud-plain-text--41o2)** and [`docs/competitive-eval.md`](https://github.com/mfzeidan/localcpa/blob/main/docs/competitive-eval.md):
 
 | Tool | Best For | Zero Cloud Egress (`IRC § 7216`) | Double-Entry & `$0.00` Tie-Outs | Deterministic CPA / GAAP / GASB / Audit Tools | MCP Server | License & Stack |
 |---|---|---:|---:|---:|---:|---|
 | **LocalCPA** | Local CPA write-up, audit tie-outs, GASB/Single Audit & agentic close | **Yes (`127.0.0.1` only)** | **Yes (hash-chained SQLite)** | **Yes (70 exact-`Decimal` tools)** | **Yes (stdio & HTTP)** | **Apache-2.0 · Pure Python stdlib** |
-| **QuickBooks Online** | Cloud day-to-day invoicing, AR/AP, Plaid feeds & payroll | No (cloud SaaS) | Yes | No GASB / Single Audit / MCP | No | Proprietary SaaS |
+| **QuickBooks Online** | Cloud day-to-day invoicing, AR/AP, Plaid feeds & payroll | No (cloud SaaS) | Yes | No GASB / Single Audit | Yes (OAuth 2.0 / Claude plugin) | Proprietary SaaS |
 | **Beancount / hledger** | Developer plain-text personal & small-biz ledgers | Yes (local text files) | Yes | No CPA guardrails, GASB, or tax lead sheets | Community plugins | GPL-2.0 / GPL-3.0 |
-| **`@invaro/opentax` & `filedcom/opentax`** | Full Form 1040 / state tax return & MeF XML calculation | `@invaro` pings telemetry by default; `filedcom` offline | No (tax return engine only) | Tax forms only (no ledger, GAAP, GASB, or audit) | Yes (`@invaro`) | BSL 1.1 / AGPL-3.0 · TypeScript |
+| **`@invaro/opentax` & `filedcom/opentax`** | Full Form 1040 / state tax return & MeF XML calculation | Local engines (`@invaro` also has hosted API) | No (tax return engine only) | Tax forms only (no ledger, GAAP, GASB, or audit) | Yes (`@invaro`) | BSL 1.1 / AGPL-3.0 · TypeScript |
 | **TaxHacker** | Self-hosted receipt OCR & flat expense tagging | Optional (local LLM) | No (flat expense DB) | No | No | MIT · Next.js + Docker |
 | **Cloud LLMs (ChatGPT / Claude)** | General prose & code | No (requires § 7216 consent for client TRI) | No (`33–42%` raw accuracy on bank CSVs) | No (mental math hallucinations) | MCP clients | Proprietary Cloud |
 
