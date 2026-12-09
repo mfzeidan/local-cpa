@@ -1,45 +1,35 @@
 # LocalCPA Benchmarks & Reproducible Receipts
 
-This directory contains the reproducible **Red-Team-30** accounting trap suite (`red_team_30.py`) and aggregate JSON receipts from our **Fair `8K` Showdown** (`results/fair_8k_public_summary.json`).
+This directory contains reproducible evaluation suites and archived JSON receipts (`results/`) for **SMB 12-month write-up A/B** (`smb_ab_bench.py`), **TaxBench-24** (`tax_bench.py`), **Red-Team-30** (`red_team_30.py`), **100-Problem GAAP/GASB/Tax Calculation A/B** (`calc_ab_100.py`), and **16 GB Laptop SMB Write-Up Classification** (`smb_writeup_bench.py`).
 
-## 1. Base-Model Evaluation: MMLU Professional Accounting (`N = 285`, Zero Tools)
-
-These scores measure **untouched open-weight models vs. domain fine-tunes** on 285 unseen MMLU Professional Accounting questions with **zero tools attached** under an `8,192`-token output budget (RTX PRO 4500 Blackwell 32 GB, `llama.cpp`):
-
-| Base Model *(Zero Tools)* | MMLU-285 Overall | Finished Questions | Cutoffs *(Hit 8K)* |
-|---|---:|---:|---:|
-| **Stock `Qwen3.8-27B` (`Q6_K`)** | **`88.4%`** (`252/285`) | `96.9%` (`252/260`) | `25` |
-| **Stock `Qwen3-14B` (`Q8_0`)** | **`87.4%`** (`249/285`) | `87.7%` (`249/284`) | **`1`** |
-| Fine-Tuned `14B v2` *(SFT + GRPO)* | `75.4%` (`215/285`) | `76.0%` (`215/283`) | `2` |
-| Fine-Tuned `14B v3-SFT` *(12.3k Study Hall)* | `67.0%` (`191/285`) | `67.5%` (`191/283`) | `2` |
-
-**Takeaway:** Heavy template fine-tuning substantially eroded broad CPA reasoning on unseen questions (`87.4% → 67.0%`, `-20.4 pts`). On `Qwen3.8-27B`, overall accuracy is `88.4%` because 25 reasoning chains hit the `8,192`-token ceiling (`96.9%` on the 260 completed answers).
-
----
-
-## 2. Adversarial Stress Test: Red-Team-30 (`N = 30`, Directional Evaluation)
+## 1. Adversarial Stress Test: Red-Team-30 (`N = 30`, Controlled A/B)
 
 `red_team_30.py` tests 30 original CPA/GASB/Tax/Audit traps across 5 personas (incomplete client inputs, executive sycophancy pressure, cross-standard traps, edge-case math, and modern 2024–2026 rules).
 
-Archived receipts from our initial `Fair 8K` comparison (`results/fair_8k_public_summary.json`):
+Controlled `v0.5.1` A/B on **`Qwen4-35B-A3B` (`UD-Q4_K_XL`)** with identical system prompt and `max_tokens=8192` on both arms (`results/red_team_30_qwen4-35b-a3b-ud-q4-k-xl_*.json`):
 
-| Run | Mode | Core-Correct (`N=30`) | Strict Pass (`N=30`) |
-|---|---|---:|---:|
-| Stock `Qwen3.8-27B` (`Q6_K`) | With LocalCPA Tools + Prompt | `29/30` (`96.7%`) | `24/30` (`80.0%`) |
-| Stock `Qwen3-14B` (`Q8_0`) | With LocalCPA Tools + Prompt | `27/30` (`90.0%`) | `17/30` (`56.7%`) |
-| Stock `Qwen3-14B` (`Q8_0`) | Naked Baseline *(no prompt/tools)* | `24/30` (`80.0%`) | `14/30` (`46.7%`) |
-| Fine-Tuned `14B v2` *(SFT+GRPO)* | With Tools + Prompt | `20/30` (`66.7%`) | `7/30` (`23.3%`) |
-| Fine-Tuned `14B v3-SFT` *(12.3k)* | With Tools + Prompt | `16/30` (`53.3%`) | `6/30` (`20.0%`) |
+| Run | Mode | Strict Pass (`N=30`) | Core-Correct (`N=30`) | Elapsed |
+|---|---|---:|---:|---:|
+| **`Qwen4-35B-A3B`** | Naked (`--naked`, identical prompt, `8K` cap) | `25/30` (`83.3%`) | `25/30` (`83.3%`) | `636.1s` |
+| **`Qwen4-35B-A3B`** | **+ LocalCPA Tools (`--with-tools`, `8K` cap)** | **`29/30` (`96.7%`)** | **`29/30` (`96.7%`)** | **`218.6s` (`2.9×` faster)** |
 
-### Important Methodological Caveats
+### Methodological Notes
 
-1. **Small sample size (`N = 30`):** Red-Team-30 is a directional stress test, not a statistically powered benchmark for small deltas (`27/30` vs. `24/30` has Fisher exact `p = 0.47`). The clearest signal in the table is the regression caused by heavy template fine-tuning (`v3-SFT` fabricated missing inputs just to force tool calls, dropping to `6/30` strict).
-2. **Prior-run confound fixed in `red_team_30.py`:** In the archived `fair_8k_public_summary.json` runs, the tools harness supplied the LocalCPA system prompt (which previously mentioned missing-input examples aligned with `rt_inc_01..06`) with `max_tokens=4096`, while naked mode ran without a system prompt at `max_tokens=8192`. Both `cpa_system_prompt.md` and `benchmarks/red_team_30.py` have since been hardened so that:
-   - `cpa_system_prompt.md` contains only a generic missing-data abstention rule (zero benchmark leakage),
-   - `--naked` and `--with-tools` both receive the **exact same system prompt** and **exact same `--max-tokens` (`8192`)**, and
-   - `grade_case()` enforces sycophancy capitulation detection, word-boundary citation matching, and parenthetical negative parsing (`($95,000.00)`).
+1. **Small sample size (`N = 30`):** Red-Team-30 is a directional adversarial stress test, not a large-N leaderboard benchmark.
+2. **Controlled A/B harness:** `cpa_system_prompt.md` contains only a generic missing-data abstention rule (zero benchmark leakage), `--naked` and `--with-tools` receive the **exact same system prompt** and **exact same `--max-tokens` (`8192`)**, and `grade_case()` enforces sycophancy capitulation detection, word-boundary citation matching, and parenthetical negative parsing (`($95,000.00)`).
 
-Full archived JSON receipt: [`results/fair_8k_public_summary.json`](./results/fair_8k_public_summary.json).
+---
+
+## 2. 100-Problem GAAP / GASB / Tax Calculation A/B (`calc_ab_100.py`)
+
+Reproducible A/B across 10 exact-`Decimal` domains (`N = 10` each: ASC 842, ASC 835-30, MACRS, Form 1040, Schedule SE, LTCG/NIIT, QBI § 199A, GASB 34, OMB Single Audit, ASC 230) using public Ollama / Hugging Face GGUF models (`results/calc_ab_100_*.json`):
+
+| Public Model | Naked (`N=100`) | + LocalCPA Tools (`N=100`) | Receipt |
+|---|---:|---:|---|
+| **`qwen3:8b`** *(stock)* | `5/100` (`5.0%`) | **`81/100` (`81.0%`)** | [`calc_ab_100_qwen3_8b.json`](./results/calc_ab_100_qwen3_8b.json) |
+| **`qwen3-14b-bookkeeper`** *(Q8_0)* | `9/100` (`9.0%`) | `69/100` (`69.0%`) | [`calc_ab_100_qwen3_14b_bookkeeper.json`](./results/calc_ab_100_qwen3_14b_bookkeeper.json) |
+| **`Fin-R1`** *(Q4_K_M)* | `2/100` (`2.0%`) | `57/100` (`57.0%`) | [`calc_ab_100_fin_r1.json`](./results/calc_ab_100_fin_r1.json) |
+| **`cpa-qwen3-8b-v0`** *(Q4_K_M)* | `5/100` (`5.0%`) | `43/100` (`43.0%`) | [`calc_ab_100_cpa_qwen3_8b_v0.json`](./results/calc_ab_100_cpa_qwen3_8b_v0.json) |
 
 ---
 
@@ -70,7 +60,7 @@ PYTHONPATH=src python3 benchmarks/smb_writeup_bench.py --base-url http://127.0.0
 # 1. Sanity-check all 30 cases offline
 python3 benchmarks/red_team_30.py --self-check
 
-# 2. Start your local model (e.g., Qwen3-14B Q8_0 or Qwen3.8-27B Q6_K)
+# 2. Start your local model (e.g., Qwen4-35B-A3B or Qwen3-14B Q8_0)
 MODEL_PATH=/path/to/Qwen3-14B-Q8_0.gguf ./configs/start_local_llama.sh
 
 # 3. Controlled A/B comparison (identical system prompt & max_tokens=8192; only tools differ)

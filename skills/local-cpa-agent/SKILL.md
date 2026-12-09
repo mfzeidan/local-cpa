@@ -1,6 +1,6 @@
 ---
 name: local-cpa-agent
-description: Zero-screen, AI-native bookkeeping & CPA-ready close via LocalCPA MCP (stdio or Streamable HTTP for Grok Bot, Claude Code, Codex, OpenWorker). Pulls bank/payment feeds, attaches email receipts, resolves exceptions in chat, reconciles to $0.00, and exports an immutable CPA .zip workpaper binder.
+description: Zero-screen AI-agent bookkeeping & local QuickBooks alternative via LocalCPA MCP (stdio or Streamable HTTP for Claude Code, Cursor, Codex, Grok Bot, OpenClaw, Ollama). Reconciles bank/card/Stripe feeds to $0.00, matches email receipts, resolves LLC/S-Corp/Schedule C exceptions in chat, and exports live-formula Excel (.xlsx), QBO/IIF, POSITIONS.md, and a CPA .zip binder.
 ---
 
 # LocalCPA Zero-Screen Agent Skill (Grok Bot / Claude Code / Codex / OpenWorker)
@@ -41,17 +41,18 @@ url = "http://127.0.0.1:8743/mcp"
 # Pass the generated token in Authorization: Bearer <token>
 ```
 
-### Claude Code / Cursor / Codex / OpenWorker (stdio MCP)
+### Claude Code / Cursor / Codex / OpenClaw (stdio MCP)
 ```json
 {
   "mcpServers": {
-    "localcpa-agent": {
-      "command": "localcpa",
-      "args": ["mcp", "--profile", "smb-agent"]
+    "localcpa": {
+      "command": "uvx",
+      "args": ["localcpa", "mcp", "--profile", "full"]
     }
   }
 }
 ```
+*(Or use `"args": ["localcpa", "mcp", "--profile", "smb-agent"]` to expose only the 25 SMB bookkeeping/close tools.)*
 
 ---
 

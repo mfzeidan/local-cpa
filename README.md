@@ -55,8 +55,8 @@ uvx localcpa web
 # Or install via pip / pipx:
 pip install localcpa && localcpa web
 
-# Or run directly as a stdio MCP server (Claude Code / Cursor / Codex):
-uvx localcpa mcp
+# Or run directly as a 70-tool stdio MCP server (Claude Code / Cursor / Codex / OpenClaw):
+uvx localcpa mcp --profile full
 ```
 
 > **From-source / strictly offline execution:** Clone [`https://github.com/mfzeidan/localcpa`](https://github.com/mfzeidan/localcpa) (`localcpa`; both `localcpa` and `local-cpa` are installed as CLI entrypoints) and run `PYTHONPATH=src python3 -m local_cpa web` directly with zero build tools — and run the full zero-install test suite with `PYTHONPATH=src python3 -m unittest discover -s tests -v`.
@@ -69,8 +69,8 @@ Opens **`http://127.0.0.1:8742`** offline (strict CSP, zero external CDNs). Clic
 
 Don't want accounting screens at all? Run LocalCPA headlessly over **Streamable HTTP MCP** (for **Grok Bot** / **Grok Build CLI**) or **stdio MCP** (for **Claude Code / Cursor / VS Code / Codex / OpenWorker**) — your agent pulls bank/Stripe feeds (`smb_import_feed`), attaches and auto-matches email PDF receipts (`smb_attach_receipt`), pings you in chat only for exceptions, reconciles to `$0.00`, and exports a SHA-256-manifested CPA `.zip` binder:
 
-[![Install in Cursor](https://img.shields.io/badge/Cursor-Install_MCP-000000?style=flat-square)](https://cursor.com/install-mcp?name=localcpa&config=eyJjb21tYW5kIjoidXZ4IiwiYXJncyI6WyJsb2NhbGNwYSIsIm1jcCJdfQ%3D%3D)
-[![Install in VS Code](https://img.shields.io/badge/VS_Code-Install_MCP-0098FF?style=flat-square)](https://vscode.dev/redirect/mcp/install?name=localcpa&config=%7B%22name%22%3A%22localcpa%22%2C%22command%22%3A%22uvx%22%2C%22args%22%3A%5B%22localcpa%22%2C%22mcp%22%5D%7D)
+[![Install in Cursor](https://img.shields.io/badge/Cursor-Install_MCP-000000?style=flat-square)](https://cursor.com/install-mcp?name=localcpa&config=eyJjb21tYW5kIjoidXZ4IiwiYXJncyI6WyJsb2NhbGNwYSIsIm1jcCIsIi0tcHJvZmlsZSIsImZ1bGwiXX0%3D)
+[![Install in VS Code](https://img.shields.io/badge/VS_Code-Install_MCP-0098FF?style=flat-square)](https://vscode.dev/redirect/mcp/install?name=localcpa&config=%7B%22name%22%3A%22localcpa%22%2C%22command%22%3A%22uvx%22%2C%22args%22%3A%5B%22localcpa%22%2C%22mcp%22%2C%22--profile%22%2C%22full%22%5D%7D)
 
 ```bash
 # Claude Code plugin (installs the stdio MCP server + both CPA agent skills in one step):
@@ -114,7 +114,7 @@ flowchart LR
 | **1. Multi-Client Intake & Tie-Out** | Isolated per-client SQLite vaults (`~/.local-cpa/books/<slug>/books.sqlite`) + Firm Overview Dashboard. Auto-detects Top-8 bank/card CSVs (Chase, BofA, Amex, Wells Fargo, Capital One, Citi, Mercury/Relay, Stripe/PayPal), parses digital bank PDFs with account & entity mismatch checks, reads scanned receipts via local Ollama Vision OCR, and verifies `Opening + Σ = Closing` to the exact cent. |
 | **2. CPA Guardrails & Keyboard Review** | Payee-grouped review queue with single-keystroke triage (`Enter` approve, `r` save rule, `d` owner draw, `x` transfer, `s` split, `q` ask client). Built-in detectors catch transfer/card-payment pairs (`±4d`), commingled personal draws, `1099-K` net processor gross-ups, `$2,500` de minimis capitalization, and split-required payees (payroll, loans, Amazon/Costco/Venmo/Zelle) blocked from auto-approve. |
 | **3. Zero-Plug Reconciliations & Controls** | Finalizes per-account reconciliations only when `variance == $0.00`, zero unposted rows remain, and the SHA-256 ledger hash chain verifies cleanly. Supports immutable `hard_lock` period locks and optional Preparer → Reviewer two-step sign-off. |
-| **4. Tax-Mapped Workpapers & `.zip` Binder** | Generates drill-down Tax-Line Lead Sheets (`Schedule C`, `1120-S`, `1065`, `Schedule E`) with M-1 Book-to-Tax bridges (`50%` meals, `0%` penalties), Book vs. Tax P&L, Balance Sheet, Direct Cash Flow (ASC 230), `1099-NEC` prep & W-9 chase lists (`$600` TY25 / `$2,000` TY26 OBBBA, excluding card rails), `1040-ES` safe-harbor planning, and a SHA-256-manifested Year-End `.zip` packet. |
+| **4. Tax-Mapped Workpapers, Live `.xlsx` & `.zip` Binder** | Generates drill-down Tax-Line Lead Sheets (`Schedule C`, `1120-S`, `1065`, `Schedule E`) with M-1 Book-to-Tax bridges (`50%` meals, `0%` penalties), Book vs. Tax P&L, Balance Sheet, Direct Cash Flow (ASC 230), `1099-NEC` prep & W-9 chase lists (`$600` TY25 / `$2,000` TY26 OBBBA, excluding card rails), `1040-ES` safe-harbor planning, live-formula `10_WORKPAPERS.xlsx`, `POSITIONS.md`, QuickBooks Desktop `.iif` / QBO JE CSV export, year-over-year roll-forward, and a SHA-256-manifested Year-End `.zip` packet. |
 
 ---
 
@@ -164,7 +164,7 @@ Same 12-month checking + credit-card dataset (`Apex Plumbing & Drain LLC` — 14
 <sub>\*Dev-set evaluations are for transparent engineering diagnostics and are not directly comparable to closed leaderboards.</sub>
 
 <details>
-<summary><b>More Benchmarks:</b> TaxBench-24 OBBBA (<code>17% → 83%</code>), 100-Problem GAAP/GASB/Tax A/B (<code>5% → 81%</code>), 16 GB MacBook Air Check &amp; Why Stock + Tools Beats Fine-Tuning</summary>
+<summary><b>More Benchmarks:</b> TaxBench-24 OBBBA (<code>17% → 83%</code>), 100-Problem GAAP/GASB/Tax A/B (<code>5% → 81%</code>), 16 GB MacBook Air Check &amp; Why Model-Agnostic Tools</summary>
 
 #### TaxBench-24: 2026 OBBBA &amp; Practitioner Tax Traps (`N = 24`)
 
@@ -207,9 +207,9 @@ Receipt: [`smb_writeup_apple_silicon_16gb.json`](https://github.com/mfzeidan/loc
 | **`qwen3:8b`** *(Recommended 16 GB)* | `5.2 GB` | **`9/10` (`90%`)** acceptable (`7/10` strict) | `3/3` (`100%`) | `63.0s` |
 | **`qwen3:4b`** *(Ultra-lightweight)* | `2.5 GB` | **`10/10` (`100%`)** acceptable (`7/10` strict) | `3/3` (`100%`) | **`39.0s`** |
 
-#### Why Deterministic Tools + Stock Models Beat Fine-Tuning
+#### Why Model-Agnostic Deterministic Tools
 
-Before building LocalCPA, we tested our own domain fine-tunes (`14B SFT + GRPO`) against stock models on **MMLU Professional Accounting (`N = 285`)** and **Red-Team-30**. Heavy fine-tuning degraded broad accounting reasoning (`87.4% → 67.0%`) and caused hallucinated tool inputs. Keeping all math in **model-agnostic deterministic tools** lets you drop in stronger stock models and update IRS/OMB tables without retraining (see [`benchmarks/README.md`](https://github.com/mfzeidan/localcpa/blob/main/benchmarks/README.md) for archived tables).
+Keeping all accounting math, statement tie-outs, and statutory tables inside **model-agnostic deterministic tools** lets you drop in stronger stock open-weight models and update IRS/OMB tables immediately without retraining weights. In our reproducible 100-problem calculation A/B (`benchmarks/results/calc_ab_100_*.json`), stock `qwen3:8b` + LocalCPA tools (`81/100`) outperformed three public domain-tuned checkpoints with the same tools (`43/100–69/100`) — and every receipt can be rerun locally against any Ollama / `llama.cpp` server (see [`benchmarks/README.md`](https://github.com/mfzeidan/localcpa/blob/main/benchmarks/README.md)).
 
 </details>
 

@@ -5,14 +5,14 @@
     "name": "Mark Zeidan"
   },
   "metadata": {
-    "description": "Official LocalCPA plugin marketplace — deterministic, 100% local CPA write-up, GAAP, GASB, Single Audit & tax MCP server and skills.",
+    "description": "Official LocalCPA plugin marketplace — 100% local AI-agent bookkeeping, bank reconciliation, CPA write-up, Excel audit, GAAP, GASB, Single Audit & tax MCP server (70 tools) and skills.",
     "version": "0.5.1"
   },
   "plugins": [
     {
       "name": "localcpa",
       "source": "./",
-      "description": "100% local, IRC 7216-safe CPA write-up, GAAP, GASB, Single Audit, tax & ledger MCP server and agent skills.",
+      "description": "100% local, IRC 7216-safe bookkeeping, accounting, bank reconciliation, tax (Schedule C/1120-S/1065/1099-NEC), Excel audit, GAAP, GASB & Single Audit MCP server (70 deterministic tools) and agent skills.",
       "version": "0.5.1",
       "author": {
         "name": "Mark Zeidan",
@@ -25,8 +25,14 @@
         "accounting",
         "bookkeeping",
         "cpa",
+        "quickbooks-alternative",
+        "bank-reconciliation",
+        "schedule-c",
+        "1099-nec",
+        "excel-audit",
         "irc-7216",
         "mcp",
+        "mcp-server",
         "gaap",
         "gasb",
         "single-audit",

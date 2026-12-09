@@ -2,7 +2,7 @@
   "mcpServers": {
     "localcpa": {
       "command": "uvx",
-      "args": ["localcpa", "mcp"]
+      "args": ["localcpa", "mcp", "--profile", "full"]
     }
   }
 }

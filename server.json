@@ -2,7 +2,7 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.mfzeidan/localcpa",
   "title": "LocalCPA",
-  "description": "100% local, IRC 7216-safe CPA write-up, GAAP, GASB, Single Audit, tax & ledger MCP server.",
+  "description": "100% local bookkeeping, CPA accounting, tax, Excel audit & GAAP/GASB ledger MCP server (70 tools).",
   "version": "0.5.1",
   "websiteUrl": "https://github.com/mfzeidan/localcpa",
   "repository": {
@@ -19,6 +19,12 @@
         {
           "type": "positional",
           "value": "mcp",
+          "isRequired": true
+        },
+        {
+          "type": "named",
+          "name": "--profile",
+          "value": "full",
           "isRequired": true
         }
       ],

@@ -1,7 +1,7 @@
 {
   "name": "localcpa",
   "version": "0.5.1",
-  "description": "100% local, IRC 7216-safe CPA write-up, GAAP, GASB, Single Audit, tax & ledger MCP server and agent skills.",
+  "description": "100% local, IRC 7216-safe bookkeeping, accounting, bank reconciliation, tax (Schedule C/1120-S/1065/1099-NEC), Excel audit, GAAP, GASB & Single Audit MCP server (70 deterministic tools) and agent skills.",
   "author": {
     "name": "Mark Zeidan",
     "url": "https://github.com/mfzeidan"
@@ -13,8 +13,14 @@
     "accounting",
     "bookkeeping",
     "cpa",
+    "quickbooks-alternative",
+    "bank-reconciliation",
+    "schedule-c",
+    "1099-nec",
+    "excel-audit",
     "irc-7216",
     "mcp",
+    "mcp-server",
     "gaap",
     "gasb",
     "single-audit",

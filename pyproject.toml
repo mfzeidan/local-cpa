@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "localcpa"
 version = "0.5.1"
-description = "LocalCPA: 100% local, zero-cloud-egress deterministic accounting, US GAAP, GASB, Single Audit & Tax MCP workbench and local browser UI."
+description = "LocalCPA: 100% local, zero-dependency AI-agent bookkeeping, bank reconciliation, CPA accounting, Excel audit, US GAAP, GASB, Single Audit & federal tax MCP server (70 deterministic tools) and offline UI."
 readme = "README.md"
 license = { text = "Apache-2.0" }
 requires-python = ">=3.10"
@@ -16,6 +16,13 @@ keywords = [
     "accounting",
     "bookkeeping",
     "cpa",
+    "ai-agent",
+    "claude-code",
+    "quickbooks-alternative",
+    "bank-reconciliation",
+    "schedule-c",
+    "1099-nec",
+    "excel-audit",
     "irc-7216",
     "mcp",
     "mcp-server",

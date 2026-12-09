@@ -1,6 +1,6 @@
 ---
 name: local-cpa
-description: Deterministic, IRC § 7216-safe small-business CPA write-up, bank tie-out, tax lead sheets (Schedule C, 1120-S, 1065, Schedule E), 1099-NEC prep, and GAAP/GASB/Single Audit workbench via LocalCPA CLI and MCP.
+description: Local, zero-dependency bookkeeping, bank CSV/PDF reconciliation ($0.00 tie-out), CPA write-up, tax lead sheets (Schedule C, 1120-S, 1065, Schedule E), 1099-NEC, Excel (.xlsx) workbook audit, and GAAP/GASB/Single Audit MCP server & CLI (IRC § 7216-safe).
 ---
 
 # LocalCPA Agent Skill (Claude Code / Codex / MCP)
@@ -66,9 +66,14 @@ localcpa smb 1099-nec --slug <slug> --tax-year 2026
 localcpa smb packet --slug <slug> --tax-year 2026
 ```
 
-## Install This Skill (Claude Code / Codex)
+## Install This Skill & MCP Server (Claude Code / Cursor / Codex / OpenClaw)
 ```bash
-git clone https://github.com/mfzeidan/localcpa.git
-mkdir -p ~/.claude/skills
-ln -s "$PWD/localcpa/skills/local-cpa" ~/.claude/skills/local-cpa
+# Install both LocalCPA agent skills via skills.sh:
+npx skills add mfzeidan/localcpa
+
+# Or install the Claude Code plugin (70-tool stdio MCP server + both skills in one step):
+/plugin install localcpa --marketplace mfzeidan/localcpa
+
+# Or run the 70-tool stdio MCP server directly (zero clone, zero pip dependencies):
+uvx localcpa mcp --profile full
 ```
